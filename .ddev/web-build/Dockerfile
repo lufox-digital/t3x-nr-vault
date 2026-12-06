@@ -98,6 +98,9 @@ $prUrl = $githubUrl && $prNumber ? $githubUrl . '/pull/' . $prNumber : null;
         h1, h2, h3, h4 { font-family: var(--lx-font-display); font-weight: 700; letter-spacing: -.015em; color: var(--lx-ink); }
         a { color: var(--lx-ink); text-decoration: underline; text-underline-offset: 3px; }
         a:hover { color: var(--lx-brand-blue); }
+        @media (prefers-color-scheme: dark) {
+            a:hover { color: var(--lx-brand-blue-light); }
+        }
         a:focus-visible { outline: 2px solid var(--lx-focus-ring); outline-offset: 3px; }
 
         /* Header */
