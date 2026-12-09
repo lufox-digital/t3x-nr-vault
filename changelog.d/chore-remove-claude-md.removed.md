@@ -1,1 +1,0 @@
-- The `CLAUDE.md` files (symlinks to `AGENTS.md`) are no longer in the repository or the release archive. `AGENTS.md` is the only agent instruction file.

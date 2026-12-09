@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-09
+
+### Changed
+
+- References to reusable workflows, Renovate presets and the GitHub API name the renamed organisation `lufox-digital`. Container image pull references stay on `ghcr.io/netresearch/` until GitHub has moved the packages.
+- The backend icons use the Lufox blue `#2563EB` instead of the Netresearch teal `#2F99A4`. 6 of the 13 icons read the accent colour from `--lx-icon-accent` instead of `--nr-icon-accent`; the other icons have fixed blue fills.
+- The DDEV landing page uses the Lufox design (palette, Manrope and IBM Plex Sans, Lufox logo, footer with Impressum and Datenschutz, light and dark scheme), and the audit-activity dashboard widget draws its bars in Lufox brand blue `#2563EB` instead of the Netresearch teal.
+- The copyright lines in the file headers of test fixtures name Lufox Digital GmbH.
+- The OpenSSF Scorecard badge and viewer link point to `lufox-digital`, where the current Scorecard results are published.
+- `Build/Scripts/verify-harness.sh` is re-synced with `verify-harness.sh` from agent-harness-skill v1.11.2. The CaptainHook check reads `composer.json` as JSON and counts a permitted `captainhook/hook-installer` unless `composer.lock` or the installed-package list lacks it, the platform comes from the origin remote's host when neither `PLATFORM` nor a CI variable (`GITHUB_ACTIONS`, `GITLAB_CI`) names it, and the shipped-checkpoint check finds the runner in GitLab `include: local` files and `.gitea/workflows` but not in comments.
+- The author and company in `ext_emconf.php` and the author entry in `composer.json` (now with `info@lufox.de` and `https://www.lufox.de/`) name Lufox Digital GmbH instead of Netresearch DTT GmbH, so TER shows the new name; the homepage and support links in `composer.json` point to `lufox-digital`. Package name, PHP namespace and extension key stay unchanged.
+
+### Removed
+
+- The `CLAUDE.md` files (symlinks to `AGENTS.md`) are no longer in the repository or the release archive. `AGENTS.md` is the only agent instruction file.
+
 ## [1.13.0] - 2026-11-30
 
 ### Upgrading from 1.12
@@ -2471,7 +2487,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/netresearch/t3x-nr-vault/compare/v1.13.0...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.1...HEAD
+[1.13.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/netresearch/t3x-nr-vault/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/netresearch/t3x-nr-vault/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/netresearch/t3x-nr-vault/compare/v1.10.0...v1.11.0
