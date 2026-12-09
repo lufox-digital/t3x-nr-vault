@@ -14,6 +14,7 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\DoesNotPerformAssertions;
 use PHPUnit\Framework\Attributes\Test;
 
 use function count;
@@ -27,26 +28,23 @@ final class IdentifierValidatorTest extends TestCase
     private const EXPECTED_VALIDATION_EXCEPTION = 'Expected ValidationException';
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function validateAcceptsValidIdentifier(): void
     {
-        $this->expectNotToPerformAssertions();
-
         IdentifierValidator::validate('myApiKey');
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function validateAcceptsIdentifierWithUnderscores(): void
     {
-        $this->expectNotToPerformAssertions();
-
         IdentifierValidator::validate('my_api_key');
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function validateAcceptsIdentifierWithNumbers(): void
     {
-        $this->expectNotToPerformAssertions();
-
         IdentifierValidator::validate('apiKey123');
     }
 
@@ -152,18 +150,16 @@ final class IdentifierValidatorTest extends TestCase
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function validateAcceptsMinimumLengthIdentifier(): void
     {
-        $this->expectNotToPerformAssertions();
-
         IdentifierValidator::validate('abc'); // Exactly 3 characters
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function validateAcceptsMaximumLengthIdentifier(): void
     {
-        $this->expectNotToPerformAssertions();
-
         IdentifierValidator::validate('a' . str_repeat('b', 254)); // Exactly 255 characters
     }
 
@@ -189,11 +185,11 @@ final class IdentifierValidatorTest extends TestCase
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     public function generateUuidPassesValidation(): void
     {
         $uuid = IdentifierValidator::generateUuid();
 
-        $this->expectNotToPerformAssertions();
         IdentifierValidator::validate($uuid);
     }
 
