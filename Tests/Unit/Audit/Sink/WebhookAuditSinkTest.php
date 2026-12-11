@@ -21,6 +21,7 @@ use Netresearch\NrVault\Exception\AuditSinkException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\DoesNotPerformAssertions;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
@@ -176,6 +177,7 @@ final class WebhookAuditSinkTest extends TestCase
     }
 
     #[Test]
+    #[DoesNotPerformAssertions]
     #[DataProvider('acceptedStatusProvider')]
     public function twoHundredRangeResponsesAreAccepted(int $status): void
     {
@@ -184,7 +186,6 @@ final class WebhookAuditSinkTest extends TestCase
         $subject->publish($this->createEntry(), 'tip');
 
         // No exception thrown — the record was accepted.
-        $this->expectNotToPerformAssertions();
     }
 
     /**
