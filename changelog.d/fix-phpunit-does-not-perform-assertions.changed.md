@@ -1,1 +1,0 @@
-- The tests use the `#[DoesNotPerformAssertions]` attribute instead of the soft-deprecated `expectNotToPerformAssertions()`.
