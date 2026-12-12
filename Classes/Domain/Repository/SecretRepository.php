@@ -585,6 +585,19 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     }
 
     /**
+     * A caller may own the commit only if it covers both group tiers and
+     * nobody else already controls the outermost transaction.
+     *
+     * @internal
+     */
+    public function standaloneWriteConnection(): ?Connection
+    {
+        $connection = $this->getConnection();
+
+        return !$connection->isTransactionActive() && $this->sharesConnection($connection) ? $connection : null;
+    }
+
+    /**
      * Verify scalar and both ACL-tier writes participate in one transaction.
      */
     public function sharesConnection(Connection $connection): bool

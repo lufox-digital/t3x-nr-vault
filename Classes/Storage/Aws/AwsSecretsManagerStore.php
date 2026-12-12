@@ -325,8 +325,9 @@ final class AwsSecretsManagerStore implements AwsSecretStoreInterface, AwsVersio
      *
      * - Our version: the move is called once more; it is conditional, so that
      *   is safe. Only a move call that succeeds counts as applied.
-     * - The version moved back to: unconfirmed. An applied move whose answer
-     *   was lost shows it, and so does a read that lags behind our own write.
+     * - The version moved back to: also retry the conditional move. A stale
+     *   read can hide our write. If the first move applied but its answer was
+     *   lost, AWS refuses the retry and the outcome remains unconfirmed.
      * - Anything else: another writer won, or the secret is gone.
      */
     private function outcomeAfterFailedMove(string $identifier, string $versionId, string $previousVersionId): AwsRestoreOutcome
@@ -341,20 +342,22 @@ final class AwsSecretsManagerStore implements AwsSecretStoreInterface, AwsVersio
         }
 
         return match ($current) {
-            $versionId         => $this->moveAgain($identifier, $versionId, $previousVersionId),
-            $previousVersionId => AwsRestoreOutcome::Unconfirmed,
+            $versionId         => $this->moveAgain($identifier, $versionId, $previousVersionId, AwsRestoreOutcome::NotApplied),
+            $previousVersionId => $this->moveAgain($identifier, $versionId, $previousVersionId, AwsRestoreOutcome::Unconfirmed),
             default            => AwsRestoreOutcome::OtherWriter,
         };
     }
 
-    private function moveAgain(string $identifier, string $versionId, string $previousVersionId): AwsRestoreOutcome
+    private function moveAgain(string $identifier, string $versionId, string $previousVersionId, AwsRestoreOutcome $onFailure): AwsRestoreOutcome
     {
+        ($this->sleep)(self::VERSION_READ_DELAY_MICROSECONDS);
+
         try {
             $this->moveBack($identifier, $versionId, $previousVersionId);
 
             return AwsRestoreOutcome::Applied;
         } catch (Throwable) {
-            return AwsRestoreOutcome::NotApplied;
+            return $onFailure;
         }
     }
 

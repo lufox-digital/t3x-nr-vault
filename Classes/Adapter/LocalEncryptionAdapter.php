@@ -146,6 +146,14 @@ final readonly class LocalEncryptionAdapter implements VaultAdapterInterface
     }
 
     /**
+     * @internal a registry write whose commit the external adapter can own
+     */
+    public function standaloneWriteConnection(): ?Connection
+    {
+        return $this->secretRepository instanceof SecretRepository ? $this->secretRepository->standaloneWriteConnection() : null;
+    }
+
+    /**
      * The stock repository must write on the transaction owner's connection.
      */
     public function sharesConnection(Connection $connection): bool

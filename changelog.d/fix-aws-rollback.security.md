@@ -1,0 +1,1 @@
+- Keep the AWS registry pointer and report a critical reconciliation error when rolling back a failed create or completion audit throws or cannot be confirmed (#585).

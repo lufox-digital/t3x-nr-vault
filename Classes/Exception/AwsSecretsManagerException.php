@@ -132,6 +132,14 @@ final class AwsSecretsManagerException extends VaultException
         );
     }
 
+    public static function rollbackUnconfirmed(): self
+    {
+        return new self(
+            'AWS Secrets Manager rollback could not be confirmed. The version may have changed or the read may be stale.',
+            1794500015,
+        );
+    }
+
     public static function backingObjectMismatch(string $identifier): self
     {
         return new self(

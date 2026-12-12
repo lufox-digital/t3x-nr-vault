@@ -57,7 +57,18 @@ Same as ADR-053
 *   **Per-row routing.** Each row routes by its own ``adapter`` column. A secret
     stored locally before the switch stays local; a new secret, and a row that
     exists without a value, goes to AWS. Nothing migrates existing secrets.
-*   **Order of writes.** AWS is written first, then the row. A failed first
+*   **Order of writes.** The stock registry saves the pointer and both group
+    tiers in a database transaction before publishing the envelope (#587).
+    A rejected statement leaves the current AWS version untouched, even if
+    the role cannot move staging labels. An AWS refusal rolls the database
+    transaction back. The row stays locked during the remote write. The
+    transaction ends before the service writes its audit record.
+    A lost database commit response after AWS accepted the write needs
+    reconciliation. The adapter logs the published version at critical
+    severity and leaves it in place because the commit may have succeeded.
+*   **Compensating writes.** A custom repository, database connections split
+    across the registry tables or a caller-owned transaction prevents the
+    adapter from owning that commit. It writes AWS first. A failed first
     insert removes the AWS secret it just created, unless a row for the
     identifier exists by now. A failed row update moves ``AWSCURRENT`` back to
     the version it replaced when the store implements
@@ -149,8 +160,8 @@ Transport and names
 *   A write adds a version (``PutSecretValue``) and creates the secret when AWS
     says it does not exist (``CreateSecret``); if a concurrent create wins in
     between, the conflict is raised (code ``1794500012``) and nothing is written
-    into that writer's secret. A compensation that cannot apply because the
-    secret changed since keeps the row and logs a warning.
+    into that writer's secret. An unconfirmed audit compensation keeps the
+    row and triggers a critical reconciliation request.
 
 Errors
 ------
@@ -216,16 +227,20 @@ only while ``AWSCURRENT`` is still that version.
         is safe. If that call succeeds, the rollback is applied; if it fails,
         no move was acknowledged and nothing is written. Because reads can
         lag, that does not prove our write is still current (a first move that
-        applied and lost its answer also ends here), so the warning asks to
+        applied and lost its answer also ends here), so the critical log asks to
         check the secret.
-    -   The version moved back to: unconfirmed. An applied move whose answer
-        was lost shows it, and so does a read that lags behind our own write;
-        no number of reads tells them apart, so this is never counted as
-        applied.
+    -   The previous version: retry the same conditional move once after a
+        short delay, since a stale read can hide the failed update.
+        If the first move applied but its answer was lost, or another writer
+        took over, the version condition prevents the retry from overwriting it.
+        A refused retry leaves the outcome unconfirmed.
     -   Any other version, or none: another writer won, or the secret is gone.
 
-    The adapter logs one warning per skipped rollback, naming the secret and
-    the reason. The row failure is the error the caller sees either way. A read
+    A skipped rollback for another writer produces a warning.
+    Two unacknowledged moves produce a critical reconciliation request with
+    the secret identifier and both version IDs.
+    The caller still receives the registry failure.
+    A read
     of the previous document that names no ``VersionId`` does not fail the
     write: the rollback then uses read-then-write.
 *   **On that path the rollback falls back to read-then-write** only when the
@@ -245,8 +260,12 @@ only while ``AWSCURRENT`` is still that version.
     the write or delete is overwritten or deleted. The update compensation of
     :php:`VaultService` stores the previous row again
     (``adapter->store($existing)``), which writes the previous envelope as a new
-    version without any version check. A rollback that fails in these paths is
-    logged as a warning, as before.
+    version without any version check. If restoring or deleting the secret
+    throws or the store cannot confirm the current version, the adapter
+    keeps the AWS pointer and propagates the failure. A superseding writer
+    and a stale read both trigger this conservative response.
+    :php:`VaultService` logs a critical reconciliation request and chains the
+    rollback failure onto the :php:`AuditWriteException`.
 *   **A writer between the adapter's read and its write is still discarded.**
     The adapter reads the previous document, then writes. A writer whose
     version lands between the two is displaced by our write, and the rollback
@@ -267,9 +286,10 @@ only while ``AWSCURRENT`` is still that version.
     refusing a secret that is pending deletion, which AWS lists only as a
     possible cause of ``InvalidRequestException``.
 
-In both read-before-act paths the read is retried a few times, so a read that
-has not caught up with the write is not mistaken for a concurrent writer, and a
-rollback that is skipped is logged as a warning. The conditional restore is
+Retrying the read reduces the risk of stale results but cannot rule them out.
+A skipped read-before-act rollback after a registry error produces a warning.
+For audit compensation an unconfirmed version raises code ``1794500015``
+and requires reconciliation. The conditional restore is
 verified against the API reference and a unit-test fake of one secret that
 models the labels as documented, not against AWS: moto 5.2.5, which the
 functional suite runs against, does not move the default version on a stage

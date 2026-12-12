@@ -124,7 +124,7 @@ rotate secrets.
 registry row could not be written. It moves ``AWSCURRENT`` back to the version
 the write replaced, and AWS refuses that move once another writer has written,
 so the other writer's value survives; a move that fails for another reason
-writes nothing and logs a warning naming the secret. The compensations of a
+can require manual reconciliation (see below). The compensations of a
 failed audit write and the rollback of a create do not use it: they behave as
 before, so a writer that lands in their read-then-write or read-then-delete
 gap is still overwritten or deleted. Without the permission the adapter still
@@ -222,7 +222,20 @@ Behaviour you should know
 Failure
    An AWS outage or rejected credentials make the secrets stored in AWS
    unreadable and new secrets unwritable; secrets stored locally are unaffected.
-   On store, AWS is written first: a failure leaves no row behind.
+   A refused AWS write leaves no new registry row behind.
+
+Registry writes
+   With the stock repository and a single database connection, nr-vault
+   saves the row and both group lists in a transaction before sending the
+   AWS write. A database statement failure cannot publish a new version.
+   The row stays locked until AWS responds and the transaction ends.
+   If a database commit fails after AWS accepted a write, check the row,
+   the audit log and the version named by ``publishedVersionId`` in the
+   critical log before retrying. The commit may have reached the database.
+
+   With a custom repository, split database connections or an existing
+   transaction, the adapter writes to AWS first and attempts to take the
+   write back if the registry rejects it.
 
 Names that already exist
    A new secret is created, never written over an existing AWS secret. If the
@@ -235,12 +248,25 @@ Names that already exist
    by another installation is not. A row whose stored location differs from the
    one the current region and prefix resolve to is refused (code
    ``1794500014``). If the audit write of a create then fails, a reused secret
-   is put back as it was; a secret the call created is removed. A rollback that
-   is skipped because somebody wrote to the secret since is logged as a
-   warning.
+   is put back as it was and a secret the call created is removed only if
+   the current version can be confirmed.
+
+Unconfirmed registry rollback
+   When a failed move leaves either the written or the previous version
+   visible, the adapter retries the same conditional move once.
+   If neither call succeeds, the critical log names the secret,
+   ``failedVersionId`` and ``previousVersionId``.
+   Check the version labels and CloudTrail against the registry and audit log.
+   If the previous version is current, no repair is needed.
+   Leave a newer writer's version alone.
+   If the failed version is still current, resolve any permission problem
+   and move ``AWSCURRENT`` with ``RemoveFromVersionId`` set to the failed
+   version and ``MoveToVersionId`` to the verified previous version.
+   Stop if the previous version is missing or AWS refuses the condition.
+   An unconditional write could overwrite a concurrent change.
 
 Half-finished writes
-   A crash between the AWS write and the row write leaves an unreferenced secret
+   A crash between the AWS write and the database commit leaves an unreferenced secret
    in AWS, which the next store of that identifier overwrites. A row whose AWS
    secret is missing is reported as an error when the value is read (code
    ``1794500009``), never returned as an empty secret. ``vault:delete`` and
@@ -275,8 +301,12 @@ Audit
    when ``auditReads`` is enabled. When the audit write of a mutation fails, the
    previous state is restored on a best-effort, conditional basis: the rollback
    is skipped when somebody wrote to the AWS secret since, or when AWS refuses
-   it. Either case is logged as a warning, and the secret and its row then need
-   a manual check. Unlike local secrets, the AWS
+   it. If the restore or delete throws or cannot confirm the current version
+   during create or completion compensation, the registry retains the AWS
+   pointer and the vault logs a critical error. Code ``1794500015`` can mean
+   either a stale read or a newer writer. Compare the secret, its row and
+   CloudTrail before retrying. Preserve any newer writer's value.
+   Unlike local secrets, the AWS
    write and the database write are not one transaction: a crash after the AWS
    write and before the audit write persists the change without an audit entry.
    CloudTrail records every call to Secrets Manager, so compare writes and

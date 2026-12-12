@@ -12,13 +12,20 @@ namespace Netresearch\NrVault\Tests\Unit\Adapter;
 use LogicException;
 use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Configuration\Dto\AwsSecretsConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Crypto\EncryptedData;
+use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
 use Netresearch\NrVault\Exception\ConfigurationException;
+use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Storage\Aws\AwsRestoreOutcome;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
 use Netresearch\NrVault\Storage\Aws\AwsVersionedSecretStoreInterface;
@@ -31,8 +38,10 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\AbstractLogger;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Stringable;
+use Throwable;
 
 #[CoversClass(AwsSecretsManagerAdapter::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -56,6 +65,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     private array $awsCalls = [];
 
     private bool $failRowWrite = false;
+
+    private bool $failAwsDestroy = false;
 
     private bool $failRowDelete = false;
 
@@ -83,7 +94,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     /** @var list<string> The previous version id each restoreToVersionIfCurrent() was given */
     private array $restoredToVersions = [];
 
-    /** The outcome the fake store reports for the next stage move, instead of moving */
+    /** The outcome the fake store reports instead of applying the rollback */
     private ?AwsRestoreOutcome $forcedOutcome = null;
 
     private bool $versionlessReads = false;
@@ -298,7 +309,20 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     #[DataProvider('skippedOutcomeProvider')]
     public function aSkippedRowWriteRollbackIsLoggedOnceWithItsReason(AwsRestoreOutcome $outcome, string $reason): void
     {
-        $adapter = $this->adapter();
+        $logger = $this->createMock(LoggerInterface::class);
+        if ($outcome === AwsRestoreOutcome::OtherWriter) {
+            $logger->expects(self::once())->method('warning')->with(self::stringContains($reason), ['secret' => 'api_key']);
+            $logger->expects(self::never())->method('critical');
+        } else {
+            $logger->expects(self::never())->method('warning');
+            $logger->expects(self::once())->method('critical')->with(self::stringContains($reason), [
+                'secret'            => 'api_key',
+                'failedVersionId'   => 'v2',
+                'previousVersionId' => 'v1',
+            ]);
+        }
+
+        $adapter = $this->adapter(logger: $logger);
         $adapter->store($this->envelopeSecret('api_key'));
 
         $this->failRowWrite  = true;
@@ -310,9 +334,6 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         } catch (RuntimeException $e) {
             self::assertSame(4778462882, $e->getCode(), self::REGISTRY_FAILURE_RETHROWN);
         }
-
-        self::assertCount(1, $this->warnings, 'one warning per skipped rollback');
-        self::assertStringContainsString($reason, $this->warnings[0]);
     }
 
     #[Test]
@@ -846,6 +867,88 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         self::assertSame($theirs, $this->aws['api_key']);
     }
 
+    /**
+     * @return array<string, array{bool, bool, bool}>
+     */
+    public static function auditFailureProvider(): array
+    {
+        return [
+            'new secret'                 => [false, false, false],
+            'adopted secret'             => [true, false, false],
+            'completion'                 => [false, true, false],
+            'adopted completion'         => [true, true, false],
+            'skipped delete'             => [false, false, true],
+            'skipped restore'            => [true, false, true],
+            'skipped completion delete'  => [false, true, true],
+            'skipped completion restore' => [true, true, true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('auditFailureProvider')]
+    public function vaultReportsFailedAuditCompensationAndKeepsThePointer(bool $adopt, bool $complete, bool $skipped): void
+    {
+        $adapter = $this->adapter();
+        if ($skipped) {
+            // The store cannot confirm the version even though our write is still live.
+            $this->forcedOutcome = AwsRestoreOutcome::Unconfirmed;
+        }
+
+        if ($adopt) {
+            $adapter->store($this->envelopeSecret('api_key'));
+            $adapter->releaseStore('api_key');
+            unset($this->rows['api_key']);
+            $this->awsWritesAllowed = 1;
+        } else {
+            $this->failAwsDestroy = true;
+        }
+
+        if ($complete) {
+            $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
+        }
+
+        $access = $this->createMock(AccessControlServiceInterface::class);
+        $access->method('canCreate')->willReturn(true);
+        $access->method('canWrite')->willReturn(true);
+        $access->method('isGranted')->willReturn(true);
+        $access->method('getCurrentActorType')->willReturn('cli');
+        $access->method('getCurrentActorUid')->willReturn(1);
+        $crypto = $this->createMock(EncryptionServiceInterface::class);
+        $crypto->method('encrypt')->willReturn(new EncryptedData('ciphertext', 'wrapped', 'nonce1', 'nonce2', 'checksum'));
+        $audit = $this->createMock(AuditLogServiceInterface::class);
+        $audit->expects(self::once())->method('log')->willThrowException(new AuditWriteException('audit failed', 4778462886));
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::once())->method('critical')->with(self::stringContains('Manual reconciliation required'), self::anything());
+        $vault = new VaultService(
+            $adapter,
+            $crypto,
+            $access,
+            $audit,
+            $this->createMock(ExtensionConfigurationInterface::class),
+            $this->createMock(VaultHttpClientFactoryInterface::class),
+            logger: $logger,
+        );
+
+        try {
+            $vault->store('api_key', 'test value');
+            self::fail('The failed audit must propagate.');
+        } catch (Throwable $failure) {
+            self::assertInstanceOf(AuditWriteException::class, $failure);
+            self::assertSame(4778462886, $failure->getCode());
+            $rollback = $failure->getPrevious();
+            if ($skipped) {
+                self::assertInstanceOf(AwsSecretsManagerException::class, $rollback);
+                self::assertSame(1794500015, $rollback->getCode());
+            } else {
+                self::assertInstanceOf(SimulatedFailureException::class, $rollback);
+                self::assertSame($adopt ? 4778462884 : 4778462885, $rollback->getCode());
+            }
+        }
+
+        self::assertSame('aws', $this->rows['api_key']->getAdapter());
+        self::assertSame('ciphertext', $adapter->retrieve('api_key')?->getEncryptedValue());
+    }
+
     #[Test]
     public function aFailedCreateAuditPutsAnAdoptedSecretBackInsteadOfDestroyingIt(): void
     {
@@ -882,12 +985,16 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $adapter->store($this->envelopeSecret('api_key'));
         $this->awsWrite('api_key', ['somebody' => 'else']);
 
-        $adapter->compensateCreate('api_key');
+        try {
+            $adapter->compensateCreate('api_key');
+            self::fail('A skipped delete must fail compensation.');
+        } catch (AwsSecretsManagerException $e) {
+            self::assertSame(1794500015, $e->getCode());
+        }
 
         self::assertSame(['somebody' => 'else'], $this->aws['api_key']);
         self::assertArrayHasKey('api_key', $this->rows, 'the row of the secret the other writer wrote stays');
-        self::assertCount(2, $this->warnings, 'the skipped rollback and the kept row are reported');
-        self::assertStringNotContainsString('else', implode(' ', $this->warnings));
+        self::assertSame([], $this->warnings);
     }
 
     #[Test]
@@ -927,6 +1034,26 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertEquals($orphan, $this->aws['api_key'], 'the adopted secret is back, not destroyed');
         self::assertSame([], $this->restoredToVersions, 'an audit-failure compensation is not conditional (#567 covers only the row-write rollback)');
+    }
+
+    #[Test]
+    public function aSkippedCompletionRollbackKeepsTheConcurrentWritersPointer(): void
+    {
+        $adapter               = $this->adapter();
+        $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
+
+        $adapter->store($this->envelopeSecret('api_key')->withUid(1));
+        $this->awsWrite('api_key', ['somebody' => 'else']);
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('An unconfirmed completion rollback must be reported.');
+        } catch (AwsSecretsManagerException $e) {
+            self::assertSame(1794500015, $e->getCode());
+        }
+
+        self::assertSame('aws', $this->rows['api_key']->getAdapter());
+        self::assertSame(['somebody' => 'else'], $this->aws['api_key']);
     }
 
     #[Test]
@@ -1266,6 +1393,10 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     public function awsDestroy(string $identifier): void
     {
+        if ($this->failAwsDestroy) {
+            throw new SimulatedFailureException('aws delete refused', 4778462885);
+        }
+
         $this->awsCalls[] = 'destroy:' . $identifier;
         unset($this->aws[$identifier], $this->versions[$identifier], $this->history[$identifier]);
     }
@@ -1301,7 +1432,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         );
     }
 
-    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true): AwsSecretsManagerAdapter
+    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true, ?LoggerInterface $logger = null): AwsSecretsManagerAdapter
     {
         $repository = $this->repository();
 
@@ -1323,7 +1454,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $masterKey = $this->createMock(MasterKeyProviderInterface::class);
         $masterKey->method('getMasterKey')->willReturnCallback(fn (): string => $this->masterKey);
 
-        $logger = $this->warningLogger();
+        $logger ??= $this->warningLogger();
 
         return new AwsSecretsManagerAdapter(new LocalEncryptionAdapter($repository), $kv, $configuration, new InstallationMarker($masterKey), $this->journal, $logger);
     }
@@ -1432,7 +1563,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
             public function restoreIfCurrent(string $identifier, array $data, string $versionId): bool
             {
-                if ($this->test->awsVersion($identifier) !== $versionId) {
+                if ($this->test->forcedOutcome() === AwsRestoreOutcome::Unconfirmed || $this->test->awsVersion($identifier) !== $versionId) {
                     return false;
                 }
 
@@ -1443,7 +1574,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
             public function destroyIfCurrent(string $identifier, string $versionId): bool
             {
-                if ($this->test->awsVersion($identifier) !== $versionId) {
+                if ($this->test->forcedOutcome() === AwsRestoreOutcome::Unconfirmed || $this->test->awsVersion($identifier) !== $versionId) {
                     return false;
                 }
 
