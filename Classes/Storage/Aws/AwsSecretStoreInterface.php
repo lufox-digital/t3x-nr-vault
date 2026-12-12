@@ -67,7 +67,7 @@ interface AwsSecretStoreInterface
      *
      * @param array<string, mixed> $data
      *
-     * @return bool False when somebody wrote since, or the secret is gone
+     * @return bool False when the version cannot be confirmed, including a stale read
      */
     public function restoreIfCurrent(string $identifier, array $data, string $versionId): bool;
 
@@ -76,7 +76,7 @@ interface AwsSecretStoreInterface
      * one, to take back a create of this call. Same gap as
      * {@see restoreIfCurrent()}.
      *
-     * @return bool False when somebody wrote since, or the secret is gone
+     * @return bool False when the version cannot be confirmed, including a stale read
      */
     public function destroyIfCurrent(string $identifier, string $versionId): bool;
 

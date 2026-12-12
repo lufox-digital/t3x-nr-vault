@@ -248,9 +248,8 @@ Names that already exist
    by another installation is not. A row whose stored location differs from the
    one the current region and prefix resolve to is refused (code
    ``1794500014``). If the audit write of a create then fails, a reused secret
-   is put back as it was; a secret the call created is removed. A rollback that
-   is skipped because somebody wrote to the secret since is logged as a
-   warning.
+   is put back as it was and a secret the call created is removed only if
+   the current version can be confirmed.
 
 Unconfirmed registry rollback
    When a failed move leaves either the written or the previous version
@@ -302,10 +301,11 @@ Audit
    when ``auditReads`` is enabled. When the audit write of a mutation fails, the
    previous state is restored on a best-effort, conditional basis: the rollback
    is skipped when somebody wrote to the AWS secret since, or when AWS refuses
-   it. A changed version produces a warning.
-   If a restore or delete throws during create or completion compensation,
-   the registry retains the AWS pointer and the vault logs a critical error.
-   Check the secret and its row before retrying.
+   it. If the restore or delete throws or cannot confirm the current version
+   during create or completion compensation, the registry retains the AWS
+   pointer and the vault logs a critical error. Code ``1794500015`` can mean
+   either a stale read or a newer writer. Compare the secret, its row and
+   CloudTrail before retrying. Preserve any newer writer's value.
    Unlike local secrets, the AWS
    write and the database write are not one transaction: a crash after the AWS
    write and before the audit write persists the change without an audit entry.

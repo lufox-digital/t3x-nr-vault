@@ -94,7 +94,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     /** @var list<string> The previous version id each restoreToVersionIfCurrent() was given */
     private array $restoredToVersions = [];
 
-    /** The outcome the fake store reports for the next stage move, instead of moving */
+    /** The outcome the fake store reports instead of applying the rollback */
     private ?AwsRestoreOutcome $forcedOutcome = null;
 
     private bool $versionlessReads = false;
@@ -868,23 +868,32 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     }
 
     /**
-     * @return array<string, array{bool, bool}>
+     * @return array<string, array{bool, bool, bool}>
      */
     public static function auditFailureProvider(): array
     {
         return [
-            'new secret'         => [false, false],
-            'adopted secret'     => [true, false],
-            'completion'         => [false, true],
-            'adopted completion' => [true, true],
+            'new secret'                 => [false, false, false],
+            'adopted secret'             => [true, false, false],
+            'completion'                 => [false, true, false],
+            'adopted completion'         => [true, true, false],
+            'skipped delete'             => [false, false, true],
+            'skipped restore'            => [true, false, true],
+            'skipped completion delete'  => [false, true, true],
+            'skipped completion restore' => [true, true, true],
         ];
     }
 
     #[Test]
     #[DataProvider('auditFailureProvider')]
-    public function vaultReportsFailedAuditCompensationAndKeepsThePointer(bool $adopt, bool $complete): void
+    public function vaultReportsFailedAuditCompensationAndKeepsThePointer(bool $adopt, bool $complete, bool $skipped): void
     {
         $adapter = $this->adapter();
+        if ($skipped) {
+            // The store cannot confirm the version even though our write is still live.
+            $this->forcedOutcome = AwsRestoreOutcome::Unconfirmed;
+        }
+
         if ($adopt) {
             $adapter->store($this->envelopeSecret('api_key'));
             $adapter->releaseStore('api_key');
@@ -927,8 +936,13 @@ final class AwsSecretsManagerAdapterTest extends TestCase
             self::assertInstanceOf(AuditWriteException::class, $failure);
             self::assertSame(4778462886, $failure->getCode());
             $rollback = $failure->getPrevious();
-            self::assertInstanceOf(SimulatedFailureException::class, $rollback);
-            self::assertSame($adopt ? 4778462884 : 4778462885, $rollback->getCode());
+            if ($skipped) {
+                self::assertInstanceOf(AwsSecretsManagerException::class, $rollback);
+                self::assertSame(1794500015, $rollback->getCode());
+            } else {
+                self::assertInstanceOf(SimulatedFailureException::class, $rollback);
+                self::assertSame($adopt ? 4778462884 : 4778462885, $rollback->getCode());
+            }
         }
 
         self::assertSame('aws', $this->rows['api_key']->getAdapter());
@@ -971,12 +985,16 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $adapter->store($this->envelopeSecret('api_key'));
         $this->awsWrite('api_key', ['somebody' => 'else']);
 
-        $adapter->compensateCreate('api_key');
+        try {
+            $adapter->compensateCreate('api_key');
+            self::fail('A skipped delete must fail compensation.');
+        } catch (AwsSecretsManagerException $e) {
+            self::assertSame(1794500015, $e->getCode());
+        }
 
         self::assertSame(['somebody' => 'else'], $this->aws['api_key']);
         self::assertArrayHasKey('api_key', $this->rows, 'the row of the secret the other writer wrote stays');
-        self::assertCount(2, $this->warnings, 'the skipped rollback and the kept row are reported');
-        self::assertStringNotContainsString('else', implode(' ', $this->warnings));
+        self::assertSame([], $this->warnings);
     }
 
     #[Test]
@@ -1026,7 +1044,13 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         $adapter->store($this->envelopeSecret('api_key')->withUid(1));
         $this->awsWrite('api_key', ['somebody' => 'else']);
-        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('An unconfirmed completion rollback must be reported.');
+        } catch (AwsSecretsManagerException $e) {
+            self::assertSame(1794500015, $e->getCode());
+        }
 
         self::assertSame('aws', $this->rows['api_key']->getAdapter());
         self::assertSame(['somebody' => 'else'], $this->aws['api_key']);
@@ -1539,7 +1563,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
             public function restoreIfCurrent(string $identifier, array $data, string $versionId): bool
             {
-                if ($this->test->awsVersion($identifier) !== $versionId) {
+                if ($this->test->forcedOutcome() === AwsRestoreOutcome::Unconfirmed || $this->test->awsVersion($identifier) !== $versionId) {
                     return false;
                 }
 
@@ -1550,7 +1574,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
             public function destroyIfCurrent(string $identifier, string $versionId): bool
             {
-                if ($this->test->awsVersion($identifier) !== $versionId) {
+                if ($this->test->forcedOutcome() === AwsRestoreOutcome::Unconfirmed || $this->test->awsVersion($identifier) !== $versionId) {
                     return false;
                 }
 
