@@ -920,11 +920,12 @@ Netresearch\NrVault\Http\DnsResolverInterface (interface)
   method resolve(string $host): array
 
 Netresearch\NrVault\Http\OAuth\OAuthConfig (class)
-  constructor(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, string $grantType = …, ?string $refreshTokenSecret = …, array $scopes = …, int $tokenExpiryBuffer = …, array $additionalParams = …)
+  constructor(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, string $grantType = …, ?string $refreshTokenSecret = …, array $scopes = …, int $tokenExpiryBuffer = …, array $additionalParams = …, bool $allowInsecureLoopback = …)
   method getScopesString(): string
-  method static clientCredentials(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, array $scopes = …): self
-  method static refreshToken(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, string $refreshTokenSecret, array $scopes = …): self
+  method static clientCredentials(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, array $scopes = …, bool $allowInsecureLoopback = …): self
+  method static refreshToken(string $tokenEndpoint, string $clientIdSecret, string $clientSecretSecret, string $refreshTokenSecret, array $scopes = …, bool $allowInsecureLoopback = …): self
   property readonly additionalParams: array
+  property readonly allowInsecureLoopback: bool
   property readonly clientIdSecret: string
   property readonly clientSecretSecret: string
   property readonly grantType: string

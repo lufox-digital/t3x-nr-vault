@@ -347,6 +347,7 @@ final class OAuthTokenManager
                 scopes: $config->scopes,
                 tokenExpiryBuffer: $config->tokenExpiryBuffer,
                 additionalParams: $config->additionalParams,
+                allowInsecureLoopback: $config->allowInsecureLoopback,
             );
 
             $token = $this->fetchToken($fallback, $cancellationSignal);

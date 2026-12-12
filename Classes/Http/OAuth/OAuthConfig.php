@@ -12,7 +12,10 @@ namespace Netresearch\NrVault\Http\OAuth;
 use Netresearch\NrVault\Exception\ValidationException;
 
 use function in_array;
+use function is_array;
+use function parse_url;
 use function sprintf;
+use function strtolower;
 
 /**
  * Configuration for OAuth 2.0 authentication.
@@ -25,18 +28,19 @@ final readonly class OAuthConfig
     private const SUPPORTED_GRANT_TYPES = ['client_credentials', 'refresh_token'];
 
     /**
-     * @param string                $tokenEndpoint      OAuth token endpoint URL
-     * @param string                $clientIdSecret     Vault identifier for client ID
-     * @param string                $clientSecretSecret Vault identifier for client secret
-     * @param string                $grantType          Grant type (client_credentials, refresh_token)
-     * @param string|null           $refreshTokenSecret Vault identifier for refresh token (if using refresh_token grant)
-     * @param array<string>         $scopes             OAuth scopes to request
-     * @param int                   $tokenExpiryBuffer  Seconds before expiry to trigger refresh (default: 60)
-     * @param array<string, string> $additionalParams   Additional parameters for token request
+     * @param string                $tokenEndpoint         OAuth token endpoint URL
+     * @param string                $clientIdSecret        Vault identifier for client ID
+     * @param string                $clientSecretSecret    Vault identifier for client secret
+     * @param string                $grantType             Grant type (client_credentials, refresh_token)
+     * @param string|null           $refreshTokenSecret    Vault identifier for refresh token (if using refresh_token grant)
+     * @param array<string>         $scopes                OAuth scopes to request
+     * @param int                   $tokenExpiryBuffer     Seconds before expiry to trigger refresh (default: 60)
+     * @param array<string, string> $additionalParams      Additional parameters for token request
+     * @param bool                  $allowInsecureLoopback Allow plaintext HTTP only to a canonical loopback IP
      *
-     * @throws ValidationException If the grant type is unsupported, or the
-     *                             refresh_token grant is requested without a
-     *                             refresh-token secret identifier
+     * @throws ValidationException If the token endpoint transport is unsafe,
+     *                             the grant type is unsupported, or the refresh_token
+     *                             grant lacks a refresh-token secret identifier
      */
     public function __construct(
         public string $tokenEndpoint,
@@ -47,7 +51,22 @@ final readonly class OAuthConfig
         public array $scopes = [],
         public int $tokenExpiryBuffer = 60,
         public array $additionalParams = [],
+        public bool $allowInsecureLoopback = false,
     ) {
+        $endpoint = parse_url($this->tokenEndpoint);
+        $scheme   = is_array($endpoint) ? strtolower($endpoint['scheme'] ?? '') : '';
+        $host     = is_array($endpoint) ? strtolower($endpoint['host'] ?? '') : '';
+
+        $isExplicitLoopback = $this->allowInsecureLoopback
+            && $scheme === 'http'
+            && in_array($host, ['127.0.0.1', '[::1]'], true);
+        if ($host === '' || ($scheme !== 'https' && !$isExplicitLoopback)) {
+            throw ValidationException::invalidOption(
+                'tokenEndpoint',
+                'must use https, or http with allowInsecureLoopback enabled and a canonical loopback IP address',
+            );
+        }
+
         if (!in_array($this->grantType, self::SUPPORTED_GRANT_TYPES, true)) {
             throw ValidationException::invalidOption(
                 'grantType',
@@ -74,16 +93,18 @@ final readonly class OAuthConfig
     /**
      * Create config for client credentials flow.
      *
-     * @param string        $tokenEndpoint      OAuth token endpoint URL
-     * @param string        $clientIdSecret     Vault identifier for client ID
-     * @param string        $clientSecretSecret Vault identifier for client secret
-     * @param array<string> $scopes             OAuth scopes to request
+     * @param string        $tokenEndpoint         OAuth token endpoint URL
+     * @param string        $clientIdSecret        Vault identifier for client ID
+     * @param string        $clientSecretSecret    Vault identifier for client secret
+     * @param array<string> $scopes                OAuth scopes to request
+     * @param bool          $allowInsecureLoopback Allow plaintext HTTP only to a canonical loopback IP
      */
     public static function clientCredentials(
         string $tokenEndpoint,
         string $clientIdSecret,
         string $clientSecretSecret,
         array $scopes = [],
+        bool $allowInsecureLoopback = false,
     ): self {
         return new self(
             tokenEndpoint: $tokenEndpoint,
@@ -91,17 +112,19 @@ final readonly class OAuthConfig
             clientSecretSecret: $clientSecretSecret,
             grantType: 'client_credentials',
             scopes: $scopes,
+            allowInsecureLoopback: $allowInsecureLoopback,
         );
     }
 
     /**
      * Create config for refresh token flow.
      *
-     * @param string        $tokenEndpoint      OAuth token endpoint URL
-     * @param string        $clientIdSecret     Vault identifier for client ID
-     * @param string        $clientSecretSecret Vault identifier for client secret
-     * @param string        $refreshTokenSecret Vault identifier for refresh token
-     * @param array<string> $scopes             OAuth scopes to request
+     * @param string        $tokenEndpoint         OAuth token endpoint URL
+     * @param string        $clientIdSecret        Vault identifier for client ID
+     * @param string        $clientSecretSecret    Vault identifier for client secret
+     * @param string        $refreshTokenSecret    Vault identifier for refresh token
+     * @param array<string> $scopes                OAuth scopes to request
+     * @param bool          $allowInsecureLoopback Allow plaintext HTTP only to a canonical loopback IP
      */
     public static function refreshToken(
         string $tokenEndpoint,
@@ -109,6 +132,7 @@ final readonly class OAuthConfig
         string $clientSecretSecret,
         string $refreshTokenSecret,
         array $scopes = [],
+        bool $allowInsecureLoopback = false,
     ): self {
         return new self(
             tokenEndpoint: $tokenEndpoint,
@@ -117,6 +141,7 @@ final readonly class OAuthConfig
             grantType: 'refresh_token',
             refreshTokenSecret: $refreshTokenSecret,
             scopes: $scopes,
+            allowInsecureLoopback: $allowInsecureLoopback,
         );
     }
 
