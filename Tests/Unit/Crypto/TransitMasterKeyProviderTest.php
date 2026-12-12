@@ -64,12 +64,14 @@ final class TransitMasterKeyProviderTest extends TestCase
         $this->lastRequest  = null;
         $this->requestCount = 0;
         putenv(self::TOKEN_ENV_VAR . '=' . self::TOKEN);
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = ['vault.example.com'];
     }
 
     protected function tearDown(): void
     {
         TransitMasterKeyProvider::clearCachedKey();
         putenv(self::TOKEN_ENV_VAR);
+        unset($GLOBALS['TYPO3_CONF_VARS']);
 
         parent::tearDown();
     }
@@ -237,6 +239,36 @@ final class TransitMasterKeyProviderTest extends TestCase
         $provider = $this->createProvider($this->createMock(ClientInterface::class));
 
         self::assertFalse($provider->isAvailable());
+    }
+
+    #[Test]
+    public function isAvailableReturnsFalseForAnUnapprovedCredentialDestination(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [];
+        $this->writeWrappedKeyFile();
+
+        $provider = $this->createProvider($this->createMock(ClientInterface::class));
+
+        self::assertFalse($provider->isAvailable());
+    }
+
+    #[Test]
+    public function getMasterKeyRefusesAnUnapprovedCredentialDestinationBeforeSending(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [];
+        $this->writeWrappedKeyFile();
+        $provider = $this->createProvider(
+            $this->clientReturning($this->transitResponse(['plaintext' => base64_encode(random_bytes(32))])),
+        );
+
+        try {
+            $provider->getMasterKey();
+            self::fail(self::NOT_THROWN_MESSAGE);
+        } catch (MasterKeyException $e) {
+            self::assertSame(1754100008, $e->getCode());
+        }
+
+        self::assertSame(0, $this->requestCount);
     }
 
     #[Test]

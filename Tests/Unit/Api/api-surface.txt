@@ -819,6 +819,7 @@ Netresearch\NrVault\Exception\HashiCorpException (class)
   method static backingObjectMismatch(string $identifier): self
   method static backingObjectMissing(string $identifier): self
   method static claimUnstable(string $identifier): self
+  method static credentialDestinationNotAllowed(): self
   method static credentialMissing(string $what): self
   method static externalSecretsBlockMasterKeyRotation(string $identifier, string $adapter): self
   method static insecureTransport(): self
@@ -837,6 +838,7 @@ Netresearch\NrVault\Exception\MasterKeyException (class)
   method static environmentVariableNotSet(string $varName): self
   method static invalidLength(int $expected, int $actual): self
   method static notFound(string $location): self
+  method static transitCredentialDestinationNotAllowed(): self
   method static transitInvalidKeyReference(string $field): self
   method static transitMalformedResponse(string $operation, string $detail): self
   method static transitNotConfigured(string $detail): self

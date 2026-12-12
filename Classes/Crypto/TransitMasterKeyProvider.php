@@ -13,6 +13,7 @@ use JsonException;
 use Netresearch\NrVault\Configuration\Dto\TransitConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Exception\MasterKeyException;
+use Netresearch\NrVault\Utility\ExplicitAllowedHostPolicy;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -84,6 +85,7 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
         private readonly ClientInterface $httpClient,
         private readonly RequestFactoryInterface $requestFactory,
         private readonly StreamFactoryInterface $streamFactory,
+        private readonly ExplicitAllowedHostPolicy $destinationPolicy = new ExplicitAllowedHostPolicy(),
     ) {}
 
     public function __destruct()
@@ -111,6 +113,10 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
         $config = $this->configuration->getTransitConfig();
 
         if (!$config->isComplete() || !$config->usesTokenAuth()) {
+            return false;
+        }
+
+        if (!$this->destinationPolicy->allows($config->address)) {
             return false;
         }
 
@@ -224,6 +230,10 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
 
         if (!$config->usesTokenAuth()) {
             throw MasterKeyException::transitUnsupportedAuthMethod($config->authMethod);
+        }
+
+        if (!$this->destinationPolicy->allows($config->address)) {
+            throw MasterKeyException::transitCredentialDestinationNotAllowed();
         }
 
         $this->assertKeyReferencesAreSafe($config);

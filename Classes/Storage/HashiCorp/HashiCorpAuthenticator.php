@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Storage\HashiCorp;
 use Netresearch\NrVault\Configuration\Dto\VaultServerConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Utility\ExplicitAllowedHostPolicy;
 use SensitiveParameter;
 
 use function is_array;
@@ -41,6 +42,7 @@ final class HashiCorpAuthenticator
     public function __construct(
         private readonly ExtensionConfigurationInterface $configuration,
         private readonly HashiCorpHttp $http,
+        private readonly ExplicitAllowedHostPolicy $destinationPolicy = new ExplicitAllowedHostPolicy(),
     ) {}
 
     public function __destruct()
@@ -53,11 +55,12 @@ final class HashiCorpAuthenticator
      */
     public function token(): string
     {
+        $config = $this->configuration->getHashiCorpConfig();
+        $this->assertCredentialDestinationAllowed($config);
+
         if ($this->token !== null && $this->expiresAt > time()) {
             return $this->token;
         }
-
-        $config = $this->configuration->getHashiCorpConfig();
 
         $this->forget();
 
@@ -102,6 +105,13 @@ final class HashiCorpAuthenticator
 
         // Shares its buffer with the configuration object: never wiped here.
         return $this->remember($config->token, PHP_INT_MAX, false);
+    }
+
+    private function assertCredentialDestinationAllowed(VaultServerConfig $config): void
+    {
+        if (!$this->destinationPolicy->allows($config->address)) {
+            throw HashiCorpException::credentialDestinationNotAllowed();
+        }
     }
 
     private function appRoleLogin(VaultServerConfig $config): string

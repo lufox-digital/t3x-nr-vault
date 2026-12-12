@@ -165,14 +165,28 @@ Network and TLS
 *   The address must be a bare origin: no credentials, path, query or fragment.
 *   Requests use the same client as every other outbound call of the extension.
     It refuses loopback, private, link-local and metadata addresses, follows no
-    redirects and logs no requests. A Vault on a private network therefore needs
-    a literal entry (a wildcard does not count) in
-    :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']`:
+    redirects and logs no requests.
+*   Before the adapter reads any token, AppRole secret id or Kubernetes service
+    account file, the Vault host must have a literal entry (a wildcard does not
+    count) in the filesystem-controlled
+    :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']` list.
+    This applies to public and private Vault addresses alike:
 
     .. code-block:: php
        :caption: config/system/additional.php
 
-       $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'][] = 'vault.internal.example.com';
+       $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'][] = 'vault.example.com';
+
+    .. important::
+
+       This list also controls other nr-vault HTTP clients. With an empty
+       list, public hosts can pass the usual address checks. Once the list
+       contains an entry, unmatched hosts are refused. Include the API and
+       OAuth token hosts your integrations already use.
+
+       A literal entry also allows an enabled audit webhook to reach the
+       private host on other ports and paths. Review access to the webhook
+       settings and restrict outbound traffic before adding the entry.
 
 *   A whole transfer is bounded to ten seconds.
 
@@ -259,6 +273,11 @@ Troubleshooting
     *   -   ``could not be sent`` with a blocked-host message
         -   The address is private or loopback and not listed in
             ``allowed_hosts``.
+
+    *   -   ``credentials may only be read for a host listed literally``
+        -   The Vault host has no exact ``allowed_hosts`` entry.
+            Add the host in filesystem-managed configuration; an empty list or
+            wildcard deliberately does not approve a credential destination.
 
     *   -   ``was rejected with HTTP 403``
         -   The token or the policy does not allow the path. Compare the policy

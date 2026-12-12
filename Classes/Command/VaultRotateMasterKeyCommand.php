@@ -179,7 +179,10 @@ final class VaultRotateMasterKeyCommand extends Command
             $newKeyPath = $input->getOption('new-key');
             $oldKey     = $this->resolveKey(is_string($oldKeyPath) ? $oldKeyPath : null);
             $newKey     = $this->resolveKey(is_string($newKeyPath) ? $newKeyPath : null);
-        } catch (MasterKeyException $e) {
+        } catch (ConfigurationException|MasterKeyException $e) {
+            if (isset($oldKey)) {
+                sodium_memzero($oldKey);
+            }
             $io->error($e->getMessage());
 
             return Command::FAILURE;
@@ -1009,7 +1012,7 @@ final class VaultRotateMasterKeyCommand extends Command
     }
 
     /**
-     * Resolve a key from file path or fall back to configured provider.
+     * Resolve a key from the supplied file or the configured provider.
      */
     private function resolveKey(?string $keyPath): string
     {
@@ -1017,9 +1020,8 @@ final class VaultRotateMasterKeyCommand extends Command
             return MasterKeyFile::read($keyPath);
         }
 
-        // Fall back to currently configured master key
-        $provider = $this->masterKeyProviderFactory->getAvailableProvider();
-
-        return $provider->getMasterKey();
+        // Rotation must use the configured key even in the standard profile.
+        // Auto-detection could silently substitute a local key for Transit.
+        return $this->masterKeyProviderFactory->create()->getMasterKey();
     }
 }

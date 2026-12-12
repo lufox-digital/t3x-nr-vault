@@ -208,6 +208,13 @@ the ciphertext is stored locally. Every unwrap is a ``POST`` to
     token in the extension configuration is readable in the Install Tool and
     lands in configuration exports. Leave ``hashicorp.token`` empty in
     production.
+*   **Approve the destination first.** Add the exact Vault host to
+    :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']` in
+    filesystem-managed configuration.
+    An empty list or wildcard does not permit the provider to read its token.
+    The same entry lets an enabled audit webhook reach that host, including
+    private addresses and other ports or paths. Restrict outbound access and
+    review who can edit the webhook URL.
 *   **Token auth only.** ``approle`` and ``kubernetes`` are rejected rather
     than silently downgraded to something weaker.
 *   **Least-privilege policy.** The token needs ``update`` on

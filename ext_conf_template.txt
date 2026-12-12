@@ -111,7 +111,7 @@ auditSinkStaleDeliveryHours = 24
 # The settings below configure the HashiCorp Vault storage adapter (storageAdapter = hashicorp, KV v2) and the "transit" master key provider (masterKeyProvider = transit).
 # The storage adapter supports all three auth methods; the transit master key provider implements "token" only.
 
-# cat=HashiCorp Vault; type=string; label=Vault Address: HashiCorp Vault server address (e.g., https://vault.example.com:8200). https is required unless hashicorp.allowInsecureHttp is on. A private or loopback address additionally needs a literal entry in $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'].
+# cat=HashiCorp Vault; type=string; label=Vault Address: Use a bare HTTPS origin (e.g., https://vault.example.com:8200). Add its exact hostname to the filesystem-controlled $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] before enabling the integration, including for public Vault servers. Wildcards are insufficient.
 hashicorp.address =
 
 # cat=HashiCorp Vault; type=string; label=Secret Path: KV v2 location for the storage adapter, written as <mount>/data/<prefix> (e.g., secret/data/typo3). The first path segment named data separates a nested mount from the prefix.

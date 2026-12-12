@@ -33,12 +33,22 @@ final class HashiCorpAuthenticatorTest extends TestCase
 
     private const SECRET_ID_ENV = 'NR_VAULT_TEST_HC_SECRET_ID';
 
+    private const TOKEN_ASSIGNMENT = '=env-token';
+
     private const SECRET_ID_ASSIGNMENT = '=the-secret-id';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = ['vault.example.com'];
+    }
 
     protected function tearDown(): void
     {
         putenv(self::TOKEN_ENV);
         putenv(self::SECRET_ID_ENV);
+        unset($GLOBALS['TYPO3_CONF_VARS']);
 
         parent::tearDown();
     }
@@ -46,7 +56,7 @@ final class HashiCorpAuthenticatorTest extends TestCase
     #[Test]
     public function tokenMethodPrefersTheEnvironmentOverTheStoredToken(): void
     {
-        putenv(self::TOKEN_ENV . '=env-token');
+        putenv(self::TOKEN_ENV . self::TOKEN_ASSIGNMENT);
         $http = new RecordingHttpClient();
 
         $token = $this->authenticator($http, authMethod: 'token', token: 'stored-token')->token();
@@ -70,6 +80,44 @@ final class HashiCorpAuthenticatorTest extends TestCase
         $this->expectExceptionCode(1794400004);
 
         $this->authenticator(new RecordingHttpClient(), authMethod: 'token')->token();
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function authMethods(): iterable
+    {
+        yield 'token environment variable' => ['token', '', ''];
+        yield 'AppRole secret id' => ['approle', 'role-1', ''];
+        yield 'Kubernetes token file' => ['kubernetes', '', 'typo3'];
+    }
+
+    #[Test]
+    #[DataProvider('authMethods')]
+    public function anUnapprovedDestinationIsRefusedForEveryCredentialSource(
+        string $authMethod,
+        string $roleId,
+        string $kubernetesRole,
+    ): void {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [];
+        putenv(self::TOKEN_ENV . self::TOKEN_ASSIGNMENT);
+        putenv(self::SECRET_ID_ENV . self::SECRET_ID_ASSIGNMENT);
+        $http = new RecordingHttpClient();
+
+        try {
+            $this->authenticator(
+                $http,
+                authMethod: $authMethod,
+                token: 'stored-token',
+                roleId: $roleId,
+                kubernetesRole: $kubernetesRole,
+            )->token();
+            self::fail('An unapproved credential destination must be refused.');
+        } catch (HashiCorpException $e) {
+            self::assertSame(1794400016, $e->getCode());
+        }
+
+        self::assertSame([], $http->requests);
     }
 
     #[Test]
@@ -167,6 +215,21 @@ final class HashiCorpAuthenticatorTest extends TestCase
         $authenticator->token();
 
         self::assertCount(1, $http->requests);
+    }
+
+    #[Test]
+    public function aMemoisedTokenIsRefusedAfterDestinationApprovalIsRemoved(): void
+    {
+        putenv(self::TOKEN_ENV . self::TOKEN_ASSIGNMENT);
+        $authenticator = $this->authenticator(new RecordingHttpClient(), authMethod: 'token');
+
+        self::assertSame('env-token', $authenticator->token());
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [];
+
+        $this->expectException(HashiCorpException::class);
+        $this->expectExceptionCode(1794400016);
+
+        $authenticator->token();
     }
 
     #[Test]

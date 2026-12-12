@@ -39,9 +39,17 @@ final class HashiCorpKvClientTest extends TestCase
 
     private const NOT_FOUND_BODY = '{"errors":[]}';
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = ['vault.example.com'];
+    }
+
     protected function tearDown(): void
     {
         putenv(self::SECRET_ID_ENV);
+        unset($GLOBALS['TYPO3_CONF_VARS']);
 
         parent::tearDown();
     }

@@ -65,7 +65,8 @@ final class HashiCorpAdapterSafetyTest extends AbstractHashiCorpContainerTestCas
         $failure = $this->thrownBy(static fn () => $service->store($identifier, 'value'));
 
         self::assertInstanceOf(HashiCorpException::class, $failure);
-        self::assertSame(1794400007, $failure->getCode(), 'the secure client refuses the unlisted loopback address');
+        self::assertSame(1794400016, $failure->getCode(), 'The authenticator must reject the host before transport.');
+        self::assertSame(404, $this->server->readKey($identifier)['status'], 'The refused write must leave no remote secret.');
         self::assertSame(0, $this->countRows($identifier));
     }
 

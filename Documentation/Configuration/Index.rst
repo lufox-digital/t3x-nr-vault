@@ -123,8 +123,11 @@ Configure nr-vault in :guilabel:`Admin Tools > Settings > Extension Configuratio
    Required by the ``transit`` master key provider and the ``hashicorp``
    storage adapter. The storage adapter requires ``https`` (see
    :confval:`hashicorp.allowInsecureHttp <ext-nrvault-hashicorp-allowInsecureHttp>`),
-   a bare origin without credentials, path, query or fragment, and a literal
-   ``allowed_hosts`` entry when the address is private or loopback.
+   a bare origin without credentials, path, query or fragment.
+   Before either integration reads a Vault credential, the host must have a
+   literal entry in the filesystem-controlled
+   :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']` list.
+   This requirement also applies to public hosts, and wildcards do not count.
 
 .. confval:: hashicorp.authMethod
    :name: ext-nrvault-hashicorp-authMethod
@@ -1015,6 +1018,19 @@ Configure in extension settings:
 -  :confval:`hashicorp.tokenEnvVar <ext-nrvault-hashicorp-tokenEnvVar>`: VAULT_TOKEN
 -  :confval:`hashicorp.transitMount <ext-nrvault-hashicorp-transitMount>`: transit
 -  :confval:`hashicorp.transitKeyName <ext-nrvault-hashicorp-transitKeyName>`: nr-vault-master
+
+.. important::
+
+   Before deploying, include the exact host ``vault.example.com`` in
+   ``HTTP.allowed_hosts`` in ``config/system/additional.php``.
+   An empty list previously allowed public hosts that passed the address
+   checks. Once the list has an entry, other nr-vault requests require a
+   matching host or wildcard. Include all existing API and OAuth token
+   destinations. A wildcard alone never authorizes Vault credentials.
+
+   The host entry also lets an enabled audit webhook reach a private Vault
+   host. It covers every port and path on that host. Review who can change
+   the webhook URL and restrict outbound traffic to the required services.
 
 Then create and wrap the master key:
 
