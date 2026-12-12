@@ -309,7 +309,20 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     #[DataProvider('skippedOutcomeProvider')]
     public function aSkippedRowWriteRollbackIsLoggedOnceWithItsReason(AwsRestoreOutcome $outcome, string $reason): void
     {
-        $adapter = $this->adapter();
+        $logger = $this->createMock(LoggerInterface::class);
+        if ($outcome === AwsRestoreOutcome::OtherWriter) {
+            $logger->expects(self::once())->method('warning')->with(self::stringContains($reason), ['secret' => 'api_key']);
+            $logger->expects(self::never())->method('critical');
+        } else {
+            $logger->expects(self::never())->method('warning');
+            $logger->expects(self::once())->method('critical')->with(self::stringContains($reason), [
+                'secret'            => 'api_key',
+                'failedVersionId'   => 'v2',
+                'previousVersionId' => 'v1',
+            ]);
+        }
+
+        $adapter = $this->adapter(logger: $logger);
         $adapter->store($this->envelopeSecret('api_key'));
 
         $this->failRowWrite  = true;
@@ -321,9 +334,6 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         } catch (RuntimeException $e) {
             self::assertSame(4778462882, $e->getCode(), self::REGISTRY_FAILURE_RETHROWN);
         }
-
-        self::assertCount(1, $this->warnings, 'one warning per skipped rollback');
-        self::assertStringContainsString($reason, $this->warnings[0]);
     }
 
     #[Test]
@@ -1398,7 +1408,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         );
     }
 
-    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true): AwsSecretsManagerAdapter
+    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true, ?LoggerInterface $logger = null): AwsSecretsManagerAdapter
     {
         $repository = $this->repository();
 
@@ -1420,7 +1430,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $masterKey = $this->createMock(MasterKeyProviderInterface::class);
         $masterKey->method('getMasterKey')->willReturnCallback(fn (): string => $this->masterKey);
 
-        $logger = $this->warningLogger();
+        $logger ??= $this->warningLogger();
 
         return new AwsSecretsManagerAdapter(new LocalEncryptionAdapter($repository), $kv, $configuration, new InstallationMarker($masterKey), $this->journal, $logger);
     }

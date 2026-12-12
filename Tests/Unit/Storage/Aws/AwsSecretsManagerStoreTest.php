@@ -747,7 +747,7 @@ final class AwsSecretsManagerStoreTest extends TestCase
     }
 
     #[Test]
-    public function readsThatShowTheReplacedVersionAfterAFailedMoveAreUnconfirmedEvenWhenTheyRepeat(): void
+    public function aStaleReadOfThePreviousVersionDoesNotPreventAConditionalRetry(): void
     {
         $secret   = new FakeSecretsManagerSecret(self::SECRET_NAME);
         $previous = $secret->seed(['v' => 'previous']);
@@ -760,10 +760,10 @@ final class AwsSecretsManagerStoreTest extends TestCase
 
         $before = count($secret->targets());
 
-        self::assertSame(AwsRestoreOutcome::Unconfirmed, $store->restoreToVersionIfCurrent('api_key', ['v' => 'previous'], $ours, $previous));
+        self::assertSame(AwsRestoreOutcome::Applied, $store->restoreToVersionIfCurrent('api_key', ['v' => 'previous'], $ours, $previous));
 
-        self::assertSame(['UpdateSecretVersionStage', 'GetSecretValue'], array_slice($secret->targets(), $before), 'one read of the replaced version decides: no read can confirm it');
-        self::assertSame($ours, $secret->versionLabelled('AWSCURRENT'), 'the move never applied');
+        self::assertSame(['UpdateSecretVersionStage', 'GetSecretValue', 'UpdateSecretVersionStage'], array_slice($secret->targets(), $before));
+        self::assertSame($previous, $secret->versionLabelled('AWSCURRENT'));
         self::assertSame(2, $secret->versionCount());
     }
 

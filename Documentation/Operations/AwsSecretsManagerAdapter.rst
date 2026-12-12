@@ -124,7 +124,7 @@ rotate secrets.
 registry row could not be written. It moves ``AWSCURRENT`` back to the version
 the write replaced, and AWS refuses that move once another writer has written,
 so the other writer's value survives; a move that fails for another reason
-writes nothing and logs a warning naming the secret. The compensations of a
+can require manual reconciliation (see below). The compensations of a
 failed audit write and the rollback of a create do not use it: they behave as
 before, so a writer that lands in their read-then-write or read-then-delete
 gap is still overwritten or deleted. Without the permission the adapter still
@@ -238,6 +238,20 @@ Names that already exist
    is put back as it was; a secret the call created is removed. A rollback that
    is skipped because somebody wrote to the secret since is logged as a
    warning.
+
+Unconfirmed registry rollback
+   When a failed move leaves either the written or the previous version
+   visible, the adapter retries the same conditional move once.
+   If neither call succeeds, the critical log names the secret,
+   ``failedVersionId`` and ``previousVersionId``.
+   Check the version labels and CloudTrail against the registry and audit log.
+   If the previous version is current, no repair is needed.
+   Leave a newer writer's version alone.
+   If the failed version is still current, resolve any permission problem
+   and move ``AWSCURRENT`` with ``RemoveFromVersionId`` set to the failed
+   version and ``MoveToVersionId`` to the verified previous version.
+   Stop if the previous version is missing or AWS refuses the condition.
+   An unconditional write could overwrite a concurrent change.
 
 Half-finished writes
    A crash between the AWS write and the row write leaves an unreferenced secret

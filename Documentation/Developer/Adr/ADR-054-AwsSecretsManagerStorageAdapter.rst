@@ -216,16 +216,20 @@ only while ``AWSCURRENT`` is still that version.
         is safe. If that call succeeds, the rollback is applied; if it fails,
         no move was acknowledged and nothing is written. Because reads can
         lag, that does not prove our write is still current (a first move that
-        applied and lost its answer also ends here), so the warning asks to
+        applied and lost its answer also ends here), so the critical log asks to
         check the secret.
-    -   The version moved back to: unconfirmed. An applied move whose answer
-        was lost shows it, and so does a read that lags behind our own write;
-        no number of reads tells them apart, so this is never counted as
-        applied.
+    -   The previous version: retry the same conditional move once after a
+        short delay, since a stale read can hide the failed update.
+        If the first move applied but its answer was lost, or another writer
+        took over, the version condition prevents the retry from overwriting it.
+        A refused retry leaves the outcome unconfirmed.
     -   Any other version, or none: another writer won, or the secret is gone.
 
-    The adapter logs one warning per skipped rollback, naming the secret and
-    the reason. The row failure is the error the caller sees either way. A read
+    A skipped rollback for another writer produces a warning.
+    Two unacknowledged moves produce a critical reconciliation request with
+    the secret identifier and both version IDs.
+    The caller still receives the registry failure.
+    A read
     of the previous document that names no ``VersionId`` does not fail the
     write: the rollback then uses read-then-write.
 *   **On that path the rollback falls back to read-then-write** only when the
