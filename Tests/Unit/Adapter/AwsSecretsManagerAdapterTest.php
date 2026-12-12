@@ -12,13 +12,20 @@ namespace Netresearch\NrVault\Tests\Unit\Adapter;
 use LogicException;
 use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Configuration\Dto\AwsSecretsConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Crypto\EncryptedData;
+use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
 use Netresearch\NrVault\Exception\ConfigurationException;
+use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Storage\Aws\AwsRestoreOutcome;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
 use Netresearch\NrVault\Storage\Aws\AwsVersionedSecretStoreInterface;
@@ -31,8 +38,10 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\AbstractLogger;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Stringable;
+use Throwable;
 
 #[CoversClass(AwsSecretsManagerAdapter::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -56,6 +65,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     private array $awsCalls = [];
 
     private bool $failRowWrite = false;
+
+    private bool $failAwsDestroy = false;
 
     private bool $failRowDelete = false;
 
@@ -846,6 +857,74 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         self::assertSame($theirs, $this->aws['api_key']);
     }
 
+    /**
+     * @return array<string, array{bool, bool}>
+     */
+    public static function auditFailureProvider(): array
+    {
+        return [
+            'new secret'         => [false, false],
+            'adopted secret'     => [true, false],
+            'completion'         => [false, true],
+            'adopted completion' => [true, true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('auditFailureProvider')]
+    public function vaultReportsFailedAuditCompensationAndKeepsThePointer(bool $adopt, bool $complete): void
+    {
+        $adapter = $this->adapter();
+        if ($adopt) {
+            $adapter->store($this->envelopeSecret('api_key'));
+            $adapter->releaseStore('api_key');
+            unset($this->rows['api_key']);
+            $this->awsWritesAllowed = 1;
+        } else {
+            $this->failAwsDestroy = true;
+        }
+
+        if ($complete) {
+            $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
+        }
+
+        $access = $this->createMock(AccessControlServiceInterface::class);
+        $access->method('canCreate')->willReturn(true);
+        $access->method('canWrite')->willReturn(true);
+        $access->method('isGranted')->willReturn(true);
+        $access->method('getCurrentActorType')->willReturn('cli');
+        $access->method('getCurrentActorUid')->willReturn(1);
+        $crypto = $this->createMock(EncryptionServiceInterface::class);
+        $crypto->method('encrypt')->willReturn(new EncryptedData('ciphertext', 'wrapped', 'nonce1', 'nonce2', 'checksum'));
+        $audit = $this->createMock(AuditLogServiceInterface::class);
+        $audit->expects(self::once())->method('log')->willThrowException(new AuditWriteException('audit failed', 4778462886));
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::once())->method('critical')->with(self::stringContains('Manual reconciliation required'), self::anything());
+        $vault = new VaultService(
+            $adapter,
+            $crypto,
+            $access,
+            $audit,
+            $this->createMock(ExtensionConfigurationInterface::class),
+            $this->createMock(VaultHttpClientFactoryInterface::class),
+            logger: $logger,
+        );
+
+        try {
+            $vault->store('api_key', 'test value');
+            self::fail('The failed audit must propagate.');
+        } catch (Throwable $failure) {
+            self::assertInstanceOf(AuditWriteException::class, $failure);
+            self::assertSame(4778462886, $failure->getCode());
+            $rollback = $failure->getPrevious();
+            self::assertInstanceOf(SimulatedFailureException::class, $rollback);
+            self::assertSame($adopt ? 4778462884 : 4778462885, $rollback->getCode());
+        }
+
+        self::assertSame('aws', $this->rows['api_key']->getAdapter());
+        self::assertSame('ciphertext', $adapter->retrieve('api_key')?->getEncryptedValue());
+    }
+
     #[Test]
     public function aFailedCreateAuditPutsAnAdoptedSecretBackInsteadOfDestroyingIt(): void
     {
@@ -927,6 +1006,20 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertEquals($orphan, $this->aws['api_key'], 'the adopted secret is back, not destroyed');
         self::assertSame([], $this->restoredToVersions, 'an audit-failure compensation is not conditional (#567 covers only the row-write rollback)');
+    }
+
+    #[Test]
+    public function aSkippedCompletionRollbackKeepsTheConcurrentWritersPointer(): void
+    {
+        $adapter               = $this->adapter();
+        $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
+
+        $adapter->store($this->envelopeSecret('api_key')->withUid(1));
+        $this->awsWrite('api_key', ['somebody' => 'else']);
+        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+
+        self::assertSame('aws', $this->rows['api_key']->getAdapter());
+        self::assertSame(['somebody' => 'else'], $this->aws['api_key']);
     }
 
     #[Test]
@@ -1266,6 +1359,10 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     public function awsDestroy(string $identifier): void
     {
+        if ($this->failAwsDestroy) {
+            throw new SimulatedFailureException('aws delete refused', 4778462885);
+        }
+
         $this->awsCalls[] = 'destroy:' . $identifier;
         unset($this->aws[$identifier], $this->versions[$identifier], $this->history[$identifier]);
     }

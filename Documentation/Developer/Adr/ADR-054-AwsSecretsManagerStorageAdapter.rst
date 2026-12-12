@@ -245,8 +245,10 @@ only while ``AWSCURRENT`` is still that version.
     the write or delete is overwritten or deleted. The update compensation of
     :php:`VaultService` stores the previous row again
     (``adapter->store($existing)``), which writes the previous envelope as a new
-    version without any version check. A rollback that fails in these paths is
-    logged as a warning, as before.
+    version without any version check. If restoring or deleting the secret throws, the
+    adapter keeps the AWS pointer and propagates the exception.
+    :php:`VaultService` logs a critical reconciliation request and chains the
+    rollback failure onto the :php:`AuditWriteException`.
 *   **A writer between the adapter's read and its write is still discarded.**
     The adapter reads the previous document, then writes. A writer whose
     version lands between the two is displaced by our write, and the rollback

@@ -113,7 +113,10 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
                 // took over is put back.
                 $entry = $this->journal->take(self::IDENTIFIER, $identifier);
                 if ($entry !== null) {
-                    $this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, true);
+                    if (!$this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, compensatingAudit: true)) {
+                        // A newer writer still needs its AWS pointer.
+                        return $existing ?? $secret;
+                    }
                 } else {
                     $previous = $this->readOwned($identifier);
                     $this->store->destroy($identifier);
@@ -188,7 +191,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             return;
         }
 
-        $rolledBack = $this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, true);
+        $rolledBack = $this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, compensatingAudit: true);
         if (!$rolledBack) {
             // The secret is at a version somebody else wrote since. Its row stays,
             // so the value that writer reported as stored keeps its pointer.
@@ -291,7 +294,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     }
 
     /**
-     * Take back an AWS write after the row could not be written. A first insert
+     * Take back an AWS write after a registry or audit failure. A first insert
      * removes the secret it created, unless a row for the identifier exists by
      * now: a concurrent create that won the unique key owns it. An update puts
      * the previous envelope back as a new version; after a failed row write,
@@ -303,7 +306,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
      * @param string|null               $previousVersion The version $previous was read from; only the row-write
      *                                                   rollback in store() passes it
      */
-    private function undoAwsWrite(string $identifier, #[SensitiveParameter] ?array $previous, ?string $version, bool $rowIsBeingRemoved = false, ?string $previousVersion = null): bool
+    private function undoAwsWrite(string $identifier, #[SensitiveParameter] ?array $previous, ?string $version, bool $compensatingAudit = false, ?string $previousVersion = null): bool
     {
         try {
             if ($version === null) {
@@ -316,7 +319,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
                 $applied = $outcome === AwsRestoreOutcome::Applied;
             } elseif ($previous !== null) {
                 $applied = $this->store->restoreIfCurrent($identifier, $previous, $version);
-            } elseif ($rowIsBeingRemoved || !$this->registry->exists($identifier)) {
+            } elseif ($compensatingAudit || !$this->registry->exists($identifier)) {
                 $applied = $this->store->destroyIfCurrent($identifier, $version);
             } else {
                 return true;
@@ -328,10 +331,15 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
             return $applied;
         } catch (Throwable $e) {
-            // The original failure is the one to report.
+            // VaultService must keep the row and report a failed compensation.
+            // Only a failed registry write has an earlier error to preserve here.
+            if ($compensatingAudit) {
+                throw $e;
+            }
+
             $this->warnRollbackFailed($identifier, $e);
 
-            return true;
+            return false;
         }
     }
 

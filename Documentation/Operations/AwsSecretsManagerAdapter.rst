@@ -275,8 +275,11 @@ Audit
    when ``auditReads`` is enabled. When the audit write of a mutation fails, the
    previous state is restored on a best-effort, conditional basis: the rollback
    is skipped when somebody wrote to the AWS secret since, or when AWS refuses
-   it. Either case is logged as a warning, and the secret and its row then need
-   a manual check. Unlike local secrets, the AWS
+   it. A changed version produces a warning.
+   If a restore or delete throws during create or completion compensation,
+   the registry retains the AWS pointer and the vault logs a critical error.
+   Check the secret and its row before retrying.
+   Unlike local secrets, the AWS
    write and the database write are not one transaction: a crash after the AWS
    write and before the audit write persists the change without an audit entry.
    CloudTrail records every call to Secrets Manager, so compare writes and
