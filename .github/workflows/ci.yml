@@ -53,6 +53,12 @@ jobs:
       # the full gate set by hand, which is how the vault:store doc drift
       # went unnoticed (#308).
       run-repo-checks: true
+      # release-evidence.yml runs PHPStan as a blocking step after a fresh
+      # composer install, so it analyses against the newest PHPUnit. The
+      # unpinned PHPStan job here does the same, but only warns by default:
+      # the v1.13.1 tag failed its release run on a deprecation this job had
+      # already reported as a warning on the release PR.
+      phpstan-unpinned-blocking: true
       upload-coverage: true
       upload-test-results: true
       coverage-tool: 'xdebug'
