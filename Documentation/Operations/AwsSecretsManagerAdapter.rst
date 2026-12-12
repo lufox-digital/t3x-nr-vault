@@ -222,7 +222,20 @@ Behaviour you should know
 Failure
    An AWS outage or rejected credentials make the secrets stored in AWS
    unreadable and new secrets unwritable; secrets stored locally are unaffected.
-   On store, AWS is written first: a failure leaves no row behind.
+   A refused AWS write leaves no new registry row behind.
+
+Registry writes
+   With the stock repository and a single database connection, nr-vault
+   saves the row and both group lists in a transaction before sending the
+   AWS write. A database statement failure cannot publish a new version.
+   The row stays locked until AWS responds and the transaction ends.
+   If a database commit fails after AWS accepted a write, check the row,
+   the audit log and the version named by ``publishedVersionId`` in the
+   critical log before retrying. The commit may have reached the database.
+
+   With a custom repository, split database connections or an existing
+   transaction, the adapter writes to AWS first and attempts to take the
+   write back if the registry rejects it.
 
 Names that already exist
    A new secret is created, never written over an existing AWS secret. If the
@@ -254,7 +267,7 @@ Unconfirmed registry rollback
    An unconditional write could overwrite a concurrent change.
 
 Half-finished writes
-   A crash between the AWS write and the row write leaves an unreferenced secret
+   A crash between the AWS write and the database commit leaves an unreferenced secret
    in AWS, which the next store of that identifier overwrites. A row whose AWS
    secret is missing is reported as an error when the value is read (code
    ``1794500009``), never returned as an empty secret. ``vault:delete`` and

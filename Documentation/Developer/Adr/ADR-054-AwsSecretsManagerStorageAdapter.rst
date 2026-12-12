@@ -57,7 +57,18 @@ Same as ADR-053
 *   **Per-row routing.** Each row routes by its own ``adapter`` column. A secret
     stored locally before the switch stays local; a new secret, and a row that
     exists without a value, goes to AWS. Nothing migrates existing secrets.
-*   **Order of writes.** AWS is written first, then the row. A failed first
+*   **Order of writes.** The stock registry saves the pointer and both group
+    tiers in a database transaction before publishing the envelope (#587).
+    A rejected statement leaves the current AWS version untouched, even if
+    the role cannot move staging labels. An AWS refusal rolls the database
+    transaction back. The row stays locked during the remote write. The
+    transaction ends before the service writes its audit record.
+    A lost database commit response after AWS accepted the write needs
+    reconciliation. The adapter logs the published version at critical
+    severity and leaves it in place because the commit may have succeeded.
+*   **Compensating writes.** A custom repository, database connections split
+    across the registry tables or a caller-owned transaction prevents the
+    adapter from owning that commit. It writes AWS first. A failed first
     insert removes the AWS secret it just created, unless a row for the
     identifier exists by now. A failed row update moves ``AWSCURRENT`` back to
     the version it replaced when the store implements

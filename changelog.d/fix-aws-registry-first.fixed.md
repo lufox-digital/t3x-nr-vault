@@ -1,0 +1,1 @@
+- A failed registry statement no longer publishes a new AWS Secrets Manager version when nr-vault owns the database transaction. A refused AWS write rolls back the registry row and both group lists (#587).

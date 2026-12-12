@@ -24,6 +24,7 @@ use Netresearch\NrVault\Storage\InstallationMarker;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
 use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
 
 use function array_key_exists;
 use function in_array;
@@ -47,10 +48,10 @@ use function is_string;
  * AWS. A row bound to a different external adapter is refused rather than
  * rebound: moving it would leave the other store's object behind.
  *
- * Write order is AWS first, then the row. A crash between the two leaves an
- * unreferenced AWS secret, which the next store of the same identifier
- * overwrites. A delete removes the AWS secret first and the row second, so a
- * delete that fails half-way can be repeated.
+ * With a standalone registry transaction, save the pointer and ACLs before
+ * publishing the envelope and commit only after AWS accepts it. Otherwise
+ * compensate an unsuccessful registry write as described in ADR-054.
+ * A delete removes the AWS secret first so it can be repeated.
  */
 final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, VaultAdapterInterface
 {
@@ -97,85 +98,15 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->assertNotBoundElsewhere($existing);
         $this->assertNotBoundElsewhere($secret);
 
-        // A write without a value has nothing to put into AWS. Restoring a
-        // valueless row that is, or just was, bound to AWS also removes the
-        // value written since, so the restore is complete; the previous object
-        // is put back if the row write fails.
         if (($secret->getEncryptedValue() ?? '') === '') {
-            $boundToAws = $secret->getAdapter() === self::IDENTIFIER
-                || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
-            $previous = null;
-            if ($boundToAws) {
-                $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
-                // This is also the compensation of a failed audit write on the
-                // FormEngine completion path. A store recorded in this request is
-                // taken back exactly: a secret it created is destroyed, one it
-                // took over is put back.
-                $entry = $this->journal->take(self::IDENTIFIER, $identifier);
-                if ($entry !== null) {
-                    if (!$this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, compensatingAudit: true)) {
-                        // A newer writer still needs its AWS pointer.
-                        return $existing ?? $secret;
-                    }
-                } else {
-                    $previous = $this->readOwned($identifier);
-                    $this->store->destroy($identifier);
-                }
-            }
-
-            try {
-                return $this->registry->store($secret, $persistGroupRelations);
-            } catch (Throwable $e) {
-                if ($previous !== null) {
-                    $this->restore($identifier, $previous);
-                }
-
-                throw $e;
-            }
+            return $this->storeWithoutValue($secret, $existing, $persistGroupRelations);
         }
 
         if (!$this->belongsInAws($existing)) {
             return $this->registry->store($secret, $persistGroupRelations);
         }
 
-        $payload = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
-        $bound   = $existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER;
-
-        // A row bound to AWS owns its secret. For any other row the name may
-        // belong to somebody else: the secret is created, never overwritten,
-        // unless it is an earlier write of nr-vault for this very identifier
-        // (an unreferenced one left by a crash). Every write reports the
-        // version id it created; taking a write back is applied only while the
-        // secret is still at that version, and no payload is compared. The
-        // checks and their remaining windows are described in ADR-054.
-        // The previous document and its version id come from one read, so a
-        // failed row write can move AWSCURRENT back to exactly that version
-        // (#567).
-        $read = null;
-        if ($bound) {
-            $this->assertOwnsLocation($existing);
-            $read = $this->readOwnedWithVersion($identifier);
-        }
-
-        if ($read !== null) {
-            $version = $this->store->write($identifier, $payload);
-        } else {
-            [$read, $version] = $this->createOrAdopt($identifier, $payload);
-        }
-
-        $previous = $read['data'] ?? null;
-
-        $row = $secret->withExternalStorage(self::IDENTIFIER, $this->store->reference($identifier));
-        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
-
-        try {
-            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
-        } catch (Throwable $e) {
-            $this->journal->forget(self::IDENTIFIER, $identifier);
-            $this->undoAwsWrite($identifier, $previous, $version, previousVersion: $read['versionId'] ?? null);
-
-            throw $e;
-        }
+        return $this->storeInAws($secret, $existing, $persistGroupRelations);
     }
 
     public function compensateCreate(string $identifier): void
@@ -293,6 +224,140 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->registry->incrementReadCount($uid);
     }
 
+    private function storeInAws(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret
+    {
+        $identifier = $secret->getIdentifier();
+        $payload    = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
+        $bound      = $existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER;
+
+        // A row bound to AWS owns its secret. For any other row the name may
+        // belong to somebody else: the secret is created, never overwritten,
+        // unless it is an earlier write of nr-vault for this very identifier
+        // (an unreferenced one left by a crash). Every write reports the
+        // version id it created; taking a write back is applied only while the
+        // secret is still at that version, and no payload is compared. The
+        // checks and their remaining windows are described in ADR-054.
+        // The previous document and its version id come from one read, so a
+        // failed row write can move AWSCURRENT back to exactly that version
+        // (#567).
+        $read = null;
+        if ($bound) {
+            $this->assertOwnsLocation($existing);
+            $read = $this->readOwnedWithVersion($identifier);
+        }
+
+        $row        = $secret->withExternalStorage(self::IDENTIFIER, $this->store->reference($identifier));
+        $connection = $this->registry->standaloneWriteConnection();
+        if ($connection instanceof Connection) {
+            // Reject a bad row or ACL before publishing any AWS version. A
+            // refused AWS write rolls the entire registry change back (#587).
+            $published = null;
+
+            try {
+                $saved = $connection->transactional(function () use ($row, $persistGroupRelations, $identifier, $read, $payload, &$published): Secret {
+                    $saved                  = $this->registry->store($row, $persistGroupRelations);
+                    [$previous, $published] = $this->publish($identifier, $payload, $read);
+                    $this->journal->remember(self::IDENTIFIER, $identifier, $previous['data'] ?? null, $published);
+
+                    return $saved;
+                });
+            } catch (Throwable $e) {
+                if ($published !== null) {
+                    // A lost COMMIT response can mean the row actually landed.
+                    // Reverting AWS here could corrupt a committed update.
+                    // SQLite may still hold the native transaction even if
+                    // DBAL reset its nesting level after a failed commit.
+                    $connection->close();
+                    $this->journal->forget(self::IDENTIFIER, $identifier);
+                    $this->logger->critical(
+                        'nr-vault: registry commit uncertain after an AWS write. Reconcile the row and AWS version before retrying.',
+                        ['secret' => $identifier, 'publishedVersionId' => $published],
+                    );
+                } elseif ($e instanceof AwsSecretsManagerException && in_array($e->getCode(), [1794500007, 1794500008], true)) {
+                    $this->logger->critical(
+                        'nr-vault: AWS write outcome uncertain. Check the registry and AWS version before retrying.',
+                        ['secret' => $identifier],
+                    );
+                }
+
+                throw $e;
+            }
+
+            return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+        }
+
+        // Custom repositories, split connections and caller-owned transactions
+        // have no commit boundary we can control.
+        [$read, $version] = $this->publish($identifier, $payload, $read);
+        $previous         = $read['data'] ?? null;
+        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+
+        try {
+            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+        } catch (Throwable $e) {
+            $this->journal->forget(self::IDENTIFIER, $identifier);
+            $this->undoAwsWrite($identifier, $previous, $version, previousVersion: $read['versionId'] ?? null);
+
+            throw $e;
+        }
+    }
+
+    /**
+     * An audit compensation may need to take back a value that completed a
+     * formerly empty record. Keep the pointer if a newer writer owns it.
+     */
+    private function storeWithoutValue(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret
+    {
+        $identifier = $secret->getIdentifier();
+        $boundToAws = $secret->getAdapter() === self::IDENTIFIER
+            || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
+        if (!$boundToAws) {
+            return $this->registry->store($secret, $persistGroupRelations);
+        }
+
+        $previous = null;
+        $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+        // This is also the compensation of a failed audit write on the
+        // FormEngine completion path. A store recorded in this request is
+        // taken back exactly: a secret it created is destroyed, one it
+        // took over is put back.
+        $entry = $this->journal->take(self::IDENTIFIER, $identifier);
+        if ($entry !== null) {
+            if (!$this->undoAwsWrite($identifier, $entry['previous'], is_string($entry['version']) ? $entry['version'] : null, compensatingAudit: true)) {
+                // A newer writer still needs its AWS pointer.
+                return $existing ?? $secret;
+            }
+        } else {
+            $previous = $this->readOwned($identifier);
+            $this->store->destroy($identifier);
+        }
+
+        try {
+            return $this->registry->store($secret, $persistGroupRelations);
+        } catch (Throwable $e) {
+            if ($previous !== null) {
+                $this->restore($identifier, $previous);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed>                                           $payload
+     * @param array{data: array<string, mixed>, versionId: string|null}|null $read
+     *
+     * @return array{0: array{data: array<string, mixed>, versionId: string|null}|null, 1: string}
+     */
+    private function publish(string $identifier, #[SensitiveParameter] array $payload, #[SensitiveParameter] ?array $read): array
+    {
+        if ($read === null) {
+            return $this->createOrAdopt($identifier, $payload);
+        }
+
+        return [$read, $this->store->write($identifier, $payload)];
+    }
+
     /**
      * Take back an AWS write after a registry or audit failure. A first insert
      * removes the secret it created, unless a row for the identifier exists by
@@ -310,7 +375,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     {
         try {
             if ($version === null) {
-                return true;
+                throw AwsSecretsManagerException::malformedResponse('rollback', 'the journal contains no AWS version id');
             }
 
             $outcome = null;
