@@ -1344,7 +1344,7 @@ final class SecretTcaHookTest extends TestCase
         $pool  = $this->poolWith([self::TABLE => $this->recordingConnection($calls)]);
 
         self::assertTrue($this->invokePrivate($this->hookWith($pool), 'revertRow', [5, null]));
-        self::assertSame([['delete', self::TABLE, ['uid' => 5]]], $calls);
+        self::assertSame([['delete', self::TABLE, ['uid' => 5, 'external_reference' => '']]], $calls);
     }
 
     #[Test]
@@ -1553,7 +1553,7 @@ final class SecretTcaHookTest extends TestCase
         $hook->processDatamap_afterAllOperations($this->capturingDataHandler($purgeMessages));
         self::assertSame([], $purgeMessages);
         self::assertSame([
-            ['delete', self::TABLE, ['uid' => 5]],
+            ['delete', self::TABLE, ['uid' => 5, 'external_reference' => '']],
             ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
             ['delete', self::WRITE_GROUPS_MM, ['uid_local' => 5]],
         ], $calls);
@@ -2122,7 +2122,7 @@ final class SecretTcaHookTest extends TestCase
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
         $hook->processDatamap_afterDatabaseOperations('new', self::TABLE, 'NEW1', $fieldArray, $dataHandler);
 
-        self::assertSame([[self::TABLE, ['uid' => 42]]], $deleted, 'the refused creation must be deleted again');
+        self::assertSame([[self::TABLE, ['uid' => 42, 'external_reference' => '']]], $deleted, 'the refused creation must be deleted again');
         self::assertNotSame([], $messages, 'the editor must be told the record was removed');
         self::assertStringContainsString('no vault secret was created', implode(' | ', $messages));
         self::assertStringContainsString('removed again', implode(' | ', $messages));

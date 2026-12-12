@@ -826,7 +826,8 @@ final class SecretTcaHook
      * secret value VaultService refused (per-secret ACL or operation
      * permission) or failed to store.
      *
-     * No secret was created, so no row may be left behind. A surviving row
+     * Remove an empty placeholder only. A failed compensation can leave
+     * a published external secret that still needs its row. An empty row
      * squats the identifier under an owner_uid that
      * enforcePrivilegedColumnPolicy() has just forced to the refused
      * creator, so every later legitimate non-admin create of that identifier
@@ -853,10 +854,9 @@ final class SecretTcaHook
             2,
             null,
             1,
-            'The submitted secret value was not stored, so no vault secret was created — the record was '
-            . ($reverted
-                ? 'removed again.'
-                : 'NOT removable; it holds no secret and must be deleted manually.'),
+            $reverted
+                ? 'The submitted secret value was not stored, so no vault secret was created — the record was removed again.'
+                : 'Vault creation failed. The record may still point to an external secret. Manual reconciliation required.',
         );
     }
 
@@ -1075,7 +1075,7 @@ final class SecretTcaHook
     }
 
     /**
-     * Write the compensating revert: `null` removes the just-created row,
+     * Write the compensating revert: `null` removes a new row without an external pointer,
      * a value map restores the captured pre-change column values.
      *
      * @param array<string, mixed>|null $originalValues
@@ -1089,9 +1089,10 @@ final class SecretTcaHook
         try {
             $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
             if ($originalValues === null) {
-                $connection->delete(self::TABLE, ['uid' => $uid]);
-
-                return true;
+                // A failed audit compensation may have kept a live external
+                // pointer. Test it in the DELETE itself so a concurrent write
+                // cannot lose its row or have its deferred ACLs purged.
+                return $connection->delete(self::TABLE, ['uid' => $uid, 'external_reference' => '']) === 1;
             }
 
             if ($originalValues === []) {

@@ -9,9 +9,16 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\AwsSecretsManagerException;
 use Netresearch\NrVault\Hook\SecretTcaHook;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -48,6 +55,68 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     private const WRITE_MM_TABLE = 'tx_nrvault_secret_writegroups_mm';
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_and_groups.csv';
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function failedCompletionProvider(): array
+    {
+        return [
+            'refused before publication' => [false],
+            'unconfirmed AWS rollback'   => [true],
+        ];
+    }
+
+    #[Test]
+    #[DataProvider('failedCompletionProvider')]
+    public function failedCompletionKeepsOnlyAPublishedPointerAndItsDeferredGroups(bool $published): void
+    {
+        $pool       = $this->getConnectionPool();
+        $connection = $pool->getConnectionForTable(self::SECRET_TABLE);
+        $identifier = 'failed_completion';
+        $reference  = 'eu-central-1:typo3/' . $identifier;
+        $vault      = $this->createMock(VaultServiceInterface::class);
+        $vault->expects(self::once())->method('store')->willReturnCallback(static function () use ($published, $connection, $reference, $identifier): never {
+            if (!$published) {
+                throw AwsSecretsManagerException::requestRejected('CreateSecret', 403, 'AccessDeniedException');
+            }
+
+            // Reproduce the registry state left by an unconfirmed AWS undo.
+            $connection->update(self::SECRET_TABLE, ['adapter' => 'aws', 'external_reference' => $reference], ['identifier' => $identifier]);
+
+            throw new AuditWriteException('Audit failed', 4778462886, AwsSecretsManagerException::rollbackUnconfirmed());
+        });
+
+        $hook = new SecretTcaHook(
+            $vault,
+            self::createStub(AuditLogServiceInterface::class),
+            $this->get(AccessControlServiceInterface::class),
+            self::createStub(SecretRepositoryInterface::class),
+            $pool,
+        );
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], []);
+
+        $fields = ['identifier' => $identifier, 'secret_input' => 'synthetic-value'];
+        $hook->processDatamap_preProcessFieldArray($fields, self::SECRET_TABLE, 'NEW1', $handler);
+        self::assertIsArray($fields);
+        $connection->insert(self::SECRET_TABLE, ['identifier' => $identifier, 'owner_uid' => 1]);
+        $uid                              = (int) $connection->lastInsertId();
+        $handler->substNEWwithIDs['NEW1'] = $uid;
+        $hook->processDatamap_afterDatabaseOperations('new', self::SECRET_TABLE, 'NEW1', $fields, $handler);
+
+        // DataHandler flushes both MM tiers after the per-record hook.
+        foreach ([self::READ_MM_TABLE, self::WRITE_MM_TABLE] as $table) {
+            $pool->getConnectionForTable($table)->insert($table, ['uid_local' => $uid, 'uid_foreign' => 10]);
+        }
+
+        $hook->processDatamap_afterAllOperations($handler);
+
+        self::assertSame($published ? $identifier : '', $this->readColumn($uid, 'identifier'));
+        self::assertSame($published ? $reference : '', $this->readColumn($uid, 'external_reference'));
+        self::assertSame($published ? [10] : [], $this->loadMmGroups(self::READ_MM_TABLE, $uid));
+        self::assertSame($published ? [10] : [], $this->loadMmGroups(self::WRITE_MM_TABLE, $uid));
+    }
 
     #[Test]
     public function metadataChangeIsRevertedWhenAuditWriteFails(): void
