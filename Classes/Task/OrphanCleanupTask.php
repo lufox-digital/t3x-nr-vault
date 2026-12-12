@@ -12,17 +12,23 @@ namespace Netresearch\NrVault\Task;
 use Netresearch\NrVault\Domain\Dto\OrphanReference;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\TechnicalActorException;
+use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Service\OrphanReferenceCheckerInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Throwable;
+use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Authentication\CommandLineUserAuthentication;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Log\LogManager;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Scheduler\Task\AbstractTask;
 
 use function count;
+use function is_numeric;
 use function is_string;
 use function sprintf;
 
@@ -48,21 +54,25 @@ final class OrphanCleanupTask extends AbstractTask
     /** Only check secrets for this specific table (optional). */
     protected string $tableFilter = '';
 
-    /**
-     * @param ConnectionPool|null $connectionPool Unused; kept so that a task an
-     *                                            earlier version serialized
-     *                                            unserializes without a dynamic
-     *                                            property
-     */
+    /** Backend user who created and delegated this task. */
+    protected int $creatorUid = 0;
+
     public function __construct(
-        // @phpstan-ignore property.onlyWritten (kept for tasks serialized by an earlier version)
-        private readonly ?ConnectionPool $connectionPool = null, // NOSONAR php:S1068 — kept for tasks serialized by an earlier version
+        private readonly ?ConnectionPool $connectionPool = null,
         private readonly ?VaultServiceInterface $vaultService = null,
         private readonly ?LogManager $logManager = null,
         private readonly ?SecretRepositoryInterface $secretRepository = null,
         private readonly ?OrphanReferenceCheckerInterface $orphanReferenceChecker = null,
+        private readonly ?TechnicalActorContextInterface $technicalActorContext = null,
     ) {
         parent::__construct();
+
+        // TYPO3 13 serializes the task object. On TYPO3 14 this value is
+        // only for unsaved tasks, as the scheduler constructs a fresh object.
+        $backendUser = $GLOBALS['BE_USER'] ?? null;
+        if ($backendUser instanceof BackendUserAuthentication && !$backendUser instanceof CommandLineUserAuthentication) {
+            $this->creatorUid = $backendUser->getUserId() ?? 0;
+        }
     }
 
     /**
@@ -96,10 +106,50 @@ final class OrphanCleanupTask extends AbstractTask
 
     public function execute(): bool
     {
+        $awareLogger = $this->getLogger();
+        $logger      = $awareLogger ?? new NullLogger();
+        $creatorUid  = $this->resolveCreatorUid();
+
+        try {
+            if ($creatorUid <= 0) {
+                throw TechnicalActorException::invalidUid($creatorUid);
+            }
+
+            return $this->getTechnicalActorContext()->runAs(
+                $creatorUid,
+                fn (): bool => $this->executeAsCreator($logger, $awareLogger),
+            );
+        } catch (TechnicalActorException $e) {
+            // Invalid, deleted, disabled, time-restricted and legacy tasks
+            // without a captured creator all fail before the vault is scanned.
+            $logger->error('Vault orphan cleanup creator cannot be used', [
+                'creatorUid' => $creatorUid,
+                'error'      => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * Return additional information for the scheduler module display.
+     */
+    public function getAdditionalInformation(): string
+    {
+        $info   = [];
+        $info[] = sprintf('Retention: %d days', $this->retentionDays);
+
+        if ($this->tableFilter !== '') {
+            $info[] = sprintf('Table filter: %s', $this->tableFilter);
+        }
+
+        return implode(', ', $info);
+    }
+
+    private function executeAsCreator(LoggerInterface $logger, ?LoggerInterface $awareLogger): bool
+    {
         $vaultService = $this->getVaultService();
         $repository   = $this->getSecretRepository();
-        $awareLogger  = $this->getLogger();
-        $logger       = $awareLogger ?? new NullLogger();
         $checker      = $this->getOrphanReferenceChecker();
 
         $logger->info('Starting vault orphan cleanup', [
@@ -122,16 +172,8 @@ final class OrphanCleanupTask extends AbstractTask
 
         do {
             $page = $repository->findPaginatedAfterUid($afterUid, self::PAGE_SIZE);
-            if ($page === []) {
-                break;
-            }
-
             foreach ($page as $secret) {
-                $uid = $secret->getUid();
-                if ($uid !== null) {
-                    $afterUid = max($afterUid, $uid);
-                }
-
+                $afterUid  = max($afterUid, $secret->getUid() ?? $afterUid);
                 $reference = $this->resolveOrphanReference($secret->getMetadata());
                 if (!$reference instanceof OrphanReference) {
                     continue;
@@ -159,21 +201,6 @@ final class OrphanCleanupTask extends AbstractTask
         ]);
 
         return $success;
-    }
-
-    /**
-     * Return additional information for the scheduler module display.
-     */
-    public function getAdditionalInformation(): string
-    {
-        $info   = [];
-        $info[] = sprintf('Retention: %d days', $this->retentionDays);
-
-        if ($this->tableFilter !== '') {
-            $info[] = sprintf('Table filter: %s', $this->tableFilter);
-        }
-
-        return implode(', ', $info);
     }
 
     /**
@@ -232,6 +259,33 @@ final class OrphanCleanupTask extends AbstractTask
     private function getOrphanReferenceChecker(): OrphanReferenceCheckerInterface
     {
         return $this->orphanReferenceChecker ?? GeneralUtility::makeInstance(OrphanReferenceCheckerInterface::class);
+    }
+
+    private function getTechnicalActorContext(): TechnicalActorContextInterface
+    {
+        return $this->technicalActorContext ?? GeneralUtility::makeInstance(TechnicalActorContextInterface::class);
+    }
+
+    private function resolveCreatorUid(): int
+    {
+        $taskUid = $this->getTaskUid();
+        if ($taskUid === 0 || (new Typo3Version())->getMajorVersion() < 14) {
+            return $this->creatorUid;
+        }
+
+        // TYPO3 14 rehydrates a new instance under the runner's identity.
+        // Never trust the runner or the task's editable parameters. Only the
+        // DataHandler insert hook can assign the separate creator column.
+        $pool = $this->connectionPool ?? GeneralUtility::makeInstance(ConnectionPool::class);
+        $uid  = $pool->getConnectionForTable('tx_scheduler_task')
+            ->select(
+                ['nr_vault_creator_uid'],
+                'tx_scheduler_task',
+                ['uid' => $taskUid, 'tasktype' => self::class, 'deleted' => 0],
+            )
+            ->fetchOne();
+
+        return is_numeric($uid) ? (int) $uid : 0;
     }
 
     /**

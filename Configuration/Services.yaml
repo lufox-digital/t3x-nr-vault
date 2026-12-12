@@ -53,6 +53,7 @@ services:
   #   - VaultServiceInterface: 3 sites (Form/Element/Task)
   #   - SecretRepositoryInterface: OrphanCleanupTask scheduler context
   #   - OrphanReferenceCheckerInterface: OrphanCleanupTask scheduler context
+  #   - TechnicalActorContextInterface: OrphanCleanupTask creator scope
   # Every other alias resolves via constructor DI only and can stay private.
 
   Netresearch\NrVault\Configuration\ExtensionConfigurationInterface:
@@ -92,6 +93,9 @@ services:
 
   Netresearch\NrVault\Security\TechnicalActorContextInterface:
     alias: Netresearch\NrVault\Security\TechnicalActorContext
+    # public: OrphanCleanupTask is unserialized outside the DI container and
+    # resolves the creator-scoped context lazily before scanning the vault.
+    public: true
 
   # public: integrator PHP (a userFunc, DataProcessor or eID handler) resolves
   # this via GeneralUtility::makeInstance(FrontendPlaceholderPolicyInterface::class)

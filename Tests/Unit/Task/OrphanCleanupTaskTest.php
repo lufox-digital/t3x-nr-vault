@@ -14,7 +14,9 @@ use Doctrine\DBAL\Schema\AbstractSchemaManager;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\TechnicalActorException;
 use Netresearch\NrVault\Exception\VaultException;
+use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Service\OrphanReferenceChecker;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
@@ -56,14 +58,28 @@ final class OrphanCleanupTaskTest extends TestCase
 
     private LoggerInterface&MockObject $logger;
 
+    private TechnicalActorContextInterface&MockObject $technicalActorContext;
+
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->vaultService     = $this->createMock(VaultServiceInterface::class);
-        $this->connectionPool   = $this->createMock(ConnectionPool::class);
-        $this->secretRepository = $this->createMock(SecretRepositoryInterface::class);
-        $this->logger           = $this->createMock(LoggerInterface::class);
+        $this->vaultService          = $this->createMock(VaultServiceInterface::class);
+        $this->connectionPool        = $this->createMock(ConnectionPool::class);
+        $this->secretRepository      = $this->createMock(SecretRepositoryInterface::class);
+        $this->logger                = $this->createMock(LoggerInterface::class);
+        $this->technicalActorContext = $this->createMock(TechnicalActorContextInterface::class);
+        $this->technicalActorContext
+            ->method('runAs')
+            ->willReturnCallback(static function (int $creatorUid, callable $callback): mixed {
+                self::assertSame(1, $creatorUid);
+
+                return $callback();
+            });
+
+        $creator = $this->createMockBackendUser();
+        $creator->method('getUserId')->willReturn(1);
+        $GLOBALS['BE_USER'] = $creator;
 
         // Mock GeneralUtility::makeInstance
         $logManager = $this->createMock(LogManager::class);
@@ -76,13 +92,83 @@ final class OrphanCleanupTaskTest extends TestCase
         GeneralUtility::addInstance(VaultServiceInterface::class, $this->vaultService);
         GeneralUtility::addInstance(ConnectionPool::class, $this->connectionPool);
         GeneralUtility::addInstance(SecretRepositoryInterface::class, $this->secretRepository);
+        GeneralUtility::addInstance(TechnicalActorContextInterface::class, $this->technicalActorContext);
         GeneralUtility::setSingletonInstance(LogManager::class, $logManager);
     }
 
     protected function tearDown(): void
     {
+        unset($GLOBALS['BE_USER']);
         GeneralUtility::purgeInstances();
         parent::tearDown();
+    }
+
+    #[Test]
+    public function taskParametersCannotOverrideTheCapturedCreator(): void
+    {
+        $this->secretRepository->method('findPaginatedAfterUid')->willReturn([]);
+
+        $creator = $this->createMockBackendUser(uid: 42);
+        $creator->method('getUserId')->willReturn(42);
+        $GLOBALS['BE_USER'] = $creator;
+
+        $actorContext = $this->createMock(TechnicalActorContextInterface::class);
+        $actorContext
+            ->expects($this->once())
+            ->method('runAs')
+            ->with(42, self::isCallable())
+            ->willReturnCallback(static fn (int $creatorUid, callable $callback): mixed => $callback());
+
+        $task = new OrphanCleanupTask(
+            $this->connectionPool,
+            $this->vaultService,
+            null,
+            $this->secretRepository,
+            new OrphanReferenceChecker($this->connectionPool),
+            $actorContext,
+        );
+        // Simulate execution with a different ambient identity.
+        $GLOBALS['BE_USER'] = $this->createMockBackendUser(isAdmin: true);
+        $task->setTaskParameters(['nr_vault_creator_uid' => 1]);
+
+        self::assertTrue($task->execute());
+    }
+
+    #[Test]
+    public function missingCreatorCannotFallBackToTheRunner(): void
+    {
+        unset($GLOBALS['BE_USER']);
+        $task               = $this->createTask();
+        $GLOBALS['BE_USER'] = $this->createMockBackendUser(isAdmin: true);
+        $this->technicalActorContext->expects($this->never())->method('runAs');
+        $this->secretRepository->expects($this->never())->method('findPaginatedAfterUid');
+
+        self::assertFalse($task->execute());
+    }
+
+    #[Test]
+    public function unresolvedTaskCreatorFailsBeforeVaultScan(): void
+    {
+        $this->secretRepository->expects($this->never())->method('findPaginatedAfterUid');
+        $this->vaultService->expects($this->never())->method('delete');
+
+        $actorContext = $this->createMock(TechnicalActorContextInterface::class);
+        $actorContext
+            ->expects($this->once())
+            ->method('runAs')
+            ->with(1, self::isCallable())
+            ->willThrowException(TechnicalActorException::userDisabled(1));
+
+        $task = new OrphanCleanupTask(
+            $this->connectionPool,
+            $this->vaultService,
+            null,
+            $this->secretRepository,
+            new OrphanReferenceChecker($this->connectionPool),
+            $actorContext,
+        );
+
+        self::assertFalse($task->execute());
     }
 
     #[Test]
@@ -1200,6 +1286,7 @@ final class OrphanCleanupTaskTest extends TestCase
             $logManager,
             $this->secretRepository,
             new OrphanReferenceChecker($this->connectionPool),
+            $this->technicalActorContext,
         );
     }
 

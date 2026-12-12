@@ -16,11 +16,13 @@ use Netresearch\NrVault\Hook\Dto\PendingSecret;
 use Netresearch\NrVault\Service\VaultFieldPermission;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use Throwable;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Authentication\CommandLineUserAuthentication;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -155,6 +157,33 @@ final class DataHandlerHook
         private readonly FlexFormVaultHook $flexFormVaultHook,
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
     ) {}
+
+    /**
+     * TYPO3 14 recreates scheduler tasks at execution time. Bind cleanup to
+     * the authenticated creator on insert, outside the editable TCA fields
+     * and JSON parameters. Other hooks may have cancelled the write.
+     */
+    public function processDatamap_postProcessFieldArray(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+        string $status,
+        string $table,
+        string|int $id,
+        mixed &$fieldArray,
+        DataHandler $dataHandler,
+    ): void {
+        if ($table !== 'tx_scheduler_task' || !is_array($fieldArray)) {
+            return;
+        }
+
+        unset($fieldArray['nr_vault_creator_uid']);
+        if ($status !== 'new' || ($fieldArray['tasktype'] ?? null) !== OrphanCleanupTask::class) {
+            return;
+        }
+
+        $user = $dataHandler->BE_USER;
+        if (!$user instanceof CommandLineUserAuthentication) {
+            $fieldArray['nr_vault_creator_uid'] = $user->getUserId() ?? 0;
+        }
+    }
 
     /**
      * Called before database operations.
