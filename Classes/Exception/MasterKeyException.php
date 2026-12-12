@@ -151,4 +151,15 @@ final class MasterKeyException extends VaultException
             1754100007,
         );
     }
+
+    /**
+     * Transit provider: credentials cannot be read for an unapproved host.
+     */
+    public static function transitCredentialDestinationNotAllowed(): self
+    {
+        return new self(
+            'HashiCorp Vault Transit credentials may only be read for a host listed literally in the TYPO3 HTTP allowed_hosts setting.',
+            1754100008,
+        );
+    }
 }

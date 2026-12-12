@@ -121,7 +121,10 @@ Configure nr-vault in :guilabel:`Admin Tools > Settings > Extension Configuratio
 
    Vault server base address, e.g. :samp:`https://vault.example.com:8200`.
    Required by the ``transit`` master key provider and the ``hashicorp``
-   storage adapter. The storage adapter requires ``https`` (see
+   storage adapter.
+   Transit always requires a bare HTTPS origin and a literal host entry in
+   :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']`.
+   The storage adapter requires ``https`` (see
    :confval:`hashicorp.allowInsecureHttp <ext-nrvault-hashicorp-allowInsecureHttp>`),
    a bare origin without credentials, path, query or fragment, and a literal
    ``allowed_hosts`` entry when the address is private or loopback.
@@ -144,6 +147,10 @@ Configure nr-vault in :guilabel:`Admin Tools > Settings > Extension Configuratio
 
    Name of the environment variable holding the Vault token. Read in preference
    to :confval:`hashicorp.token <ext-nrvault-hashicorp-token>`.
+   Transit always permits ``VAULT_TOKEN``.
+   A custom Transit name must also appear in the comma-separated deployment
+   environment variable ``NR_VAULT_TRANSIT_TOKEN_ENV_VARS`` so extension
+   settings cannot select an unrelated process secret.
 
 .. confval:: hashicorp.token
    :name: ext-nrvault-hashicorp-token
@@ -1006,6 +1013,17 @@ configuration:
    :caption: Vault token via environment
 
    export VAULT_TOKEN="hvs...."
+
+Permit the Vault host in deployment configuration before enabling Transit:
+
+.. code-block:: php
+   :caption: config/system/additional.php
+
+   $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'][] = 'vault.example.com';
+
+The entry must be literal; wildcard entries are not accepted for Transit.
+The secure transport still checks private ranges and pins DNS at request time,
+and Transit requests never follow redirects.
 
 Configure in extension settings:
 

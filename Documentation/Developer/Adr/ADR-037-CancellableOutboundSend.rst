@@ -126,9 +126,9 @@ They are named here, where a reader checks the invariant, and not only under `Wh
    * - Sender
      - Credential
      - Client
-   * - ``TransitMasterKeyProvider::callTransit()`` (``TransitMasterKeyProvider.php:282``)
+   * - ``TransitMasterKeyProvider::callTransit()``
      - ``X-Vault-Token`` header
-     - the plain platform Guzzle client ``MasterKeyProviderFactory`` receives from the container — no middleware, no allowlist, deliberately, for on-prem RFC1918 Vault
+     - a dedicated ``SecureHttpClientFactory`` client with DNS pinning and redirects disabled; a bare HTTPS origin and literal ``allowed_hosts`` entry are checked before the token is read
    * - ``OAuthTokenManager::dispatchTokenRequest()`` (``OAuthTokenManager.php:357``)
      - ``client_secret`` in the form body built at ``OAuthTokenRequestParams.php:60``
      - the hardened inner client, with the ``allowed_hosts`` gate applied at ``OAuthTokenManager.php:337`` but no audit write
@@ -466,9 +466,10 @@ Both are synchronous, both precede the socket, neither is interruptible.
 A *failed* token leg is audited from this client now, as a failed credential injection, because ``injectAuthentication()`` runs inside the audited region.
 A *successful* one is not: the token request itself egresses with ``client_secret`` in its body and leaves no row from ``OAuthTokenManager``, which has no audit log service. `#303 <https://github.com/netresearch/t3x-nr-vault/issues/303>`__.
 
-**The other two egress paths are untouched.**
-``MasterKeyProviderFactory`` passes the plain platform Guzzle client with no middleware and no allowlist (deliberately, for on-prem RFC1918 Vault), and ``WebhookAuditSink`` uses a factory-built client but calls neither the allowlist gate nor the audit write.
-This primitive lives on ``VaultHttpClient`` and covers neither.
+**The other two egress paths were untouched by this decision.**
+At acceptance, ``MasterKeyProviderFactory`` passed the plain platform Guzzle client with no middleware or allowlist, and ``WebhookAuditSink`` used a factory-built client but called neither the allowlist gate nor the audit write.
+Transit was subsequently hardened with a dedicated DNS-pinned, no-redirect client plus pre-credential HTTPS and literal-host checks.
+This ADR's cancellation primitive still lives on ``VaultHttpClient`` and covers neither path.
 
 **That cancellation closes a real socket is a property of libcurl, not of our code.**
 It is verified by a recorded probe, not by CI.

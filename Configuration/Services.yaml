@@ -263,11 +263,19 @@ services:
   Netresearch\NrVault\Crypto\EnvironmentMasterKeyProvider:
     tags: ['nr_vault.master_key_provider']
 
-  # The transit provider's HTTP stack is autowired: the PSR-18 client is the
-  # platform one (TYPO3 aliases Psr\Http\Client\ClientInterface to its Guzzle
-  # client, so proxy, TLS and timeout settings from $TYPO3_CONF_VARS['HTTP']
-  # apply), and MasterKeyProviderWiringTest pins that the container passes it.
+  # Transit carries a reusable Vault token and, while wrapping, the plaintext
+  # master key. Its dedicated client inherits the secure factory's SSRF range
+  # checks and DNS pin while forcing redirects off. The provider separately
+  # requires its host as a literal entry in TYPO3's filesystem-controlled HTTP
+  # allowed_hosts list before it reads any credential.
+  nr_vault.transit.http_client:
+    class: Psr\Http\Client\ClientInterface
+    factory: ['@Netresearch\NrVault\Http\SecureHttpClientFactory', 'createWithoutRedirects']
+    arguments: [10]
+
   Netresearch\NrVault\Crypto\TransitMasterKeyProvider:
+    arguments:
+      $httpClient: '@nr_vault.transit.http_client'
     tags: ['nr_vault.master_key_provider']
 
   Netresearch\NrVault\Crypto\MasterKeyProviderRegistryInterface:

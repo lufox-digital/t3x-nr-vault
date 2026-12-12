@@ -23,6 +23,7 @@ use org\bovigo\vfs\vfsStreamContent;
 use org\bovigo\vfs\vfsStreamDirectory;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
@@ -43,6 +44,8 @@ final class TransitMasterKeyProviderTest extends TestCase
 
     private const TOKEN_ENV_VAR = 'NR_VAULT_TEST_TRANSIT_TOKEN';
 
+    private const TOKEN_ENV_VAR_ALLOWLIST = 'NR_VAULT_TRANSIT_TOKEN_ENV_VARS';
+
     private const WRAPPED_CIPHERTEXT = 'vault:v1:dGVzdC1jaXBoZXJ0ZXh0LXBheWxvYWQ=';
 
     private const TOKEN = 'unit-test-vault-token';
@@ -60,16 +63,20 @@ final class TransitMasterKeyProviderTest extends TestCase
         parent::setUp();
 
         TransitMasterKeyProvider::clearCachedKey();
+        putenv(self::TOKEN_ENV_VAR_ALLOWLIST . '=' . self::TOKEN_ENV_VAR);
         $this->root         = vfsStream::setup('transit');
         $this->lastRequest  = null;
         $this->requestCount = 0;
         putenv(self::TOKEN_ENV_VAR . '=' . self::TOKEN);
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = ['vault.example.com'];
     }
 
     protected function tearDown(): void
     {
         TransitMasterKeyProvider::clearCachedKey();
+        putenv(self::TOKEN_ENV_VAR_ALLOWLIST);
         putenv(self::TOKEN_ENV_VAR);
+        unset($GLOBALS['TYPO3_CONF_VARS']);
 
         parent::tearDown();
     }
@@ -283,6 +290,121 @@ final class TransitMasterKeyProviderTest extends TestCase
             self::assertSame(1754100002, $e->getCode());
             self::assertStringContainsString(self::TOKEN_ENV_VAR, $e->getMessage());
             self::assertStringContainsString('[REDACTED]', $e->getMessage());
+        }
+    }
+
+    #[Test]
+    #[DataProvider('unsafeAddressProvider')]
+    public function getMasterKeyRejectsAnUnsafeAddressBeforeDispatch(string $address): void
+    {
+        $this->writeWrappedKeyFile();
+
+        $client = $this->createMock(ClientInterface::class);
+        $client->expects(self::never())->method('sendRequest');
+        $provider = $this->createProvider($client, $this->transitConfig(address: $address));
+
+        $this->expectException(MasterKeyException::class);
+        $this->expectExceptionCode(1754100001);
+
+        $provider->getMasterKey();
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function unsafeAddressProvider(): iterable
+    {
+        yield 'plain HTTP' => ['http://vault.example.com:8200'];
+        yield 'userinfo' => ['https://user:pass@vault.example.com:8200'];
+        yield 'path' => ['https://vault.example.com:8200/v1'];
+        yield 'query' => ['https://vault.example.com:8200?target=other'];
+        yield 'fragment' => ['https://vault.example.com:8200#other'];
+    }
+
+    #[Test]
+    public function storeMasterKeyRejectsAWildcardAllowlistBeforeDispatch(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = ['*.example.com'];
+        $this->writeWrappedKeyFile();
+
+        $client = $this->createMock(ClientInterface::class);
+        $client->expects(self::never())->method('sendRequest');
+        $provider = $this->createProvider(
+            $client,
+            $this->transitConfig(address: 'https://attacker.example.com'),
+        );
+
+        self::assertFalse($provider->isAvailable());
+
+        $this->expectException(MasterKeyException::class);
+        $this->expectExceptionCode(1754100008);
+
+        $provider->storeMasterKey(sodium_crypto_secretbox_keygen());
+    }
+
+    #[Test]
+    public function customTokenSourceWithoutAnAllowlistOrFallbackIsRejected(): void
+    {
+        // The custom token exists in the process. Removing its authorization
+        // must disable the provider before a request can reach the client.
+        putenv(self::TOKEN_ENV_VAR_ALLOWLIST);
+        $this->writeWrappedKeyFile();
+
+        $client = $this->createMock(ClientInterface::class);
+        $client->expects(self::never())->method('sendRequest');
+        $provider = $this->createProvider($client);
+
+        self::assertFalse($provider->isAvailable());
+
+        $this->expectException(MasterKeyException::class);
+        $this->expectExceptionCode(1754100001);
+        $this->expectExceptionMessageToContain(self::TOKEN_ENV_VAR_ALLOWLIST);
+
+        $provider->getMasterKey();
+    }
+
+    #[Test]
+    public function unapprovedEnvironmentVariableIsNotUsedAsTheVaultToken(): void
+    {
+        $unapprovedName   = 'NR_VAULT_TEST_UNAPPROVED_SECRET';
+        $environmentValue = 'unit-test-environment-secret';
+        $configuredToken  = 'unit-test-configured-token';
+        putenv($unapprovedName . '=' . $environmentValue);
+        $this->writeWrappedKeyFile();
+
+        try {
+            $key      = random_bytes(32);
+            $client   = $this->clientReturning($this->transitResponse(['plaintext' => base64_encode($key)]));
+            $provider = $this->createProvider($client, $this->transitConfig(
+                token: $configuredToken,
+                tokenEnvVar: $unapprovedName,
+            ));
+
+            self::assertSame($key, $provider->getMasterKey());
+            self::assertSame($configuredToken, $this->assertSingleRequest()->getHeaderLine('X-Vault-Token'));
+        } finally {
+            putenv($unapprovedName);
+        }
+    }
+
+    #[Test]
+    public function defaultTokenEnvironmentVariableRemainsAllowedWithoutAnExtraAllowlist(): void
+    {
+        putenv(self::TOKEN_ENV_VAR_ALLOWLIST);
+        putenv(TransitConfig::DEFAULT_TOKEN_ENV_VAR . '=' . self::TOKEN);
+        $this->writeWrappedKeyFile();
+
+        try {
+            $key      = random_bytes(32);
+            $client   = $this->clientReturning($this->transitResponse(['plaintext' => base64_encode($key)]));
+            $provider = $this->createProvider($client, $this->transitConfig(
+                tokenEnvVar: TransitConfig::DEFAULT_TOKEN_ENV_VAR,
+            ));
+
+            self::assertSame($key, $provider->getMasterKey());
+            self::assertSame(self::TOKEN, $this->assertSingleRequest()->getHeaderLine('X-Vault-Token'));
+        } finally {
+            putenv(TransitConfig::DEFAULT_TOKEN_ENV_VAR);
         }
     }
 
@@ -869,14 +991,16 @@ final class TransitMasterKeyProviderTest extends TestCase
         string $authMethod = 'token',
         string $token = '',
         ?string $wrappedKeyPath = null,
+        string $address = self::ADDRESS,
+        string $tokenEnvVar = self::TOKEN_ENV_VAR,
     ): TransitConfig {
         return new TransitConfig(
-            address: self::ADDRESS,
+            address: $address,
             mount: $mount,
             keyName: $keyName,
             wrappedKeyPath: $wrappedKeyPath ?? $this->wrappedKeyPath(),
             authMethod: $authMethod,
-            tokenEnvVar: self::TOKEN_ENV_VAR,
+            tokenEnvVar: $tokenEnvVar,
             token: $token,
         );
     }

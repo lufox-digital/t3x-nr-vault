@@ -13,6 +13,7 @@ use JsonException;
 use Netresearch\NrVault\Configuration\Dto\TransitConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Exception\MasterKeyException;
+use Netresearch\NrVault\Utility\ExplicitAllowedHostPolicy;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -51,10 +52,11 @@ use function strlen;
  * Transit protects custody, rotation and auditability — not a live attacker
  * already inside the request.
  *
- * Auth: token only (`hashicorp.authMethod = token`), read from the configured
- * environment variable in preference to the stored setting. `approle` and
- * `kubernetes` are rejected rather than silently downgraded; see the class-level
- * note in Documentation/Configuration/Index.rst for the follow-up.
+ * Auth: token only (`hashicorp.authMethod = token`), read from VAULT_TOKEN or a
+ * deployment-allowlisted environment variable in preference to the stored
+ * setting. `approle` and `kubernetes` are rejected rather than silently
+ * downgraded; see the class-level note in Documentation/Configuration/Index.rst
+ * for the follow-up.
  *
  * Allowed in the hardened security profile: it is exactly the kind of external
  * KMS custody that profile asks for.
@@ -71,6 +73,13 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
     private const OPERATION_DECRYPT = 'decrypt';
 
     /**
+     * Deployment-controlled allowlist for non-default token environment names.
+     * Extension settings may select only names admitted by this process-level
+     * setting; the default VAULT_TOKEN remains allowed without extra setup.
+     */
+    private const TOKEN_ENV_VAR_ALLOWLIST = 'NR_VAULT_TRANSIT_TOKEN_ENV_VARS';
+
+    /**
      * Characters permitted in a transit mount segment or key name before they
      * are interpolated into a Vault API path. Validated by explode + preg over
      * single segments (no nested quantifiers) so a mount like
@@ -84,6 +93,7 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
         private readonly ClientInterface $httpClient,
         private readonly RequestFactoryInterface $requestFactory,
         private readonly StreamFactoryInterface $streamFactory,
+        private readonly ExplicitAllowedHostPolicy $destinationPolicy = new ExplicitAllowedHostPolicy(),
     ) {}
 
     public function __destruct()
@@ -101,10 +111,11 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
     /**
      * Configuration completeness + local wrapped blob presence.
      *
-     * Deliberately performs NO network call: availability is consulted on hot
-     * paths, and a Vault outage must not turn into a per-request HTTP timeout.
-     * A live probe is `getMasterKey()` itself (that is what
-     * VaultHealthService does).
+     * Deliberately performs no Vault HTTP call: availability is consulted on
+     * hot paths, and a Vault outage must not turn into a per-request HTTP
+     * timeout. The destination-policy check is local; DNS range checks and
+     * pinning run only when the dedicated client sends. A live Vault probe is
+     * `getMasterKey()` itself (that is what VaultHealthService does).
      */
     public function isAvailable(): bool
     {
@@ -114,8 +125,13 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
             return false;
         }
 
+        if (!$this->destinationPolicy->allows($config->address)) {
+            return false;
+        }
+
         try {
             $this->assertKeyReferencesAreSafe($config);
+            $this->validatedOrigin($config);
         } catch (MasterKeyException) {
             return false;
         }
@@ -226,7 +242,12 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
             throw MasterKeyException::transitUnsupportedAuthMethod($config->authMethod);
         }
 
+        if (!$this->destinationPolicy->allows($config->address)) {
+            throw MasterKeyException::transitCredentialDestinationNotAllowed();
+        }
+
         $this->assertKeyReferencesAreSafe($config);
+        $this->validatedOrigin($config);
 
         return $config;
     }
@@ -270,8 +291,19 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
      */
     private function callTransit(TransitConfig $config, string $operation, array $payload): array
     {
+        // Resolve every destination control before reading a credential or
+        // serializing master-key material into the request body.
+        $endpoint   = $this->endpointFor($config, $operation);
         $vaultToken = $this->findToken($config);
         if ($vaultToken === null) {
+            if (!$this->isTokenEnvironmentVariableAllowed($config->tokenEnvVar)) {
+                throw MasterKeyException::transitNotConfigured(sprintf(
+                    'hashicorp.tokenEnvVar "%s" is not allowed; add it to the deployment-controlled %s allowlist',
+                    $config->tokenEnvVar,
+                    self::TOKEN_ENV_VAR_ALLOWLIST,
+                ));
+            }
+
             throw MasterKeyException::transitTokenMissing($config->tokenEnvVar);
         }
 
@@ -284,7 +316,7 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
         }
 
         $request = $this->requestFactory
-            ->createRequest('POST', $config->endpointFor($operation))
+            ->createRequest('POST', $endpoint)
             ->withHeader('X-Vault-Token', $vaultToken)
             ->withHeader('Content-Type', 'application/json')
             ->withHeader('Accept', 'application/json')
@@ -342,11 +374,13 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
     }
 
     /**
-     * Vault token, environment variable first.
+     * Vault token, allowlisted environment variable first.
      *
      * The env var is preferred over `hashicorp.token` so production deployments
      * keep the credential out of the extension configuration (which is readable
-     * in the Install Tool and dumped into configuration exports).
+     * in the Install Tool and dumped into configuration exports). The selected
+     * name must be the fixed default or be admitted by a process-level allowlist
+     * that an extension-settings editor cannot change.
      *
      * Returns null instead of throwing so `isAvailable()` can probe without
      * producing an exception. Callers own the returned copy and should
@@ -354,12 +388,81 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
      */
     private function findToken(TransitConfig $config): ?string
     {
-        $fromEnv = getenv($config->tokenEnvVar);
-        if (is_string($fromEnv) && $fromEnv !== '') {
-            return $fromEnv;
+        if ($this->isTokenEnvironmentVariableAllowed($config->tokenEnvVar)) {
+            $fromEnv = getenv($config->tokenEnvVar);
+            if (is_string($fromEnv) && $fromEnv !== '') {
+                return $fromEnv;
+            }
         }
 
         return $config->token !== '' ? $config->token : null;
+    }
+
+    private function isTokenEnvironmentVariableAllowed(string $name): bool
+    {
+        if (hash_equals(TransitConfig::DEFAULT_TOKEN_ENV_VAR, $name)) {
+            return true;
+        }
+
+        $configured = getenv(self::TOKEN_ENV_VAR_ALLOWLIST);
+        if (!is_string($configured) || $configured === '') {
+            return false;
+        }
+
+        foreach (explode(',', $configured) as $allowedName) {
+            $allowedName = trim($allowedName);
+            if ($allowedName !== '' && hash_equals($allowedName, $name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Build a Transit endpoint from a validated HTTPS bare origin whose host
+     * passes TYPO3's explicit outbound allowlist and SSRF/DNS checks.
+     *
+     * @throws MasterKeyException
+     */
+    private function endpointFor(TransitConfig $config, string $operation): string
+    {
+        return sprintf(
+            '%s/v1/%s/%s/%s',
+            $this->validatedOrigin($config),
+            $config->mount,
+            $operation,
+            $config->keyName,
+        );
+    }
+
+    /**
+     * @throws MasterKeyException
+     */
+    private function validatedOrigin(TransitConfig $config): string
+    {
+        $parts = parse_url(trim($config->address));
+        if (!is_array($parts) || ($parts['host'] ?? '') === '') {
+            throw MasterKeyException::transitNotConfigured('hashicorp.address is not a valid URL');
+        }
+
+        $scheme = strtolower($parts['scheme'] ?? '');
+        if ($scheme !== 'https') {
+            throw MasterKeyException::transitNotConfigured('hashicorp.address must use HTTPS');
+        }
+
+        if (isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
+            || !in_array($parts['path'] ?? '', ['', '/'], true)
+        ) {
+            throw MasterKeyException::transitNotConfigured(
+                'hashicorp.address must be a bare origin without credentials, path, query or fragment',
+            );
+        }
+
+        $host = $parts['host'];
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+
+        return sprintf('https://%s%s', $host, $port);
     }
 
     /**

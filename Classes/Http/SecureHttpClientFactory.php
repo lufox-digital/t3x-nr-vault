@@ -236,22 +236,19 @@ final class SecureHttpClientFactory
      */
     public function create(?int $timeoutSeconds = null): ClientInterface
     {
-        $options = $this->buildOptions($timeoutSeconds);
+        return $this->createClient($timeoutSeconds, false);
+    }
 
-        // Create handler stack without any logging middleware
-        $stack = HandlerStack::create();
-
-        // Push the DNS-rebinding defence middleware on top of the stack.
-        // It resolves the host AT REQUEST TIME and pins the resulting IP via
-        // curl's CURLOPT_RESOLVE so the upstream client can't re-resolve to
-        // a different (internal) address between our check and the connect.
-        $stack->push($this->buildSsrfDefenceMiddleware(), 'ssrf-dns-pin');
-        $options['handler'] = $stack;
-
-        $this->warnWhenTlsVerificationIsDisabled();
-        $this->warnWhenCurlIsMissing();
-
-        return new Client($options);
+    /**
+     * Create a hardened client that never follows redirects.
+     *
+     * Credential-bearing clients use this stricter variant so a platform-wide
+     * redirect setting cannot replay their authorization header or request body
+     * to a second origin.
+     */
+    public function createWithoutRedirects(?int $timeoutSeconds = null): ClientInterface
+    {
+        return $this->createClient($timeoutSeconds, true);
     }
 
     /**
@@ -404,6 +401,29 @@ final class SecureHttpClientFactory
         }
 
         return false;
+    }
+
+    private function createClient(?int $timeoutSeconds, bool $forceNoRedirects): ClientInterface
+    {
+        $options = $this->buildOptions($timeoutSeconds);
+        if ($forceNoRedirects) {
+            $options['allow_redirects'] = false;
+        }
+
+        // Create handler stack without any logging middleware
+        $stack = HandlerStack::create();
+
+        // Push the DNS-rebinding defence middleware on top of the stack.
+        // It resolves the host AT REQUEST TIME and pins the resulting IP via
+        // curl's CURLOPT_RESOLVE so the upstream client can't re-resolve to
+        // a different (internal) address between our check and the connect.
+        $stack->push($this->buildSsrfDefenceMiddleware(), 'ssrf-dns-pin');
+        $options['handler'] = $stack;
+
+        $this->warnWhenTlsVerificationIsDisabled();
+        $this->warnWhenCurlIsMissing();
+
+        return new Client($options);
     }
 
     /**

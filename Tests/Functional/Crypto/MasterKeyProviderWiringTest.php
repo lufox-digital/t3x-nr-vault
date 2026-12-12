@@ -28,9 +28,9 @@ use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
  *  - every built-in provider is tagged, so `masterKeyProvider` can select it.
  *    A tag dropped from `Services.yaml` would leave a provider documented and
  *    unreachable, which is exactly the defect this registry closes;
- *  - the transit provider's HTTP stack is the platform one, so the proxy, TLS
- *    and timeout settings from `$TYPO3_CONF_VARS['HTTP']` that the
- *    documentation promises actually apply to the master-key round trip.
+ *  - the transit provider's HTTP stack is a dedicated hardened client, so SSRF
+ *    checks, DNS pinning and the no-redirect policy protect the master-key
+ *    round trip independently of TYPO3's ambient PSR-18 client.
  */
 #[CoversClass(MasterKeyProviderRegistry::class)]
 final class MasterKeyProviderWiringTest extends FunctionalTestCase
@@ -57,12 +57,12 @@ final class MasterKeyProviderWiringTest extends FunctionalTestCase
     }
 
     #[Test]
-    public function theTransitProviderReceivesThePlatformHttpClientFromTheContainer(): void
+    public function theTransitProviderReceivesADedicatedSecureHttpClientFromTheContainer(): void
     {
         $provider = $this->get(MasterKeyProviderRegistryInterface::class)->get('transit');
         self::assertInstanceOf(TransitMasterKeyProvider::class, $provider);
 
-        self::assertSame(
+        self::assertNotSame(
             $this->get(ClientInterface::class),
             (new ReflectionProperty($provider, 'httpClient'))->getValue($provider),
         );
