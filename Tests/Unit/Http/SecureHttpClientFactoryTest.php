@@ -669,6 +669,30 @@ final class SecureHttpClientFactoryTest extends TestCase
     }
 
     #[Test]
+    public function aCatchAllProxyAppliesOnlyToMissingSchemes(): void
+    {
+        $this->withProxyEnvironment(
+            [
+                'ALL_PROXY'   => self::PROXY_URL,
+                'HTTPS_PROXY' => self::LOWERCASE_PROXY_URL,
+                'https_proxy' => null,
+                'HTTP_PROXY'  => null,
+                'http_proxy'  => null,
+                'NO_PROXY'    => null,
+                'no_proxy'    => null,
+            ],
+            function (): void {
+                $config = $this->getGuzzleConfig($this->factory->create());
+
+                self::assertSame(
+                    ['https' => self::LOWERCASE_PROXY_URL, 'http' => self::PROXY_URL],
+                    $config['proxy'] ?? null,
+                );
+            },
+        );
+    }
+
+    #[Test]
     public function emptyProxyEnvironmentVariablesAreNotTreatedAsAProxy(): void
     {
         $GLOBALS['TYPO3_CONF_VARS']['HTTP'] = [];
@@ -742,6 +766,7 @@ final class SecureHttpClientFactoryTest extends TestCase
      */
     private function withProxyEnvironment(array $variables, callable $assertions): void
     {
+        $variables += ['ALL_PROXY' => null, 'all_proxy' => null];
         $originals = [];
         foreach (array_keys($variables) as $name) {
             $originals[$name] = getenv($name);

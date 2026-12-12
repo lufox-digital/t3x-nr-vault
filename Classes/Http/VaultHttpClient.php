@@ -48,7 +48,8 @@ use function strlen;
  *
  * TYPO3 HTTP Settings:
  * This client respects TYPO3's HTTP configuration ($GLOBALS['TYPO3_CONF_VARS']['HTTP']):
- * - proxy: Corporate proxy settings from TYPO3 or environment (HTTP_PROXY, HTTPS_PROXY)
+ * - proxy: Corporate proxy settings for IP-literal origins; hostname origins
+ *   are refused because a forward proxy resolves them outside the DNS pin
  * - verify, cert, ssl_key: SSL/TLS certificate configuration
  * - timeout, connect_timeout: Connection timeouts
  *   (the total-duration `timeout` can be overridden per instance via withTimeout())

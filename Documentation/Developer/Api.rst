@@ -1308,18 +1308,22 @@ What the pin does and does not change:
     same range check as that answer: a private, loopback or metadata address
     is refused unless the host has a literal ``allowed_hosts`` entry. Your own
     check does not replace nr-vault's.
-*   A transfer that cannot pin — PHP without ext-curl — is refused rather than
-    resolved by the transport.
+*   A transfer that cannot bind the checked address — PHP without ext-curl,
+    Guzzle's ``stream`` option, or a forward proxy — is refused rather than
+    resolved by another component.
 *   A ``3xx`` is returned, not followed, and nothing is retried, whatever
     ``allow_redirects`` the platform sets.
-*   Requests to other hosts, and an OAuth token request, resolve as before.
+*   Requests to other hosts, and an OAuth token request, resolve as before when
+    their checked addresses can be pinned to a direct connection.
 *   The pin survives :php:`withAuthScheme()`, :php:`withAuthentication()`, :php:`withOAuth()`,
     :php:`withReason()`, :php:`withTimeout()` and
     :php:`withAdditionalBodyField()`, in either order. A client passed to the
     constructor is replaced by a factory-built one, as :php:`withTimeout()`
     does.
-*   Behind a forward proxy the proxy resolves the origin, and the pin chooses
-    nothing. This holds for every nr-vault pin.
+*   An exact ``no_proxy`` exclusion keeps direct hostname pinning available.
+    A forward proxy may carry an HTTPS IP-literal origin. Plain HTTP to
+    ``127.0.0.1`` or ``[::1]`` requires a direct cURL connection to keep
+    local test credentials on this machine.
 
 :php:`SecureHttpClientFactory::withPinnedAddresses()` does the same for a
 hardened transport without vault credentials. See

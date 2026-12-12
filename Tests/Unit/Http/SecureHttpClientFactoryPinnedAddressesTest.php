@@ -25,6 +25,7 @@ use PHPUnit\Framework\Attributes\Test;
 use Psr\Http\Message\RequestInterface;
 use TypeError;
 
+use const CURLOPT_PROXY;
 use const CURLOPT_RESOLVE;
 
 /**
@@ -58,11 +59,15 @@ final class SecureHttpClientFactoryPinnedAddressesTest extends TestCase
 
     private const PRIVATE_IP = '10.0.0.5';
 
+    private const PROXY_URL = 'http://proxy.example:8080';
+
     private CountingDnsResolver $dnsResolver;
 
     private SecureHttpClientFactory $subject;
 
     private mixed $originalGlobals;
+
+    private mixed $transportProxy = null;
 
     protected function setUp(): void
     {
@@ -158,23 +163,163 @@ final class SecureHttpClientFactoryPinnedAddressesTest extends TestCase
             self::fail('A transfer that cannot honour the pin must not reach the transport.');
         } catch (RequestException $e) {
             self::assertSame(
-                'Refused to send request: host "' . self::HOST . '" has pinned addresses, but this transfer '
-                . 'cannot honour a CURLOPT_RESOLVE pin (ext-curl missing, or a streamed transfer), so the '
-                . 'transport would resolve the name itself.',
+                'Refused to send request: hostname "' . self::HOST . '" requires a checked-address pin, but '
+                . 'this transfer cannot bind that address to the connection (ext-curl missing, a streamed '
+                . 'transfer, or a forward proxy would resolve the origin itself).',
                 $e->getMessage(),
             );
         }
     }
 
     #[Test]
-    public function aStreamedTransferToAnotherHostIsNotAffectedByThePin(): void
+    public function aStreamedTransferToAnyHostnameIsRefused(): void
     {
         $this->dnsResolver->answers[self::OTHER_HOST] = [['ip' => self::RESOLVED_IP]];
         $pinned                                       = $this->subject->withPinnedAddresses(self::HOST, [self::PINNED_IP]);
 
+        try {
+            $this->sendThrough($pinned, self::OTHER_HOST_URL, ['stream' => true]);
+            self::fail('Every hostname needs a pin that the selected transport honours.');
+        } catch (RequestException $e) {
+            self::assertStringContainsString('requires a checked-address pin', $e->getMessage());
+        }
+
+        self::assertSame(0, $this->dnsResolver->queries(self::OTHER_HOST), 'Refusal happens before a check that cannot bind the result.');
+    }
+
+    #[Test]
+    public function aForwardProxyCannotResolveAnOrdinaryHostname(): void
+    {
+        $this->dnsResolver->answers[self::OTHER_HOST] = [['ip' => self::RESOLVED_IP]];
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy']  = self::PROXY_URL;
+
+        self::assertTrue($this->subject->isHostAllowed(self::OTHER_HOST), 'Precondition: the application approved a public answer.');
+
+        try {
+            $this->sendThrough($this->subject, self::OTHER_HOST_URL);
+            self::fail('A proxy must not choose the origin address after the application approved DNS.');
+        } catch (RequestException $e) {
+            self::assertStringContainsString('forward proxy would resolve the origin itself', $e->getMessage());
+        }
+
+        self::assertSame(1, $this->dnsResolver->queries(self::OTHER_HOST), 'The approved answer must not be followed by another lookup.');
+    }
+
+    #[Test]
+    public function aRawCurlProxyCannotOverrideADirectPin(): void
+    {
+        $pinned = $this->subject->withPinnedAddresses(self::HOST, [self::PINNED_IP]);
+
+        $this->expectException(RequestException::class);
+        $this->expectExceptionMessageToContain('forward proxy would resolve the origin itself');
+
+        $this->sendThrough($pinned, self::HOST_URL, ['curl' => [CURLOPT_PROXY => self::PROXY_URL]]);
+    }
+
+    #[Test]
+    public function anExactNoProxyExclusionKeepsDirectHostnamePinning(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy'] = [
+            'https' => self::PROXY_URL,
+            'no'    => [self::HOST],
+        ];
+
+        $pinned = $this->subject->withPinnedAddresses(self::HOST, [self::PINNED_IP]);
+
+        self::assertSame(
+            [self::HOST . self::HTTPS_PIN_SEPARATOR . self::PINNED_IP],
+            $this->sendThrough($pinned, self::HOST_URL),
+            'An exact proxy exclusion keeps the direct curl connection and its pin.',
+        );
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string>}>
+     */
+    public static function directProxyRoutes(): iterable
+    {
+        yield 'only HTTP is proxied' => [['http' => self::PROXY_URL]];
+        yield 'comma-separated exclusions' => [['https' => self::PROXY_URL, 'no' => 'other.example, AGENT.EXAMPLE.']];
+        yield 'all hosts excluded' => [['https' => self::PROXY_URL, 'no' => '*']];
+    }
+
+    /**
+     * @param array<string, string> $proxy
+     */
+    #[Test]
+    #[DataProvider('directProxyRoutes')]
+    public function directRoutesKeepTheCheckedAddress(array $proxy): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy'] = $proxy;
+
+        $pinned = $this->subject->withPinnedAddresses(self::HOST, [self::PINNED_IP]);
+
+        self::assertSame(
+            [self::HOST . self::HTTPS_PIN_SEPARATOR . self::PINNED_IP],
+            $this->sendThrough($pinned, self::HOST_URL),
+        );
+    }
+
+    #[Test]
+    public function aDifferentExcludedHostCannotAuthorizeTheRequest(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy'] = [
+            'https' => self::PROXY_URL,
+            'no'    => [self::OTHER_HOST],
+        ];
+
+        $this->expectException(RequestException::class);
+        $this->expectExceptionMessageToContain('requires a checked-address pin');
+
+        $this->sendThrough($this->subject, self::HOST_URL);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function localTokenRoutes(): iterable
+    {
+        foreach (['127.0.0.1', '::1'] as $literal) {
+            yield $literal . ' blocking' => [$literal, false];
+            yield $literal . ' cancellable' => [$literal, true];
+        }
+    }
+
+    #[Test]
+    #[DataProvider('localTokenRoutes')]
+    public function aPlaintextLoopbackRequestCannotReachAProxy(string $literal, bool $cancellable): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [$literal];
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy']         = self::PROXY_URL;
+
+        $this->expectException(RequestException::class);
+        $this->expectExceptionMessageToContain('plaintext loopback');
+
+        $this->sendThrough($this->subject, self::loopbackUrl($literal), cancellable: $cancellable);
+    }
+
+    #[Test]
+    #[DataProvider('localTokenRoutes')]
+    public function directLoopbackDisablesProxyDiscovery(string $literal, bool $cancellable): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts'] = [$literal];
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy']         = [
+            'http' => self::PROXY_URL,
+            'no'   => [$literal],
+        ];
+
+        self::assertNull($this->sendThrough($this->subject, self::loopbackUrl($literal), cancellable: $cancellable));
+        self::assertSame('', $this->transportProxy);
+    }
+
+    #[Test]
+    public function aProxyMayCarryAPublicIpLiteral(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy'] = self::PROXY_URL;
+
         self::assertNull(
-            $this->sendThrough($pinned, self::OTHER_HOST_URL, ['stream' => true]),
-            'An unpinned host keeps the existing pinless stream path.',
+            $this->sendThrough($this->subject, 'https://' . self::PINNED_IP . '/v1'),
+            'An IP literal has no origin DNS decision for a proxy to rebind.',
         );
     }
 
@@ -298,13 +443,17 @@ final class SecureHttpClientFactoryPinnedAddressesTest extends TestCase
      * records the options, and return the `CURLOPT_RESOLVE` entry it saw —
      * null when the request reached the handler without one.
      *
-     * @param array{stream?: bool} $options
+     * @param array{stream?: bool, curl?: array<int, string>} $options
      *
      * @return list<string>|null
      */
-    private function sendThrough(SecureHttpClientFactory $factory, string $url, array $options = []): ?array
-    {
-        $client = $factory->create();
+    private function sendThrough(
+        SecureHttpClientFactory $factory,
+        string $url,
+        array $options = [],
+        bool $cancellable = false,
+    ): ?array {
+        $client = $cancellable ? $factory->createCancellable()?->client() : $factory->create();
         self::assertInstanceOf(Client::class, $client);
         /** @phpstan-ignore method.deprecated */
         $handler = $client->getConfig('handler');
@@ -324,12 +473,14 @@ final class SecureHttpClientFactoryPinnedAddressesTest extends TestCase
         $client->get($url, $options);
         self::assertIsArray($captured, 'The request must have reached the transport.');
 
-        $curl = $captured['curl'] ?? [];
+        $this->transportProxy = $captured['proxy'] ?? null;
+        $curl                 = $captured['curl'] ?? [];
         self::assertIsArray($curl);
         if (!isset($curl[CURLOPT_RESOLVE])) {
             return null;
         }
 
+        self::assertSame('', $captured['proxy'] ?? null, 'A pinned hop must disable transport-level proxy discovery.');
         self::assertIsArray($curl[CURLOPT_RESOLVE]);
         $entries = [];
         foreach ($curl[CURLOPT_RESOLVE] as $entry) {
@@ -338,6 +489,11 @@ final class SecureHttpClientFactoryPinnedAddressesTest extends TestCase
         }
 
         return $entries;
+    }
+
+    private static function loopbackUrl(string $literal): string
+    {
+        return $literal === '::1' ? 'http://[::1]/token' : 'http://127.0.0.1/token';
     }
 }
 

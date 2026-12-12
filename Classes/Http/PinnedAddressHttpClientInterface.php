@@ -38,9 +38,11 @@ interface PinnedAddressHttpClientInterface
      * addresses replace nr-vault's own DNS answer for that host and pass the
      * same range check, so a private or loopback address is still refused
      * unless the host has a literal `allowed_hosts` entry. A transfer that
-     * cannot pin (no ext-curl) is refused rather than resolved by the
-     * transport. Redirects are returned, not followed, and nothing is retried.
-     * Requests to other hosts, and an OAuth token request, resolve as before.
+     * cannot bind the pin (no ext-curl, a streamed transfer, or a forward
+     * proxy) is refused rather than resolved by another component. Redirects
+     * are returned, not followed, and nothing is retried. Requests to other
+     * hosts, and an OAuth token request, resolve as before when their own
+     * checked addresses can be pinned.
      *
      * A client passed to the constructor is replaced by one built from the
      * factory, as `withTimeout()` does, because only that one carries the pin.
