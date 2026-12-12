@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.2] - 2026-12-12
+
+1.13.1 is tagged and listed on Packagist, but its release workflow stopped before it published the GitHub release and the TER upload: the release checks run PHPStan with the newest PHPUnit, which reports the deprecated `expectNotToPerformAssertions()` calls in the tests as errors. 1.13.2 removes those calls, so it is the first release on TER and GitHub with the changes of 1.13.1.
+
+### Changed
+
+- The tests use the `#[DoesNotPerformAssertions]` attribute instead of the soft-deprecated `expectNotToPerformAssertions()`.
+
 ## [1.13.1] - 2026-12-09
 
 ### Changed
@@ -2487,7 +2495,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.1...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.2...HEAD
+[1.13.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.1...v1.13.2
 [1.13.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/netresearch/t3x-nr-vault/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/netresearch/t3x-nr-vault/compare/v1.11.0...v1.12.0
