@@ -19,6 +19,7 @@ use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Security\VaultPermission;
+use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
@@ -29,6 +30,7 @@ use TYPO3\CMS\Backend\Routing\UriBuilder;
 use TYPO3\CMS\Backend\Template\Components\ButtonBar;
 use TYPO3\CMS\Backend\Template\ModuleTemplate;
 use TYPO3\CMS\Backend\Template\ModuleTemplateFactory;
+use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Restriction\EndTimeRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
@@ -43,6 +45,8 @@ use TYPO3\CMS\Core\Page\PageRenderer;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 
 use function assert;
+use function bin2hex;
+use function count;
 use function hash_equals;
 use function implode;
 use function in_array;
@@ -51,6 +55,7 @@ use function is_bool;
 use function is_int;
 use function is_object;
 use function is_string;
+use function random_bytes;
 use function sprintf;
 use function str_contains;
 
@@ -78,6 +83,8 @@ final readonly class MigrationController
     private const ROW_IDENTIFIER_TAKEN = 'identifier_taken';
 
     private const UID_PLACEHOLDER = '{uid}';
+
+    private const MIGRATION_TARGETS_SESSION_KEY = 'vault_migration_targets';
 
     /**
      * Allowed actions for this controller.
@@ -287,24 +294,37 @@ final readonly class MigrationController
             return new RedirectResponse($this->buildUri('review'));
         }
 
-        // Parse selected secrets (format: "table.column")
-        $migrations = [];
+        // Resolve the browser's selection back to fresh scanner findings. The
+        // posted key chooses an existing finding; it never supplies database
+        // object names that become authority on their own.
+        $detectedTargets = $this->detectedDatabaseTargets();
+        $migrations      = [];
+        $approvedTargets = [];
         foreach ($selectedSecrets as $key) {
-            $keyString = is_string($key) || is_numeric($key) ? (string) $key : '';
-            if (preg_match('/^database:([^.]+)\.([^.]+)$/', $keyString, $matches)) {
-                $table        = $matches[1];
-                $column       = $matches[2];
-                $migrations[] = [
-                    'key'               => $key,
-                    'table'             => $table,
-                    'column'            => $column,
-                    'identifierPattern' => "{$table}__{$column}__{uid}",
-                ];
+            $finding = is_string($key) ? ($detectedTargets[$key] ?? null) : null;
+            if (!$finding instanceof DatabaseSecretFinding
+                || !$this->backendUserMayMigrate($finding)
+                || isset($approvedTargets[$finding->getKey()])) {
+                return $this->accessGuard->deniedForSecretResponse($request);
             }
+
+            $approvedTargets[$finding->getKey()] = true;
+            $migrations[]                        = [
+                'key'               => $finding->getKey(),
+                'table'             => $finding->table,
+                'column'            => $finding->column,
+                'identifierPattern' => "{$finding->table}__{$finding->column}__{uid}",
+            ];
+        }
+
+        $wizardNonce = $this->storeMigrationTargets(array_keys($approvedTargets));
+        if ($wizardNonce === null) {
+            return $this->accessGuard->deniedForSecretResponse($request);
         }
 
         $moduleTemplate->assignMultiple([
-            'migrations' => $migrations,
+            'migrations'  => $migrations,
+            'wizardNonce' => $wizardNonce,
         ]);
 
         return $moduleTemplate->renderResponse('Migration/Configure');
@@ -325,6 +345,18 @@ final readonly class MigrationController
         $guardResponse = $this->validateMigrationsRequest($migrations);
         if ($guardResponse instanceof ResponseInterface) {
             return $guardResponse;
+        }
+
+        $wizardNonceValue = $parsedBodyArray['wizardNonce'] ?? '';
+        $wizardNonce      = is_string($wizardNonceValue) ? $wizardNonceValue : '';
+        $approvedTargets  = $this->consumeMigrationTargets($wizardNonce);
+        if ($approvedTargets === null) {
+            return $this->accessGuard->deniedForSecretResponse($request);
+        }
+
+        $detectedTargets = $this->detectedDatabaseTargets();
+        if (!$this->migrationsAreApproved($migrations, $approvedTargets, $detectedTargets)) {
+            return $this->accessGuard->deniedForSecretResponse($request);
         }
 
         $results       = [];
@@ -368,6 +400,166 @@ final readonly class MigrationController
 
         /** @phpstan-ignore new.internalClass, method.internalClass */
         return new RedirectResponse($this->buildUri('scan'));
+    }
+
+    /**
+     * Fresh scanner findings keyed by their opaque browser selection value.
+     *
+     * @return array<string, DatabaseSecretFinding>
+     */
+    private function detectedDatabaseTargets(): array
+    {
+        $targets = [];
+        foreach ($this->detectionService->scan() as $finding) {
+            if ($finding instanceof DatabaseSecretFinding) {
+                $targets[$finding->getKey()] = $finding;
+            }
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Persist one configure step's exact targets in the current backend-user
+     * session. A later configure step replaces the previous one, so retained
+     * session state stays bounded.
+     *
+     * @param list<string> $targetKeys
+     */
+    private function storeMigrationTargets(array $targetKeys): ?string
+    {
+        $backendUser = $this->getBackendUser();
+        if (!$backendUser instanceof BackendUserAuthentication || $targetKeys === []) {
+            return null;
+        }
+
+        $nonce = bin2hex(random_bytes(32));
+        $backendUser->setAndSaveSessionData(self::MIGRATION_TARGETS_SESSION_KEY, [
+            'nonce'   => $nonce,
+            'targets' => $targetKeys,
+        ]);
+
+        return $nonce;
+    }
+
+    /**
+     * Consume a configured target set once its unguessable nonce matches.
+     *
+     * @return array<string, true>|null
+     */
+    private function consumeMigrationTargets(string $nonce): ?array
+    {
+        $backendUser = $this->getBackendUser();
+        if (!$backendUser instanceof BackendUserAuthentication || $nonce === '') {
+            return null;
+        }
+
+        $state = $backendUser->getSessionData(self::MIGRATION_TARGETS_SESSION_KEY);
+        if (!is_array($state)) {
+            return null;
+        }
+
+        $storedNonce = $state['nonce'] ?? null;
+        if (!is_string($storedNonce) || !hash_equals($storedNonce, $nonce)) {
+            return null;
+        }
+
+        $backendUser->setAndSaveSessionData(self::MIGRATION_TARGETS_SESSION_KEY, null);
+
+        $targetsRaw = $state['targets'] ?? null;
+        if (!is_array($targetsRaw) || $targetsRaw === []) {
+            return null;
+        }
+
+        $targets = [];
+        foreach ($targetsRaw as $targetKey) {
+            if (!is_string($targetKey) || $targetKey === '' || isset($targets[$targetKey])) {
+                return null;
+            }
+
+            $targets[$targetKey] = true;
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Every submitted target must exactly match the one-time server state, a
+     * current scanner finding and the actor's current Core table/field grants.
+     * Validation completes for the whole batch before any migration starts.
+     *
+     * @param array<mixed>                         $migrations
+     * @param array<string, true>                  $approvedTargets
+     * @param array<string, DatabaseSecretFinding> $detectedTargets
+     */
+    private function migrationsAreApproved(
+        array $migrations,
+        array $approvedTargets,
+        array $detectedTargets,
+    ): bool {
+        if (count($migrations) !== count($approvedTargets)) {
+            return false;
+        }
+
+        $submittedTargets = [];
+        foreach ($migrations as $migration) {
+            if (!is_array($migration)) {
+                return false;
+            }
+
+            $tableValue             = $migration['table'] ?? null;
+            $columnValue            = $migration['column'] ?? null;
+            $identifierPatternValue = $migration['identifierPattern'] ?? null;
+            if (!is_string($tableValue) || $tableValue === ''
+                || !is_string($columnValue) || $columnValue === ''
+                || !is_string($identifierPatternValue) || $identifierPatternValue === '') {
+                return false;
+            }
+
+            $targetKey = "database:{$tableValue}.{$columnValue}";
+            $finding   = $detectedTargets[$targetKey] ?? null;
+            if (!isset($approvedTargets[$targetKey])
+                || isset($submittedTargets[$targetKey])
+                || !$finding instanceof DatabaseSecretFinding
+                || $finding->table !== $tableValue
+                || $finding->column !== $columnValue
+                || !$this->backendUserMayMigrate($finding)) {
+                return false;
+            }
+
+            $submittedTargets[$targetKey] = true;
+        }
+
+        return true;
+    }
+
+    /**
+     * Core's table grants are the authority for direct database access here;
+     * excluded TCA fields additionally require their explicit field grant.
+     */
+    private function backendUserMayMigrate(DatabaseSecretFinding $finding): bool
+    {
+        $backendUser = $this->getBackendUser();
+        if (!$backendUser instanceof BackendUserAuthentication
+            || !$backendUser->check('tables_select', $finding->table)
+            || !$backendUser->check('tables_modify', $finding->table)) {
+            return false;
+        }
+
+        $tca     = $GLOBALS['TCA'] ?? null;
+        $table   = is_array($tca) ? ($tca[$finding->table] ?? null) : null;
+        $columns = is_array($table) ? ($table['columns'] ?? null) : null;
+        $column  = is_array($columns) ? ($columns[$finding->column] ?? null) : null;
+        $exclude = is_array($column) && (bool) ($column['exclude'] ?? false);
+
+        return !$exclude || $backendUser->check('non_exclude_fields', "{$finding->table}:{$finding->column}");
+    }
+
+    private function getBackendUser(): ?BackendUserAuthentication
+    {
+        $backendUser = $GLOBALS['BE_USER'] ?? null;
+
+        return $backendUser instanceof BackendUserAuthentication ? $backendUser : null;
     }
 
     /**

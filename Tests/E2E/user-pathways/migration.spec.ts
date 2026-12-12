@@ -6,51 +6,34 @@ import type { Page } from '@playwright/test';
 import { isDbExecConfigured, runSql } from '../fixtures/db';
 
 /**
- * Open the wizard's configure step with a selection, the way the review form
- * does it.
- *
- * `configureAction()` renders `Migration/Configure` only for a POST carrying
- * `selected[]`; a GET is answered with a redirect back to the review step. The
- * review page emits that form only when the scan found database candidates,
- * and a freshly provisioned instance has none — which is why every test that
- * navigated to `action=configure` was looking at the review page instead. The
- * step is reached here by posting the same field the review form posts, from
- * inside the module iframe so the module token and the backend session come
- * from the real document. The key names a column rather than a stored finding
- * because the step does not validate it against the scan; what is under test
- * is what the template makes of a selected row.
+ * Configure accepts only current scanner findings. Seed a real candidate and
+ * submit the review form through the backend iframe, including its route token.
  */
-async function openConfigureStep(page: Page, selection = 'database:tt_content.bodytext'): Promise<void> {
-  await page.goto('/typo3/module/admin/vault/migration?action=review');
-  await waitForModuleContent(page);
-
-  const frame = page.frames().find((candidate) => candidate !== page.mainFrame());
-  if (frame === undefined) {
-    throw new Error('The backend rendered no module iframe');
-  }
-
-  const token = new URL(frame.url()).searchParams.get('token');
-  if (token === null) {
-    throw new Error(`The module URL carried no token: ${frame.url()}`);
-  }
-
-  await frame.evaluate(
-    ([moduleToken, key]) => {
-      const form = document.createElement('form');
-      form.method = 'post';
-      form.action = `/typo3/module/admin/vault/migration?token=${moduleToken}&action=configure`;
-      const field = document.createElement('input');
-      field.type = 'hidden';
-      field.name = 'selected[]';
-      field.value = key;
-      form.append(field);
-      document.body.append(form);
-      form.submit();
-    },
-    [token, selection] as const
+async function openConfigureStep(page: Page): Promise<void> {
+  const marker = `e2e_configure_${crypto.randomUUID()}`;
+  const seeded = runSql(
+    'INSERT INTO sys_reaction (pid, name, reaction_type, identifier, secret) VALUES ' +
+      `(0, '${marker}', 'create-record', '${crypto.randomUUID()}', 'e2e configure plaintext')`,
   );
+  expect(seeded, 'Seeding the migration candidate failed').not.toBeNull();
 
-  await frame.waitForURL(/action=configure/, { timeout: 15000 });
+  try {
+    await page.goto('/typo3/module/admin/vault/migration?action=review');
+    await waitForModuleContent(page);
+    const frame = getModuleFrame(page);
+    const candidate = frame.locator('input[name="selected[]"][value="database:sys_reaction.secret"]');
+    await candidate.check();
+    await clickAndWaitForModule(page, () =>
+      frame.locator('form:has(input[name="selected[]"]) button[type="submit"]').click(),
+    );
+    await expect(frame.locator('input[name="wizardNonce"]')).toHaveValue(/^[a-f0-9]{64}$/);
+    await expect(frame.locator('input[name$="[table]"]')).toHaveValue('sys_reaction');
+    await expect(frame.locator('input[name$="[column]"]')).toHaveValue('secret');
+  } finally {
+    expect
+      .soft(runSql(`DELETE FROM sys_reaction WHERE name = '${marker}'`), 'Removing the seeded candidate failed')
+      .not.toBeNull();
+  }
 }
 
 /**

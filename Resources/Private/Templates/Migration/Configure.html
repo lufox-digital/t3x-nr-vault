@@ -23,6 +23,7 @@
         </p>
 
         <form method="post" action="{f:be.uri(route: 'admin_vault_migration', parameters: '{action: \'execute\'}')}">
+            <input type="hidden" name="wizardNonce" value="{wizardNonce}" />
             <f:be.infobox title="{f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.configure.warning.title')}" state="1">
                 <strong>{f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.configure.warning.label')}</strong> {f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.configure.warning.text')}
             </f:be.infobox>
