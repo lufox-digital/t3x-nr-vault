@@ -84,6 +84,16 @@ final class SecureHttpClientFactoryTest extends TestCase
     }
 
     #[Test]
+    public function createWithoutRedirectsOverridesThePlatformRedirectSetting(): void
+    {
+        $GLOBALS['TYPO3_CONF_VARS']['HTTP']['allow_redirects'] = true;
+
+        $config = $this->getGuzzleConfig($this->factory->createWithoutRedirects());
+
+        self::assertFalse($config['allow_redirects'] ?? null);
+    }
+
+    #[Test]
     public function createWithTypo3HttpConfig(): void
     {
         $GLOBALS['TYPO3_CONF_VARS']['HTTP'] = [

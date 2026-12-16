@@ -123,7 +123,7 @@ hashicorp.authMethod = token
 # cat=HashiCorp Vault; type=string; label=Token: Vault token (only for token auth method). Prefer the environment variable named in hashicorp.tokenEnvVar — a token stored here is readable in the Install Tool and lands in configuration exports.
 hashicorp.token =
 
-# cat=HashiCorp Vault; type=string; label=Token Environment Variable: Name of the environment variable holding the Vault token. Read in preference to hashicorp.token.
+# cat=HashiCorp Vault; type=string; label=Token Environment Variable: Name of the environment variable holding the Vault token. Read in preference to hashicorp.token. Transit always permits VAULT_TOKEN; custom Transit names must also be comma-allowlisted in the deployment environment variable NR_VAULT_TRANSIT_TOKEN_ENV_VARS.
 hashicorp.tokenEnvVar = VAULT_TOKEN
 
 # cat=HashiCorp Vault; type=string; label=AppRole Mount: Mount path of the AppRole auth method (without /v1/auth/). Storage adapter only.
