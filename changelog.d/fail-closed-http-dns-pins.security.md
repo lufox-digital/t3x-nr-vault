@@ -1,0 +1,1 @@
+- Refuse credential-bearing hostname requests when ext-curl, streaming options, or a forward proxy prevent binding the checked DNS address to the connection. Require direct cURL for plaintext loopback requests to keep local credentials off proxies.

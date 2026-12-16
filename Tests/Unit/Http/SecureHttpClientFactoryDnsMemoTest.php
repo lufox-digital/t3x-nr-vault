@@ -42,10 +42,10 @@ use const CURLOPT_RESOLVE;
  * both halves: the lookup count, and that a memoised answer keeps being
  * checked.
  *
- * The ext-curl-less branch of `buildResolveEntries()` (fresh resolve, no
- * memo) cannot be exercised here — `\function_exists('curl_init')` cannot be
- * faked in-process, the same limitation the pin-attachment guard itself has.
- * The branch is three lines whose reasoning lives in the method's comment.
+ * The ext-curl-less middleware branch cannot be exercised here —
+ * `\function_exists('curl_init')` cannot be faked in-process. The production
+ * condition is nevertheless the same one the stream test reaches: a hostname
+ * without an honoured checked-address pin is refused before the transport.
  */
 #[CoversClass(SecureHttpClientFactory::class)]
 final class SecureHttpClientFactoryDnsMemoTest extends TestCase
@@ -165,23 +165,28 @@ final class SecureHttpClientFactoryDnsMemoTest extends TestCase
     }
 
     #[Test]
-    public function aStreamTransferNeverConsumesTheMemo(): void
+    public function aStreamTransferIsRefusedBecauseItCannotHonourThePin(): void
     {
         // Even with ext-curl loaded, Guzzle routes `stream => true` to the
         // StreamHandler, which ignores the curl options — a pin attached to
-        // such a transfer is inert. The middleware must therefore resolve
-        // fresh (its own resolve-and-check IS the rebind defence there) and
-        // attach no pin at all.
+        // such a transfer is inert. A fresh check still leaves a second DNS
+        // decision at connect time, so the middleware must refuse the request
+        // before the transport receives it.
         $this->dnsResolver->answer(self::HOST, [['ip' => self::PUBLIC_IP]]);
 
         self::assertTrue($this->subject->isHostAllowed(self::HOST));
 
         $client = $this->buildCapturingClient($capturedOptions);
-        $client->get(self::DATA_URL, ['stream' => true]);
 
-        self::assertSame(2, $this->dnsResolver->queryCount(self::HOST), 'A pinless transfer must resolve fresh, not reuse the memo.');
-        self::assertIsArray($capturedOptions);
-        self::assertArrayNotHasKey('curl', $capturedOptions, 'No pin may be attached to a transfer that cannot honour it.');
+        try {
+            $client->get(self::DATA_URL, ['stream' => true]);
+            self::fail('A hostname transfer without an honoured pin must be refused.');
+        } catch (RequestException $e) {
+            self::assertStringContainsString('requires a checked-address pin', $e->getMessage());
+        }
+
+        self::assertSame(1, $this->dnsResolver->queryCount(self::HOST), 'Only the caller-side gate may resolve before refusal.');
+        self::assertNull($capturedOptions, 'A pinless hostname transfer must not reach the transport.');
     }
 
     #[Test]

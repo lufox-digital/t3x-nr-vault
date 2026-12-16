@@ -543,13 +543,15 @@ final class StreamingSendTest extends FunctionalTestCase
         $origin = $this->startTunnelServer('origin');
         $proxy  = $this->startTunnelServer('proxy', (string) $origin);
         $this->setHttpConfiguration([
-            'allowed_hosts' => [self::TLS_ORIGIN_NAME],
+            // A fixed IP origin has no second DNS decision for the proxy to
+            // make, so it remains a supported proxy path.
+            'allowed_hosts' => [self::LOOPBACK_HOST],
             'proxy'         => 'http://' . self::LOOPBACK_HOST . ':' . $proxy, // NOSONAR — test-only loopback proxy
             // The origin's certificate is a throwaway; this test is about which
             // head is returned, not about TLS.
             'verify' => false,
         ]);
-        $url = 'https://' . self::TLS_ORIGIN_NAME . ':' . $origin . '/protected';
+        $url = 'https://' . self::LOOPBACK_HOST . ':' . $origin . '/protected';
 
         $blocking = $this->client()->sendRequest(new Request('GET', $url));
         $streamed = $this->client()->sendStreaming(new Request('GET', $url));
@@ -561,7 +563,7 @@ final class StreamingSendTest extends FunctionalTestCase
         self::assertSame("target said: 401\n", (string) $streamed->getBody());
         self::assertSame([401, 401], array_column($this->auditRows, 'status'), 'Both rows carry the origin status.');
         self::assertStringContainsString(
-            'CONNECT ' . self::TLS_ORIGIN_NAME . ':' . $origin,
+            'CONNECT ' . self::LOOPBACK_HOST . ':' . $origin,
             (string) file_get_contents(self::$tunnelDirectory . '/proxy.port.log'),
             'Both sends must have gone through the tunnel, or this test proves nothing about it.',
         );
@@ -934,12 +936,12 @@ final class StreamingSendTest extends FunctionalTestCase
     }
 
     #[Test]
-    public function behindAProxyThePinDoesNotChooseTheAddress(): void
+    public function behindAProxyAHostnameIsRefusedBeforeTheProxyResolvesIt(): void
     {
         // A forward proxy resolves the origin itself; curl never connects to
-        // it, so CURLOPT_RESOLVE has nothing to bind. The pin below names an
-        // address nothing listens on, and the origin is reached anyway. This
-        // pins the documented limit of ADR-052, not a guarantee.
+        // the checked address, so CURLOPT_RESOLVE has nothing to bind. The
+        // middleware must refuse before either proxy or origin sees the
+        // credential-bearing request.
         $origin = $this->startTunnelServer('origin');
         $proxy  = $this->startTunnelServer('proxy', (string) $origin);
         $this->setHttpConfiguration([
@@ -954,10 +956,15 @@ final class StreamingSendTest extends FunctionalTestCase
             secureHttpClientFactory: new SecureHttpClientFactory(),
         ))->withPinnedAddresses(self::TLS_ORIGIN_NAME, [self::WRONG_LOOPBACK_ADDRESS]);
 
-        $response = $client->sendRequest(new Request('GET', 'https://' . self::TLS_ORIGIN_NAME . ':' . $origin . '/protected'));
+        try {
+            $client->sendRequest(new Request('GET', 'https://' . self::TLS_ORIGIN_NAME . ':' . $origin . '/protected'));
+            self::fail('A proxy must not resolve a hostname after the application approved its address.');
+        } catch (ClientExceptionInterface $e) {
+            self::assertStringContainsString('forward proxy would resolve the origin itself', $e->getMessage());
+        }
 
-        self::assertSame(401, $response->getStatusCode());
-        self::assertSame('target', $response->getHeaderLine('X-Origin'));
+        self::assertFileDoesNotExist(self::$tunnelDirectory . '/proxy.port.log');
+        self::assertFileDoesNotExist(self::$tunnelDirectory . '/origin.port.log');
     }
 
     // =========================================================================

@@ -272,7 +272,7 @@ libcurl's timeout counts that time too, so the next read after a long pause can 
 It precedes the transfer and runs as :ref:`adr-037-cancellable-outbound-send` describes; only the call it authenticates streams.
 
 **TLS to a public provider is not measured here.**
-The functional tests run over plain HTTP on loopback, like the probe in #391, apart from the proxy case, which tunnels to a loopback TLS origin with verification off.
+The functional tests run over plain HTTP on loopback, like the probe in #391, apart from the proxy case, which tunnels to an IP-literal loopback TLS origin with verification off.
 libcurl applies ``CURLOPT_RESOLVE`` before the TLS handshake and verifies the certificate against the requested name, so nothing in this change depends on the transport being plain HTTP — but it has not been observed against a provider.
 
 **CI resolves Guzzle 8 only.**

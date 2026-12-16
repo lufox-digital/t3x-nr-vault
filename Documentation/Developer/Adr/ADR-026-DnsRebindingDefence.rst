@@ -103,12 +103,14 @@ Pinless transfers
 ext-curl is missing — StreamHandler **ignores** the ``curl`` option.
 Guzzle also selects that handler for a request with a truthy ``stream`` option,
 even when ext-curl is installed.
-The factory logs a warning when ``curl_init`` is unavailable so
-operators notice the gap. The pre-request validation
-(``buildResolveEntries()`` rejecting dangerous IPs) still fires on
-StreamHandler, using a fresh lookup rather than the DNS memo. The later
-transport resolution cannot be pinned on these paths, so race-free pinning is
-lost.
+The factory logs a warning when ``curl_init`` is unavailable and refuses
+hostname requests before StreamHandler can resolve them.
+It applies the same refusal to a request with the ``stream`` option and to a
+hostname request through a forward proxy, because that proxy resolves the
+origin independently of curl's pin.
+IP-literal origins remain available after the ordinary range check because
+they require no DNS resolution. Plain HTTP to ``127.0.0.1`` or ``[::1]``
+requires direct cURL so that a proxy cannot receive local credentials.
 
 Consequences
 ============

@@ -1188,11 +1188,11 @@ final class VaultHttpClientCancellableTest extends TestCase
         // the credential had been injected.
         // Two factories, because the gap this scenario needs is the one the
         // DNS memo deliberately closes: within one factory the middleware
-        // reuses the answer the gate just checked. It re-resolves where no pin
-        // can be honoured — an install without ext-curl, a `stream => true`
-        // transfer — and where the memo has expired, and separate instances
-        // reproduce exactly that: the gate sees the public address, the
-        // middleware resolves fresh and sees loopback.
+        // reuses the answer the gate just checked. A transfer that cannot
+        // honour the pin is now refused; an expired memo or a separate factory
+        // still resolves afresh. Separate instances reproduce exactly that:
+        // the gate sees the public address, while the middleware's factory
+        // resolves fresh and sees loopback.
         $middlewareResolver = new ProgrammedDnsResolver();
         $middlewareResolver->program(self::API_HOST, [['ip' => '127.0.0.1']]);
 

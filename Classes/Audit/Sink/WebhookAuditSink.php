@@ -43,6 +43,10 @@ use function is_string;
  * collector on a private/RFC1918/loopback address is REFUSED unless the operator
  * allow-lists the host literally in
  * `$GLOBALS['TYPO3_CONF_VARS']['HTTP']['allowed_hosts']`.
+ * A hostname collector is also refused while a forward proxy applies, because
+ * that proxy would resolve the origin independently of the checked-address pin;
+ * use an exact `no_proxy` exclusion for a direct pinned connection, or an
+ * IP-literal collector (with a literal `allowed_hosts` entry when private).
  *
  * That is the intended trade-off. The webhook URL is settable from the backend
  * Settings module, so a compromised admin could otherwise repoint it at a cloud

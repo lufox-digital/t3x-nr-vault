@@ -36,6 +36,7 @@ use function ord;
 use function sprintf;
 use function strlen;
 
+use const CURLOPT_PROXY;
 use const CURLOPT_RESOLVE;
 
 /**
@@ -167,8 +168,8 @@ final class SecureHttpClientFactory
      * loopback or metadata address is refused unless the host has a literal
      * `allowed_hosts` entry; they are pinned with `CURLOPT_RESOLVE` on every
      * transport this copy builds; and a transfer that cannot honour that pin
-     * — no ext-curl, or `stream => true` — is refused instead of being
-     * resolved by the transport. Other hosts resolve as before. Pins
+     * — no ext-curl, `stream => true`, or a forward proxy — is refused instead
+     * of being resolved by the transport. Other hosts resolve as before. Pins
      * accumulate across calls; a second call for the same host replaces the
      * first. This factory is not changed.
      *
@@ -689,17 +690,13 @@ final class SecureHttpClientFactory
     {
         // ext-curl absence: Guzzle's HandlerStack::create() falls back to
         // StreamHandler, which IGNORES the curl-only `CURLOPT_RESOLVE` option.
-        // The middleware still rejects dangerous-resolving hosts at lookup
-        // time (defence-in-depth), but the race-free pinning guarantee is
-        // gone — between our DNS check and stream's own resolution, an
-        // attacker can still rebind. Warn so operators notice the gap.
+        // A hostname transfer cannot safely fall back to StreamHandler: the
+        // checked address cannot be bound to its connection, leaving a DNS
+        // check/connect race. The middleware therefore refuses hostnames on
+        // that path; IP literals need no DNS pin and remain available.
         if (!function_exists('curl_init')) {
             $this->getLogger()->warning(
-                'PHP ext-curl is not loaded; the nr-vault HTTP client falls back '
-                . 'to the stream handler. DNS rebinding is no longer race-protected '
-                . '(the pre-request resolve-and-check is still enforced, but the '
-                . 'connect-time IP can drift). Install ext-curl to restore the '
-                . 'CURLOPT_RESOLVE pin.',
+                'PHP ext-curl is missing. Install it to enable DNS pinning. Only IP-literal destinations are available.',
             );
         }
     }
@@ -708,11 +705,11 @@ final class SecureHttpClientFactory
      * Guzzle middleware factory: validates the host and resolved addresses on
      * every outgoing request, including redirect hops.
      *
-     * With ext-curl present and a non-streaming transfer, `CURLOPT_RESOLVE`
-     * pins the checked addresses so curl skips its own DNS lookup at connect
-     * time. When a hostname transfer cannot honour the pin, the middleware
-     * uses a fresh lookup and checks its addresses; the transport's later
-     * resolution remains unpinned.
+     * With ext-curl present, a non-streaming direct transfer uses
+     * `CURLOPT_RESOLVE` to pin the checked addresses so curl skips its own DNS
+     * lookup at connect time. A hostname transfer is refused when that pin
+     * cannot control the connection: without ext-curl, with `stream => true`,
+     * or through a forward proxy that resolves the origin independently.
      *
      * Why we cannot do this once in `create()`: that factory builds a
      * URL-agnostic Guzzle Client. The host isn't known until a request is
@@ -776,30 +773,48 @@ final class SecureHttpClientFactory
                     );
                 }
 
-                // Whether curl will actually honour a CURLOPT_RESOLVE pin for
-                // THIS transfer — per hop, not per process: even with ext-curl
+                $curlOptions = is_array($options['curl'] ?? null) ? $options['curl'] : [];
+
+                // Whether CURLOPT_RESOLVE controls the origin connection for
+                // THIS transfer — per hop, not per process. Even with ext-curl
                 // loaded, Guzzle routes a request carrying `stream => true` to
-                // the StreamHandler, which ignores `$options['curl']` entirely.
-                // The memo may only be consumed where the pin is honoured (see
-                // buildResolveEntries()); on a pinless transfer the fresh
-                // resolve below IS the rebind defence. No in-repo caller sets
-                // `stream`, but the factory's clients are a public seam.
+                // StreamHandler, which ignores `$options['curl']`. A forward
+                // proxy also resolves a hostname origin itself, so curl's
+                // origin pin chooses no socket address there.
                 // The truthiness cast mirrors Guzzle's own routing check
                 // (`Proxy::wrapStreaming()` tests `empty($options['stream'])`),
-                // so this predicate and the handler choice cannot disagree.
+                // and requestUsesForwardProxy() mirrors Guzzle's proxy option
+                // shapes while conservatively accepting only exact no-proxy
+                // exclusions.
                 $pinWillBeHonoured = function_exists('curl_init')
-                    && !(bool) ($options['stream'] ?? false);
+                    && !(bool) ($options['stream'] ?? false)
+                    && ($curlOptions[CURLOPT_PROXY] ?? '') === ''
+                    && !$this->requestUsesForwardProxy($request, $options['proxy'] ?? null);
 
-                // Caller-pinned addresses (ADR-052) promise that the transfer
-                // connects to them and nowhere else. A transfer that ignores
-                // CURLOPT_RESOLVE would let the transport resolve the name
-                // itself, so the promise cannot be kept and the send stops.
-                if (!$pinWillBeHonoured && array_key_exists($host, $this->pinnedAddresses)) {
+                // A plaintext OAuth exception is local only while the
+                // connection itself stays on this machine. A proxy would
+                // receive the credentials even for a literal loopback IP.
+                $plainLoopback = ($host === '127.0.0.1' || $host === '::1')
+                    && strtolower($request->getUri()->getScheme()) === 'http';
+                if ($plainLoopback && !$pinWillBeHonoured) {
+                    throw new RequestException(
+                        'Refused to send request: plaintext loopback requires a direct curl connection.',
+                        $request,
+                    );
+                }
+
+                // Every hostname needs the checked-address pin, not only a
+                // host whose addresses came from withPinnedAddresses(). A
+                // second resolver in StreamHandler or a proxy can otherwise
+                // choose an internal address after this middleware approved a
+                // public one. IP literals have no second DNS decision and can
+                // continue through these transports after their range check.
+                if (!$pinWillBeHonoured && filter_var($host, FILTER_VALIDATE_IP) === false) {
                     throw new RequestException(
                         sprintf(
-                            'Refused to send request: host "%s" has pinned addresses, but this transfer '
-                            . 'cannot honour a CURLOPT_RESOLVE pin (ext-curl missing, or a streamed '
-                            . 'transfer), so the transport would resolve the name itself.',
+                            'Refused to send request: hostname "%s" requires a checked-address pin, but '
+                            . 'this transfer cannot bind that address to the connection (ext-curl missing, '
+                            . 'a streamed transfer, or a forward proxy would resolve the origin itself).',
                             $host,
                         ),
                         $request,
@@ -819,14 +834,10 @@ final class SecureHttpClientFactory
                     $pinWillBeHonoured,
                 );
 
-                // Attach the pin only when ext-curl exists: without it the
-                // `\CURLOPT_RESOLVE` constant is undefined (referencing it
-                // fatals) and the StreamHandler ignores/deprecates the `curl`
-                // option anyway. The dangerous-IP rejections above still ran —
-                // this is exactly the degraded-but-working posture create()'s
-                // missing-ext-curl warning documents.
+                // Hostnames reached this point only when the direct curl
+                // connection will honour the pin. IP literals produce no
+                // resolve entry because their destination is already fixed.
                 if ($resolveEntries !== [] && $pinWillBeHonoured) {
-                    $curlOptions = is_array($options['curl'] ?? null) ? $options['curl'] : [];
                     /** @var list<string> $existing */
                     $existing = is_array($curlOptions[CURLOPT_RESOLVE] ?? null)
                         ? $curlOptions[CURLOPT_RESOLVE]
@@ -837,9 +848,64 @@ final class SecureHttpClientFactory
                     $options['curl'] = $curlOptions;
                 }
 
+                if ($plainLoopback || ($resolveEntries !== [] && $pinWillBeHonoured)) {
+                    // An absent proxy option leaves a second decision to
+                    // Guzzle 8 or libcurl (Guzzle 7). Explicitly keep this
+                    // approved hop direct, even when the environment changes.
+                    $options['proxy'] = '';
+                }
+
                 return $handler($request, $options);
             };
         };
+    }
+
+    /**
+     * Whether Guzzle will delegate this request's origin connection to a
+     * forward proxy.
+     *
+     * A string proxy applies to every scheme. An array applies only when it
+     * carries the request scheme and the host is not excluded. Exact host and
+     * `*` exclusions are the forms whose direct-route meaning is unambiguous
+     * across the supported Guzzle majors; every other pattern is treated as
+     * proxied so an interpretation mismatch fails closed.
+     */
+    private function requestUsesForwardProxy(RequestInterface $request, mixed $proxy): bool
+    {
+        if (!is_array($proxy)) {
+            return is_string($proxy) && $proxy !== '';
+        }
+
+        $schemeProxy = $proxy[strtolower($request->getUri()->getScheme())] ?? null;
+        if (!is_string($schemeProxy) || $schemeProxy === '') {
+            return false;
+        }
+
+        return !$this->isProxyExcluded($request, $proxy['no'] ?? []);
+    }
+
+    private function isProxyExcluded(RequestInterface $request, mixed $excludedHosts): bool
+    {
+        if (is_string($excludedHosts)) {
+            $excludedHosts = explode(',', $excludedHosts);
+        }
+        if (!is_array($excludedHosts)) {
+            return false;
+        }
+
+        $host = $this->normaliseHost($request->getUri()->getHost());
+        foreach ($excludedHosts as $excludedHost) {
+            if (!is_string($excludedHost)) {
+                continue;
+            }
+
+            $excludedHost = rtrim(strtolower(trim($excludedHost)), '.');
+            if ($excludedHost === '*' || $excludedHost === $host) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -886,12 +952,10 @@ final class SecureHttpClientFactory
      *                                still added so rebinding to a *different*
      *                                address stays blocked.
      * @param bool $pinWillBeHonoured Whether curl will honour a
-     *                                `CURLOPT_RESOLVE` pin for THIS transfer — ext-curl present AND the
-     *                                request not routed to the StreamHandler (`stream => true` ignores
-     *                                the curl options). Only then may the resolve consume the DNS memo;
-     *                                otherwise this method resolves fresh, because on a pinless transfer
-     *                                its own resolve-and-check is the rebind defence. Defaults to false
-     *                                (fresh), the safe side.
+     *                                `CURLOPT_RESOLVE` pin for THIS transfer — ext-curl present, the
+     *                                request not routed to StreamHandler, and no forward proxy resolving
+     *                                the origin. Production hostname requests reach this method only when
+     *                                true. False keeps direct helper calls on a fresh answer.
      *
      * @return list<string>
      */
@@ -923,14 +987,11 @@ final class SecureHttpClientFactory
         // CURLOPT_RESOLVE, so curl can only connect to addresses this method
         // vetted — a memoised answer is exactly as safe as a fresh one, and
         // reusing the gate's lookup is what collapses the double resolve.
-        // Where no pin takes effect — no ext-curl, or a `stream => true`
-        // transfer that Guzzle routes to the StreamHandler, which ignores the
-        // curl options — this resolve-and-check is itself the rebind defence,
-        // and its whole value is being the freshest answer before the
-        // connect. Consuming a memo there would widen the check-to-connect
-        // window by up to the TTL, so those paths stay fresh. The caller (the
-        // middleware closure) decides per hop and defaults to fresh, so a
-        // forgotten caller degrades to the safe side.
+        // A production hostname transfer without an effective pin is refused
+        // by the middleware before this method. The false branch remains the
+        // conservative default for direct helper calls: it never consumes a
+        // memo when the caller has not established that the result will be
+        // bound to the connection.
         $records = $pinWillBeHonoured
             ? $this->memoisedResolve($host)
             : $this->freshResolve($host);
@@ -1366,9 +1427,9 @@ final class SecureHttpClientFactory
      * `isHostAllowed()` gate (via `resolvesToVerifiedSafeAddress()`), and the
      * `ssrf-dns-pin` middleware when — and only when — the `CURLOPT_RESOLVE`
      * pin will actually be honoured for the transfer (the middleware closure
-     * decides that per hop — ext-curl present and no `stream => true` — and
-     * `buildResolveEntries()` takes a fresh answer otherwise). Every consumer
-     * re-checks each IP it reads, so
+     * decides that per hop — ext-curl present, no `stream => true`, and no
+     * forward proxy — and refuses hostname transfers otherwise). Every
+     * consumer re-checks each IP it reads, so
      * a memoised answer can never admit an address a fresh one would have
      * rejected — the sharing changes WHEN the answer was resolved, never
      * whether it is checked.
@@ -1468,6 +1529,14 @@ final class SecureHttpClientFactory
             $proxy['https'] = $httpsProxy;
         }
 
+        // Guzzle and libcurl also use a catch-all proxy when no
+        // scheme-specific proxy is set. Apply the same hostname gate.
+        $allProxy = $this->catchAllProxyFromEnvironment();
+        if ($allProxy !== null) {
+            $proxy['http'] ??= $allProxy;
+            $proxy['https'] ??= $allProxy;
+        }
+
         // NO_PROXY for exclusions
         $noProxy = getenv('NO_PROXY') ?: getenv('no_proxy');
         if ($noProxy !== false && $noProxy !== '') {
@@ -1475,6 +1544,16 @@ final class SecureHttpClientFactory
         }
 
         return $proxy !== [] ? $proxy : null;
+    }
+
+    private function catchAllProxyFromEnvironment(): ?string
+    {
+        $value = getenv('all_proxy');
+        if ($value === false || $value === '') {
+            $value = getenv('ALL_PROXY');
+        }
+
+        return $value !== false && $value !== '' ? $value : null;
     }
 
     private function getLogger(): LoggerInterface

@@ -54,16 +54,18 @@ returning a pinned copy of the factory.
     loopback or metadata address is refused unless the host has a literal
     ``allowed_hosts`` entry, both at the ``allowed_hosts`` gate and in the
     ``ssrf-dns-pin`` middleware. The caller's check does not replace nr-vault's.
-*   A transfer that cannot honour ``CURLOPT_RESOLVE`` (no ext-curl, or Guzzle's
-    ``stream`` option) is refused for a pinned host. On such a transfer the
-    transport resolves the name itself, so the promise cannot be kept. For other
-    hosts that path is unchanged.
+*   A hostname transfer that cannot honour ``CURLOPT_RESOLVE`` (no ext-curl,
+    Guzzle's ``stream`` option, or a forward proxy) is refused for every host.
+    On such a transfer another component resolves the name itself, so a checked
+    address cannot constrain the connection. IP-literal origins need no DNS pin
+    and remain available.
 *   The client clone is built as :php:`withTimeout()` builds its clone: neither
     the inner client nor the cancellable transport is forwarded, because both
     came from the unpinned factory. A client passed to the constructor is
     therefore replaced, and the clone supports cancellation and streaming
     wherever ``curl_multi_*`` exists. The OAuth token manager is forwarded for
-    its token cache; the token request stays on the unpinned client.
+    its token cache; the token request stays on the unpinned client and is
+    subject to the same direct-pin requirement.
 *   The method takes only scalars. No resolver, transport or option array
     crosses the boundary, so the rule of :ref:`adr-037-cancellable-outbound-send`
     that nothing hands out a credential-bearing transport is untouched.
@@ -76,15 +78,19 @@ so they are now tested on all three sends of a pinned client: a ``3xx`` is
 returned and not followed even when the platform sets ``allow_redirects``, and
 a ``503`` is sent once.
 
-Limit
-=====
+Forward proxies
+===============
 
 Behind a forward proxy (``$GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy']`` or
 ``HTTPS_PROXY``) curl connects to the proxy, and the proxy resolves the origin.
-The pin then chooses nothing. This is true of every nr-vault pin, not only of
-this one; the operator's proxy is the egress point the installation trusts.
-``behindAProxyThePinDoesNotChooseTheAddress()`` pins the limit: with a pin to an
-address nothing listens on, the origin is still reached through the proxy.
+The pin then chooses nothing, so nr-vault refuses a hostname request before the
+proxy receives it.
+``behindAProxyAHostnameIsRefusedBeforeTheProxyResolvesIt()`` asserts that
+neither proxy nor origin sees the request.
+Plain HTTP to ``127.0.0.1`` or ``[::1]`` requires direct cURL.
+An HTTPS IP-literal origin remains usable through the proxy because there is no
+origin DNS decision to rebind, and an exact ``no_proxy`` exclusion preserves a
+direct hostname connection whose checked address curl can pin.
 
 Consequences
 ============
@@ -117,7 +123,9 @@ Tests
        ``…::aPinnedPrivateAddressPassesWithALiteralAllowedHostsEntry()``,
        ``VaultHttpClientTest::aPinnedPrivateAddressIsRefusedByTheHostGateBeforeAnySecretIsRead()``
    * - A transfer that cannot pin is refused
-     - ``SecureHttpClientFactoryPinnedAddressesTest::aStreamedTransferToAPinnedHostIsRefused()``
+     - ``SecureHttpClientFactoryPinnedAddressesTest::aStreamedTransferToAPinnedHostIsRefused()``,
+       ``…::aForwardProxyCannotResolveAnOrdinaryHostname()``,
+       ``StreamingSendTest::behindAProxyAHostnameIsRefusedBeforeTheProxyResolvesIt()``
    * - A memoised answer does not outrank the pin
      - ``SecureHttpClientFactoryPinnedAddressesTest::anAnswerTheOriginalFactoryMemoisedDoesNotOutrankThePin()``
    * - Redirects are returned, not followed
