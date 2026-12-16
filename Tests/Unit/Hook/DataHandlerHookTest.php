@@ -22,6 +22,7 @@ use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
@@ -58,6 +59,8 @@ use function sprintf;
 #[AllowMockObjectsWithoutExpectations]
 final class DataHandlerHookTest extends TestCase
 {
+    private const CREATOR_COLUMN = 'nr_vault_creator_uid';
+
     private const UUID_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i';
 
     private const EXISTING_UUID = '01937b6e-4b6c-7abc-8def-0123456789ab';
@@ -132,6 +135,36 @@ final class DataHandlerHookTest extends TestCase
         }
 
         parent::tearDown();
+    }
+
+    #[Test]
+    public function schedulerCreatorComesOnlyFromTheInsertingUser(): void
+    {
+        $user = $this->createMockBackendUser(uid: 42);
+        $user->method('getUserId')->willReturn(42);
+        $this->dataHandler->BE_USER = $user;
+
+        $record = ['tasktype' => OrphanCleanupTask::class, self::CREATOR_COLUMN => 1];
+        $this->subject->processDatamap_postProcessFieldArray('new', 'tx_scheduler_task', 'NEW1', $record, $this->dataHandler);
+        self::assertIsArray($record);
+        self::assertSame(42, $record[self::CREATOR_COLUMN]);
+
+        $record[self::CREATOR_COLUMN] = 1;
+        $this->subject->processDatamap_postProcessFieldArray('update', 'tx_scheduler_task', 12, $record, $this->dataHandler);
+        self::assertIsArray($record);
+        self::assertArrayNotHasKey(self::CREATOR_COLUMN, $record);
+    }
+
+    #[Test]
+    public function creatorBindingLeavesUnrelatedTablesAndCancelledWritesUntouched(): void
+    {
+        $record = [self::CREATOR_COLUMN => 42];
+        $this->subject->processDatamap_postProcessFieldArray('update', 'tx_test', 12, $record, $this->dataHandler);
+        self::assertSame([self::CREATOR_COLUMN => 42], $record);
+
+        $cancelled = false;
+        $this->subject->processDatamap_postProcessFieldArray('new', 'tx_scheduler_task', 'NEW2', $cancelled, $this->dataHandler);
+        self::assertFalse($cancelled);
     }
 
     #[Test]

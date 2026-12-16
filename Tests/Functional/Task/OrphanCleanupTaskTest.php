@@ -16,6 +16,7 @@ use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Information\Typo3Version;
 
 /**
  * Functional tests for OrphanCleanupTask scheduler task.
@@ -26,6 +27,8 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 #[CoversClass(OrphanCleanupTask::class)]
 final class OrphanCleanupTaskTest extends AbstractVaultFunctionalTestCase
 {
+    private const TASK_TABLE = 'tx_scheduler_task';
+
     protected ?string $backendUserFixture = __DIR__ . '/../Fixtures/Users/be_users.csv';
 
     /**
@@ -42,6 +45,33 @@ final class OrphanCleanupTaskTest extends AbstractVaultFunctionalTestCase
     protected array $extensionConfiguration = [
         'auditHmacEpoch' => 1,
     ];
+
+    #[Test]
+    public function persistedTaskUsesItsStoredCreatorInsteadOfTheRunnerOrParameters(): void
+    {
+        if ((new Typo3Version())->getMajorVersion() < 14) {
+            self::markTestSkipped('TYPO3 13 persists the task object instead of native fields.');
+        }
+
+        $pool       = $this->get(ConnectionPool::class);
+        $connection = $pool->getConnectionForTable(self::TASK_TABLE);
+        $connection->insert(self::TASK_TABLE, [
+            'uid'      => 123,
+            'tasktype' => OrphanCleanupTask::class,
+        ]);
+
+        // The ambient user is an enabled admin. A missing creator must
+        // still fail, even if the parameters claim that admin as creator.
+        $task = new OrphanCleanupTask($pool);
+        $task->setTaskUid(123);
+        $task->setTaskParameters(['nr_vault_creator_uid' => 1]);
+        self::assertFalse($task->execute());
+
+        $connection->update(self::TASK_TABLE, ['nr_vault_creator_uid' => 2], ['uid' => 123]);
+        self::assertTrue($task->execute());
+        $pool->getConnectionForTable('be_users')->update('be_users', ['disable' => 1], ['uid' => 2]);
+        self::assertFalse($task->execute());
+    }
 
     #[Test]
     public function executeReturnsTrueWhenNoOrphansExist(): void

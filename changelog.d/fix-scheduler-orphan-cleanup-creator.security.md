@@ -1,0 +1,2 @@
+- Bind scheduled orphan cleanup to the backend user who created the task so that running it as `_cli_` cannot grant administrator deletion rights.
+- Apply the database schema update and have an authorized backend user recreate existing orphan cleanup tasks. Tasks without a recorded creator refuse to run.
