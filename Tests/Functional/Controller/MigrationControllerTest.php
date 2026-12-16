@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Functional\Controller;
 
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Types\Types;
+use GuzzleHttp\Psr7\ServerRequest;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Controller\MigrationController;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
@@ -22,9 +23,16 @@ use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
 use ReflectionClass;
+use ReflectionMethod;
+use TYPO3\CMS\Backend\Routing\Route;
+use TYPO3\CMS\Core\Core\SystemEnvironmentBuilder;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Http\NormalizedParams;
+use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 
 use function is_array;
@@ -47,7 +55,7 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
 
     private const CLEANUP_REASON = 'test cleanup';
 
-    protected ?string $backendUserFixture = __DIR__ . '/../Hook/Fixtures/be_users.csv';
+    protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
 
     /**
      * The migrations write audit entries (store, retrieve, delete); the HMAC
@@ -133,6 +141,124 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         $grouped = $detectionService->getDetectedSecretsBySeverity();
 
         self::assertIsArray($grouped);
+    }
+
+    /**
+     * Changing the hidden table and column after configuration cannot replace
+     * the server-approved target. The whole request is refused before either
+     * the approved fixture column or the attacker-selected user column changes.
+     */
+    #[Test]
+    public function executeRejectsATargetChangedAfterConfiguration(): void
+    {
+        $this->createMigrationFixtureTable();
+        $this->registerFixtureTca();
+        $connectionPool = $this->get(ConnectionPool::class);
+        $fixture        = $connectionPool->getConnectionForTable(self::FIXTURE_TABLE);
+        $fixture->insert(self::FIXTURE_TABLE, [self::SECOND_COLUMN => 'approved-plaintext']);
+
+        $fixtureUid = (int) $fixture->lastInsertId();
+
+        $nonce    = $this->approveMigrationTargets('database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN);
+        $response = $this->invokeExecute([[
+            'table'             => 'be_users',
+            'column'            => 'username',
+            'identifierPattern' => 'tampered_{uid}',
+        ]], $nonce);
+
+        self::assertSame(403, $response->getStatusCode());
+        self::assertSame(
+            'admin',
+            $connectionPool->getConnectionForTable('be_users')->select(['username'], 'be_users', ['uid' => 1])->fetchOne(),
+            'The attacker-selected column stays unchanged',
+        );
+        self::assertSame(
+            'approved-plaintext',
+            $fixture->select([self::SECOND_COLUMN], self::FIXTURE_TABLE, ['uid' => $fixtureUid])->fetchOne(),
+            'No approved target is processed after a tampered entry',
+        );
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists('tampered_1'), 'No attacker-selected value is stored');
+    }
+
+    /**
+     * A scanner finding is not sufficient authority: a delegated backend user
+     * also needs Core read and write access to its table before execution.
+     */
+    #[Test]
+    public function executeRejectsAScannerTargetWithoutCoreTableAuthority(): void
+    {
+        $this->createMigrationFixtureTable();
+        $this->registerFixtureTca();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::SECOND_COLUMN => 'delegated-plaintext']);
+
+        $uid = (int) $connection->lastInsertId();
+
+        $this->get(ConnectionPool::class)->getConnectionForTable('be_groups')->update(
+            'be_groups',
+            [
+                'custom_options' => 'tx_nrvault:vault.configure,tx_nrvault:secret.create',
+                'tables_select'  => self::FIXTURE_TABLE,
+            ],
+            ['uid' => 10],
+        );
+
+        $user = $this->setUpBackendUser(3);
+
+        try {
+            self::assertTrue($user->check('tables_select', self::FIXTURE_TABLE));
+            self::assertFalse($user->check('tables_modify', self::FIXTURE_TABLE));
+
+            $nonce    = $this->approveMigrationTargets('database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN);
+            $response = $this->invokeExecute([[
+                'table'             => self::FIXTURE_TABLE,
+                'column'            => self::SECOND_COLUMN,
+                'identifierPattern' => 'delegated_{uid}',
+            ]], $nonce);
+        } finally {
+            $this->setUpBackendUser(1);
+        }
+
+        self::assertSame(403, $response->getStatusCode());
+        self::assertSame(
+            'delegated-plaintext',
+            $connection->select([self::SECOND_COLUMN], self::FIXTURE_TABLE, ['uid' => $uid])->fetchOne(),
+            'The unauthorized source value stays unchanged',
+        );
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists('delegated_' . $uid), 'No unauthorized value is stored');
+    }
+
+    /**
+     * An unchanged server-approved scanner target remains migratable for an
+     * actor with Core table and field authority.
+     */
+    #[Test]
+    public function executeMigratesAnApprovedAuthorizedTarget(): void
+    {
+        $this->createMigrationFixtureTable();
+        $this->registerFixtureTca();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::SECOND_COLUMN => 'authorized-plaintext']);
+
+        $uid = (int) $connection->lastInsertId();
+
+        $nonce    = $this->approveMigrationTargets('database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN);
+        $response = $this->invokeExecute([[
+            'table'             => self::FIXTURE_TABLE,
+            'column'            => self::SECOND_COLUMN,
+            'identifierPattern' => 'authorized_{uid}',
+        ]], $nonce);
+
+        $identifier = 'authorized_' . $uid;
+        self::assertSame(302, $response->getStatusCode());
+        self::assertSame(
+            $identifier,
+            $connection->select([self::SECOND_COLUMN], self::FIXTURE_TABLE, ['uid' => $uid])->fetchOne(),
+            'The approved column holds its vault identifier',
+        );
+        $vaultService = $this->get(VaultServiceInterface::class);
+        self::assertSame('authorized-plaintext', $vaultService->retrieve($identifier));
+        $vaultService->delete($identifier, self::CLEANUP_REASON);
     }
 
     /**
@@ -506,6 +632,55 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         self::assertInstanceOf(MigrationResult::class, $result);
 
         return $result;
+    }
+
+    /**
+     * Store the same one-time server state configureAction creates.
+     */
+    private function approveMigrationTargets(string ...$targetKeys): string
+    {
+        $controller = $this->get(MigrationController::class);
+        $method     = new ReflectionMethod(MigrationController::class, 'storeMigrationTargets');
+        $nonce      = $method->invoke($controller, $targetKeys);
+        self::assertIsString($nonce);
+
+        return $nonce;
+    }
+
+    /**
+     * Drive the execute boundary with backend route context but without
+     * rendering the preceding configure form.
+     *
+     * @param list<array<string, string>> $migrations
+     */
+    private function invokeExecute(array $migrations, string $nonce): ResponseInterface
+    {
+        $GLOBALS['LANG'] = $this->get(LanguageServiceFactory::class)->createFromUserPreferences(null);
+
+        $request = $this->moduleRequest()
+            ->withQueryParams(['action' => 'execute'])
+            ->withParsedBody([
+                'wizardNonce' => $nonce,
+                'migrations'  => $migrations,
+            ]);
+
+        return $this->get(MigrationController::class)->handleRequest($request);
+    }
+
+    private function moduleRequest(): ServerRequestInterface
+    {
+        $path = '/module/admin/vault/migration';
+
+        $request = new ServerRequest('POST', 'https://example.com' . $path);
+        /** @phpstan-ignore classConstant.internal */
+        $applicationType = SystemEnvironmentBuilder::REQUESTTYPE_BE;
+        /** @phpstan-ignore staticMethod.internal */
+        $normalizedParams = NormalizedParams::createFromRequest($request);
+
+        return $request
+            ->withAttribute('route', new Route($path, ['packageName' => 'netresearch/nr-vault']))
+            ->withAttribute('applicationType', $applicationType)
+            ->withAttribute('normalizedParams', $normalizedParams);
     }
 
     /**
