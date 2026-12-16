@@ -36,7 +36,9 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Event\MasterKeyRotatedEvent;
+use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MasterKeyException;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Tests\Unit\TestCase;
@@ -471,6 +473,41 @@ final class VaultRotateMasterKeyCommandTest extends TestCase
 
         // Success (no secrets) means the default key was used
         self::assertSame(0, $exitCode);
+    }
+
+    #[Test]
+    public function aRefusedTransitDestinationStopsTheDryRunBeforeInventory(): void
+    {
+        $provider = $this->createMock(MasterKeyProviderInterface::class);
+        $provider->expects(self::once())->method('getMasterKey')->willThrowException(MasterKeyException::transitCredentialDestinationNotAllowed());
+        $this->masterKeyProviderFactory->expects(self::once())->method('create')->willReturn($provider);
+        $this->masterKeyProviderFactory->expects(self::never())->method('getAvailableProvider');
+        $this->secretRepository->expects(self::never())->method('findIdentifiers');
+        $this->encryptionService->expects(self::never())->method('reEncryptDek');
+
+        $exitCode = $this->commandTester->execute([
+            '--old-key' => $this->createKeyFile('old', sodium_crypto_secretbox_keygen()),
+            '--dry-run' => true,
+        ]);
+
+        self::assertSame(1, $exitCode);
+    }
+
+    #[Test]
+    public function anInvalidConfiguredOldKeyProviderStopsBeforeInventory(): void
+    {
+        $this->masterKeyProviderFactory->expects(self::once())->method('create')
+            ->willThrowException(ConfigurationException::invalidProvider('missing'));
+        $this->masterKeyProviderFactory->expects(self::never())->method('getAvailableProvider');
+        $this->secretRepository->expects(self::never())->method('findIdentifiers');
+        $this->encryptionService->expects(self::never())->method('reEncryptDek');
+
+        $exitCode = $this->commandTester->execute([
+            '--new-key' => $this->createKeyFile('new', sodium_crypto_secretbox_keygen()),
+            '--confirm' => true,
+        ]);
+
+        self::assertSame(1, $exitCode);
     }
 
     #[Test]
@@ -1752,7 +1789,7 @@ final class VaultRotateMasterKeyCommandTest extends TestCase
         $provider = $this->createMock(MasterKeyProviderInterface::class);
         $provider->method('getMasterKey')->willReturn($key);
         $this->masterKeyProviderFactory
-            ->method('getAvailableProvider')
+            ->method('create')
             ->willReturn($provider);
     }
 }

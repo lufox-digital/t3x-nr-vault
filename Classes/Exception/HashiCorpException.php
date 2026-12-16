@@ -140,6 +140,14 @@ final class HashiCorpException extends VaultException
         );
     }
 
+    public static function credentialDestinationNotAllowed(): self
+    {
+        return new self(
+            'HashiCorp Vault credentials may only be read for a host listed literally in the TYPO3 HTTP allowed_hosts setting.',
+            1794400016,
+        );
+    }
+
     public static function externalSecretsBlockMasterKeyRotation(string $identifier, string $adapter): self
     {
         return new self(
