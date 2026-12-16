@@ -394,6 +394,41 @@ final class OAuthTokenManagerCancellableTest extends TestCase
     }
 
     #[Test]
+    public function anOversizedCancellableResponseIsRejectedAndAudited(): void
+    {
+        $this->programCredentialReads();
+
+        $transfer = new TokenTransfer();
+        $ticker   = new TokenLoopTicker(static function () use ($transfer): void {
+            $transfer->deliverHead(200);
+
+            $sink = $transfer->options()['sink'] ?? null;
+            self::assertInstanceOf(StreamInterface::class, $sink);
+
+            // curl rejects the transfer when the sink refuses the next byte.
+            self::assertSame(65536, $sink->write(str_repeat('x', 65536)));
+            self::assertSame(0, $sink->write('x'));
+            $transfer->rejectWith(new RequestException(
+                'Write failed',
+                $transfer->request() ?? new Request('POST', self::TOKEN_ENDPOINT),
+            ));
+        });
+
+        $rows    = [];
+        $subject = $this->managerWith($transfer, $ticker, $rows);
+
+        try {
+            $subject->getAccessToken($this->config(), new TokenNeverCancelledSignal());
+            self::fail('Expected the token response to exceed the limit.');
+        } catch (OAuthException $e) {
+            self::assertStringContainsString('65536-byte limit', $e->getMessage());
+        }
+
+        self::assertCount(1, $rows);
+        self::assertFalse($rows[0][2]);
+    }
+
+    #[Test]
     public function aRejectedTransferSurfacesLikeABlockingFailureWithRedaction(): void
     {
         $this->programCredentialReads();
