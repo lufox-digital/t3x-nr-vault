@@ -13,8 +13,12 @@ use Netresearch\NrVault\Exception\ValidationException;
 use Netresearch\NrVault\Http\OAuth\OAuthConfig;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ReflectionClass;
+
+use function ip2long;
+use function str_replace;
 
 #[CoversClass(OAuthConfig::class)]
 final class OAuthConfigTest extends TestCase
@@ -65,6 +69,63 @@ final class OAuthConfigTest extends TestCase
         self::assertSame([], $config->scopes);
         self::assertSame(60, $config->tokenExpiryBuffer);
         self::assertSame([], $config->additionalParams);
+        self::assertFalse($config->allowInsecureLoopback);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function insecureTokenEndpointProvider(): iterable
+    {
+        $loopback = 'http://127.0.0.1/token';
+
+        yield 'remote HTTP' => ['http://auth.example.com/token', false];
+        yield 'remote HTTP with loopback opt-in' => ['http://auth.example.com/token', true];
+        yield 'loopback HTTP without opt-in' => [$loopback, false];
+        yield 'localhost alias with opt-in' => ['http://localhost/token', true];
+        yield 'non-canonical IPv4 loopback with opt-in' => ['http://127.0.0.2/token', true];
+        yield 'integer IPv4 loopback with opt-in' => [str_replace('127.0.0.1', (string) ip2long('127.0.0.1'), $loopback), true];
+        yield 'non-HTTP scheme with opt-in' => ['ftp://127.0.0.1/token', true];
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function canonicalLoopbackTokenEndpointProvider(): iterable
+    {
+        yield 'IPv4' => ['http://127.0.0.1:8080/token'];
+        yield 'IPv6' => ['http://[::1]:8080/token'];
+    }
+
+    #[Test]
+    #[DataProvider('insecureTokenEndpointProvider')]
+    public function constructorRejectsInsecureTokenEndpoint(string $tokenEndpoint, bool $allowInsecureLoopback): void
+    {
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessageMatches('/tokenEndpoint.*must use https.*canonical loopback/i');
+
+        $config = new OAuthConfig(
+            tokenEndpoint: $tokenEndpoint,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+            allowInsecureLoopback: $allowInsecureLoopback,
+        );
+        self::fail('Accepted an insecure endpoint for ' . $config->grantType);
+    }
+
+    #[Test]
+    #[DataProvider('canonicalLoopbackTokenEndpointProvider')]
+    public function constructorAllowsExplicitCanonicalLoopbackEndpoint(string $tokenEndpoint): void
+    {
+        $config = OAuthConfig::clientCredentials(
+            tokenEndpoint: $tokenEndpoint,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+            allowInsecureLoopback: true,
+        );
+
+        self::assertSame($tokenEndpoint, $config->tokenEndpoint);
+        self::assertTrue($config->allowInsecureLoopback);
     }
 
     #[Test]

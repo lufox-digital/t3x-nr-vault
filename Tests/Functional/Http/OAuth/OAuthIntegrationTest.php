@@ -48,9 +48,9 @@ use function is_string;
  * port. Every request is a real HTTP round trip through Guzzle, so the tests
  * need no sidecar and run wherever PHP runs — including CI.
  *
- * Set MOCK_OAUTH_URL to aim the OAuth tests at another server instead, e.g. the
- * DDEV mock-oauth2-server (`http://mock-oauth:8080`). The embedded server still
- * starts: the bearer-token test needs its header echo endpoint.
+ * Set MOCK_OAUTH_URL to aim the OAuth tests at another HTTPS server or a
+ * canonical loopback HTTP address. The embedded server still starts: the
+ * bearer-token test needs its header echo endpoint.
  *
  * An unreachable server is a test failure, never a skip.
  */
@@ -176,6 +176,7 @@ final class OAuthIntegrationTest extends FunctionalTestCase
             clientIdSecret: 'test_oauth_client_id',
             clientSecretSecret: 'test_oauth_client_secret',
             scopes: ['read', 'write'],
+            allowInsecureLoopback: true,
         );
 
         // Get token manager and acquire token
@@ -199,6 +200,7 @@ final class OAuthIntegrationTest extends FunctionalTestCase
             tokenEndpoint: $this->mockOAuthUrl . self::DEFAULT_TOKEN_PATH,
             clientIdSecret: 'cache_oauth_client_id',
             clientSecretSecret: 'cache_oauth_client_secret',
+            allowInsecureLoopback: true,
         );
 
         $tokenManager = new OAuthTokenManager($vaultService, $this->buildTestClient(), new SecureHttpClientFactory());
@@ -226,6 +228,7 @@ final class OAuthIntegrationTest extends FunctionalTestCase
             tokenEndpoint: $this->mockOAuthUrl . self::DEFAULT_TOKEN_PATH,
             clientIdSecret: 'clear_oauth_client_id',
             clientSecretSecret: 'clear_oauth_client_secret',
+            allowInsecureLoopback: true,
         );
 
         $tokenManager = new OAuthTokenManager($vaultService, $this->buildTestClient(), new SecureHttpClientFactory());
@@ -259,6 +262,7 @@ final class OAuthIntegrationTest extends FunctionalTestCase
             tokenEndpoint: $this->mockOAuthUrl . self::DEFAULT_TOKEN_PATH,
             clientIdSecret: 'http_oauth_client_id',
             clientSecretSecret: 'http_oauth_client_secret',
+            allowInsecureLoopback: true,
         );
 
         // Get HTTP client with OAuth configured
