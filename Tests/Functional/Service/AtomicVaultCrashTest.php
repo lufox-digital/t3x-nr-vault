@@ -28,6 +28,9 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
  */
 final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
 {
+    /** Suffix of the barrier file a worker writes when it reaches its audit write. */
+    private const AUDIT_SIGNAL = '.audit';
+
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
 
     /** @var array<string, mixed> */
@@ -100,7 +103,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
         $auditCount = $this->successfulAuditCount($identifier);
 
         $worker = $this->startWorker($identifier, $operation, 'crash');
-        $this->waitForSignal($worker, '.audit', $operation);
+        $this->waitForSignal($worker, self::AUDIT_SIGNAL, $operation);
         self::assertNotSame(
             $this->secretState($before),
             json_decode(
@@ -139,7 +142,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
         $auditCount = $this->successfulAuditCount($identifier);
 
         $first = $this->startWorker($identifier, 'rotate', 'pause-crash');
-        $this->waitForSignal($first, '.audit', 'rotate');
+        $this->waitForSignal($first, self::AUDIT_SIGNAL, 'rotate');
         $second = $this->startWorker($identifier, 'rotate', 'success');
         $this->waitForSignal($second, '.started', 'rotate');
         if ($this
@@ -200,7 +203,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
         $identifier = 'create_race_local';
 
         $first = $this->startWorker($identifier, 'create', 'pause');
-        $this->waitForSignal($first, '.audit', 'create');
+        $this->waitForSignal($first, self::AUDIT_SIGNAL, 'create');
         $second = $this->startWorker($identifier, 'create', 'success');
         $this->waitForSignal($second, '.started', 'create');
         file_put_contents($first['release'], 'release');
