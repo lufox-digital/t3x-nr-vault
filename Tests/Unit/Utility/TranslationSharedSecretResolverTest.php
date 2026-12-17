@@ -16,6 +16,7 @@ use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
@@ -210,6 +211,32 @@ final class TranslationSharedSecretResolverTest extends TestCase
         self::assertFalse(
             $this->subject->isIdentifierEmbeddedElsewhere(self::TABLE, 'settings', self::UUID_V7, 7),
         );
+    }
+
+    /**
+     * A count the database does not answer with a number proves no absence, so
+     * it counts as held: the caller keeps the secret.
+     */
+    #[Test]
+    #[DataProvider('holderCountProvider')]
+    public function aValueIsHeldUnlessNoRowIsCounted(mixed $count, bool $expected): void
+    {
+        $this->stubQuery($count);
+
+        self::assertSame(
+            $expected,
+            $this->subject->isValueHeldByAnyRow(self::TABLE, 'api_token', self::UUID_V7),
+        );
+    }
+
+    /**
+     * @return iterable<string, array{mixed, bool}>
+     */
+    public static function holderCountProvider(): iterable
+    {
+        yield 'no row' => [0, false];
+        yield 'one row' => [1, true];
+        yield 'no count' => [false, true];
     }
 
     /**

@@ -14,6 +14,8 @@ use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
+use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
@@ -42,6 +44,8 @@ use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
  * row holds any more.
  */
 #[CoversClass(DataHandlerHook::class)]
+#[CoversClass(WorkspaceDiscardCleanup::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 #[CoversClass(PendingSecretExtractor::class)]
 #[CoversClass(PendingSecretPersister::class)]
 #[CoversClass(TranslationSharedSecretResolver::class)]

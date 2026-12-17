@@ -1,0 +1,280 @@
+<?php
+
+/*
+ * Copyright (c) 2025-2026 Lufox Digital GmbH
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+declare(strict_types=1);
+
+namespace Netresearch\NrVault\Hook;
+
+use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
+use Throwable;
+use TYPO3\CMS\Core\DataHandling\DataHandler;
+
+use function array_filter;
+use function array_key_last;
+use function array_splice;
+use function array_values;
+use function count;
+use function is_numeric;
+use function is_string;
+use function spl_object_id;
+
+/**
+ * Deletes the vault secrets of workspace versions core discards.
+ *
+ * Core reports a discard before it decides whether it removes the version, and
+ * without the DataHandler. {@see DataHandlerHook} therefore announces every
+ * command here, {@see collect()} notes what the version holds, and
+ * {@see settle()} deletes it after the command unless a row still holds it.
+ * The caller passes the vault fields of the table.
+ */
+final class WorkspaceDiscardCleanup
+{
+    /**
+     * The DataHandlers whose command is in flight, innermost last. Core calls
+     * processCmdmap_discardAction() without the DataHandler, so collect() takes
+     * it, and the workspace it discards in, from here.
+     *
+     * @var list<DataHandler>
+     */
+    private array $commandHandlers = [];
+
+    /**
+     * Vault fields of workspace versions a discard was asked for, collected in
+     * processCmdmap_discardAction() and settled in processCmdmap_postProcess()
+     * of the same DataHandler, once core has decided whether it removed the
+     * version.
+     *
+     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => version uid => field => identifier
+     */
+    private array $discardedVersionSecrets = [];
+
+    public function __construct(
+        private readonly VaultServiceInterface $vaultService,
+        private readonly TranslationSharedSecretResolver $translationSharedSecretResolver,
+        private readonly WorkspaceVersionLookup $workspaceVersionLookup,
+        private readonly VaultFailureReporter $failureReporter,
+    ) {}
+
+    /**
+     * A command of this DataHandler starts; {@see endCommand()} ends it.
+     */
+    public function beginCommand(DataHandler $dataHandler): void
+    {
+        $this->commandHandlers[] = $dataHandler;
+    }
+
+    /**
+     * Forget the innermost command of this DataHandler.
+     */
+    public function endCommand(DataHandler $dataHandler): void
+    {
+        for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
+            if ($this->commandHandlers[$i] === $dataHandler) {
+                array_splice($this->commandHandlers, $i, 1);
+
+                return;
+            }
+        }
+    }
+
+    /**
+     * Drop what a command that threw left behind for this DataHandler: its
+     * entries on the stack and its candidates, whose secrets are kept.
+     */
+    public function reset(DataHandler $dataHandler): void
+    {
+        $this->commandHandlers = array_values(array_filter(
+            $this->commandHandlers,
+            static fn (DataHandler $handler): bool => $handler !== $dataHandler,
+        ));
+        unset($this->discardedVersionSecrets[spl_object_id($dataHandler)]);
+    }
+
+    /**
+     * Note the vault fields of a version core is asked to discard.
+     *
+     * Core calls processCmdmap_discardAction() before its own checks (workspace support, edit and
+     * delete access), with the live row when it is asked to discard by a live
+     * uid; it then discards that row's version in the DataHandler user's
+     * workspace without calling the hook again, so the version is looked up
+     * here. Nothing is deleted here: the vault fields of a version row are
+     * only collected, and processCmdmap_postProcess() of the same DataHandler
+     * deletes a secret once no row of the table holds the identifier any more,
+     * the version row included. A version that shares the live record's
+     * secret therefore leaves it alone, and so does a discard core refused.
+     *
+     * A discard while no DataHandler command map is being processed is not
+     * collected: no processCmdmap_postProcess() would settle it, and its
+     * secret stays. Core's `cleanup:versions` command calls deleteAction()
+     * this way. A deleteAction() inside a command, as version_swap makes, is
+     * collected.
+     *
+     * @param array<string, mixed> $record
+     * @param list<string>         $vaultFields
+     */
+    public function collect(string $table, int $uid, array $record, array $vaultFields): void
+    {
+        $dataHandler = $this->commandHandlers[array_key_last($this->commandHandlers) ?? -1] ?? null;
+        if ($vaultFields === [] || $dataHandler === null || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
+            return;
+        }
+
+        $workspace = $record['t3ver_wsid'] ?? 0;
+        if (!is_numeric($workspace) || (int) $workspace <= 0) {
+            // The live row: core discards the version of the DataHandler
+            // user's workspace, which it looks up after this hook. Look it up
+            // the same way; without a workspace there is nothing to discard.
+            $record = $this->workspaceVersionLookup->versionOf($table, $uid, $this->workspaceVersionLookup->workspaceOf($dataHandler));
+            if ($record === null) {
+                return;
+            }
+        }
+
+        $versionUid = $record['uid'] ?? null;
+        if (!is_numeric($versionUid)) {
+            return;
+        }
+
+        foreach ($vaultFields as $fieldName) {
+            $identifier = $record[$fieldName] ?? '';
+            if (is_string($identifier) && $identifier !== '') {
+                $this->discardedVersionSecrets[spl_object_id($dataHandler)][$table][(int) $versionUid][$fieldName] = $identifier;
+            }
+        }
+    }
+
+    /**
+     * The secrets a delete of this live record takes with the version core
+     * discards for it. Core does that when the record's version in the user's
+     * workspace is already a placeholder (a delete or move placeholder); only
+     * secrets no other row holds are named.
+     *
+     * Yielded one at a time, so the caller can refuse the command at the
+     * first secret without looking up the holders of the next one.
+     *
+     * @param array<string, mixed> $record
+     * @param list<string>         $vaultFields
+     *
+     * @return iterable<string, string> field => identifier
+     */
+    public function secretsOfDiscardedPlaceholder(string $table, array $record, array $vaultFields, DataHandler $dataHandler): iterable
+    {
+        $liveUid         = $record['uid'] ?? null;
+        $recordWorkspace = $record['t3ver_wsid'] ?? 0;
+        $version         = is_numeric($liveUid) && is_numeric($recordWorkspace) && (int) $recordWorkspace === 0
+            ? $this->workspaceVersionLookup->versionOf($table, (int) $liveUid, $this->workspaceVersionLookup->workspaceOf($dataHandler))
+            : null;
+        $state = $version['t3ver_state'] ?? 0;
+        if ($version === null || !is_numeric($state) || (int) $state === 0 || !is_numeric($version['uid'] ?? null)) {
+            return;
+        }
+
+        foreach ($vaultFields as $fieldName) {
+            $identifier = $version[$fieldName] ?? '';
+            if (!is_string($identifier) || $identifier === '' || $identifier === ($record[$fieldName] ?? null)
+                || $this->translationSharedSecretResolver->isValueReferencedElsewhere($table, $fieldName, $identifier, (int) $version['uid'])
+            ) {
+                continue;
+            }
+
+            yield $fieldName => $identifier;
+        }
+    }
+
+    /**
+     * Delete the secrets of discarded workspace versions that nothing else
+     * holds. A version row that still exists (core refused the discard)
+     * holds its identifier itself, so its secret is kept.
+     */
+    public function settle(DataHandler $dataHandler): void
+    {
+        $handlerId  = spl_object_id($dataHandler);
+        $candidates = $this->discardedVersionSecrets[$handlerId] ?? [];
+        unset($this->discardedVersionSecrets[$handlerId]);
+
+        foreach ($candidates as $table => $versions) {
+            foreach ($versions as $versionUid => $fields) {
+                foreach ($fields as $fieldName => $identifier) {
+                    $this->deleteUnlessHeld($dataHandler, $table, $versionUid, $fieldName, $identifier, 'Workspace version discarded');
+                }
+            }
+        }
+    }
+
+    /**
+     * Delete one discarded version's secret, or one a publish did not hand to
+     * the live record, unless a row still holds it. A failure is reported and
+     * logged on the DataHandler.
+     */
+    public function deleteUnlessHeld(
+        DataHandler $dataHandler,
+        string $table,
+        int $versionUid,
+        string $fieldName,
+        string $identifier,
+        string $reason,
+    ): void {
+        try {
+            if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier)) {
+                return;
+            }
+        } catch (Throwable $e) {
+            // A lookup that fails proves nothing: the secret is kept.
+            $this->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: true);
+
+            return;
+        }
+
+        try {
+            $this->vaultService->delete($identifier, $reason);
+        } catch (SecretNotFoundException) {
+            return;
+        } catch (Throwable $e) {
+            $this->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: false);
+        }
+    }
+
+    /**
+     * Report a failed holder lookup, which keeps the secret, or a failed
+     * delete, and log it as an error on the DataHandler.
+     */
+    public function logFailure(
+        DataHandler $dataHandler,
+        Throwable $e,
+        string $table,
+        int $versionUid,
+        string $fieldName,
+        string $identifier,
+        bool $lookupFailed,
+    ): void {
+        try {
+            $userMessage = $this->failureReporter->report($e, [
+                'table'      => $table,
+                'field'      => $fieldName,
+                'uid'        => $versionUid,
+                'identifier' => $identifier,
+                'operation'  => $lookupFailed ? 'discard_lookup' : 'discard',
+            ]);
+            $outcome = $lookupFailed ? 'kept, its holders could not be checked' : 'could not be deleted';
+
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                $table,
+                $versionUid,
+                3,
+                null,
+                1,
+                'Vault secret of field "' . $fieldName . '" ' . $outcome . ': ' . $userMessage,
+            );
+        } catch (Throwable) {
+            // Reporting must not stop the remaining candidates or the
+            // duplication clone step that follows in postProcess.
+        }
+    }
+}

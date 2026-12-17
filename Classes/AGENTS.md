@@ -29,6 +29,8 @@ Strict types, final classes, readonly properties, constructor promotion. DI via 
 | `Classes/Controller/AjaxController.php` | AJAX reveal/copy endpoints |
 | `Classes/Hook/FlexFormVaultHook.php` | Rewrites vault placeholders in FlexForms |
 | `Classes/Hook/DataHandlerHook.php` | DataHandler integration for vault fields; fail-closed record copy/delete |
+| `Classes/Hook/WorkspaceDiscardCleanup.php` | Per-DataHandler state of workspace discards; deletes a discarded version's secret once no row holds it |
+| `Classes/Hook/WorkspaceVersionLookup.php` | Stateless workspace questions of the hooks: target workspace, version of a live record, delete placeholder |
 | `Classes/Hook/SecretTcaHook.php` | `tx_nrvault_secret` datamap guard; compensating rollback incl. MM ACL tiers |
 | `Classes/Command/VaultMigrateFieldCommand.php` | `vault:migrate-field` CLI |
 | `Classes/Command/VaultRotateMasterKeyCommand.php` | `vault:rotate-master-key` CLI |
@@ -73,7 +75,7 @@ Classes/
 ├── EventListener/ # TypoScriptVaultListener
 ├── Exception/     # OAuthException, AuditWriteException + domain exceptions
 ├── Form/          # FormEngine render types for vault fields
-├── Hook/          # FlexFormVaultHook, DataHandlerHook, SecretTcaHook
+├── Hook/          # FlexFormVaultHook, DataHandlerHook, SecretTcaHook + their collaborators
 ├── Http/          # VaultHttpClient, OAuth token manager
 ├── Secret/        # Shared secret-pattern catalogue + redactor
 ├── Security/      # AccessControlService + VaultPermission, TechnicalActorContext,

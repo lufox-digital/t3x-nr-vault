@@ -11,6 +11,8 @@ namespace Netresearch\NrVault\Tests\Functional\Task;
 
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
+use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -25,6 +27,8 @@ use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
  * version is gone, and only when no other row holds it (#565).
  */
 #[CoversClass(DataHandlerHook::class)]
+#[CoversClass(WorkspaceDiscardCleanup::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 final class WorkspaceDiscardVaultSecretTest extends AbstractVaultFunctionalTestCase
 {
     private const TABLE = 'tx_nrvaulttest_versioned';

@@ -18,6 +18,8 @@ use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
+use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -541,6 +543,13 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             $this->get(VaultFieldPermissionService::class),
             $this->get(FlexFormVaultHook::class),
             new RecordLinkFactory($this->get(ConnectionPool::class), $this->get(TcaSchemaFactory::class)),
+            $this->get(WorkspaceVersionLookup::class),
+            new WorkspaceDiscardCleanup(
+                $this->get(VaultServiceInterface::class),
+                $this->get(TranslationSharedSecretResolver::class),
+                $this->get(WorkspaceVersionLookup::class),
+                $this->get(VaultFailureReporter::class),
+            ),
         );
 
         // Pre-seed the field cache via reflection (setAccessible is a no-op since PHP 8.1)

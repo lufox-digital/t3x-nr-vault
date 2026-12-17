@@ -11,6 +11,8 @@ namespace Netresearch\NrVault\Tests\Functional\Task;
 
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
+use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -28,6 +30,8 @@ use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
  * deleted by the discard (#593).
  */
 #[CoversClass(DataHandlerHook::class)]
+#[CoversClass(WorkspaceDiscardCleanup::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 final class WorkspaceDeleteVaultSecretTest extends AbstractVaultFunctionalTestCase
 {
     private const TABLE = 'tx_nrvaulttest_versioned';
