@@ -8,6 +8,7 @@
 declare(strict_types=1);
 
 use Doctrine\DBAL\Platforms\SQLitePlatform;
+use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Audit\AuditChainAnchorStore;
 use Netresearch\NrVault\Audit\AuditLogService;
@@ -22,6 +23,10 @@ use Netresearch\NrVault\Http\VaultHttpClientInterface;
 use Netresearch\NrVault\Security\AccessControlService;
 use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Storage\ExternalStoreJournal;
+use Netresearch\NrVault\Storage\InstallationMarker;
+use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
+use Psr\Log\NullLogger;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration as CoreExtensionConfiguration;
 use TYPO3\CMS\Core\Core\Environment;
 use TYPO3\CMS\Core\Database\ConnectionPool;
@@ -40,7 +45,7 @@ if (!is_array($arguments) || !is_string($arguments[1] ?? null)) {
     );
 }
 
-/** @var array{autoload: string, environment: array{project: string, public: string, var: string, config: string}, database: array<string, mixed>, extension: array<string, mixed>, identifier: string, operation: string, mode: string, signal: string, release: string, atomic: bool} $settings */
+/** @var array{autoload: string, environment: array{project: string, public: string, var: string, config: string}, database: array<string, mixed>, extension: array<string, mixed>, identifier: string, operation: string, mode: string, signal: string, release: string, atomic: bool, kvFile: string} $settings */
 $settings = json_decode(
     (string) file_get_contents($arguments[1]),
     true,
@@ -56,6 +61,25 @@ function atomicVaultSignal(string $path, string $content): void
 {
     file_put_contents($path . '.tmp', $content);
     rename($path . '.tmp', $path);
+}
+
+/**
+ * Wait until the parent releases this worker.
+ */
+function atomicVaultAwaitRelease(string $path): void
+{
+    $deadline = microtime(true) + 10;
+    while (!is_file($path)) {
+        if (microtime(true) >= $deadline) {
+            throw new AtomicVaultWorkerFailure(
+                'Test barrier timed out.',
+                4873682939,
+            );
+        }
+
+        clearstatcache(true, $path);
+        usleep(10000);
+    }
 }
 
 try {
@@ -142,19 +166,12 @@ try {
                     $this->settings['signal'] . '.audit',
                     $this->settings['operation'],
                 );
-                if ($this->settings['mode'] === 'pause-crash') {
-                    $deadline = microtime(true) + 10;
-                    while (!is_file($this->settings['release'])) {
-                        if (microtime(true) >= $deadline) {
-                            throw new AtomicVaultWorkerFailure(
-                                'Test barrier timed out.',
-                                4873682939,
-                            );
-                        }
+                if ($this->settings['mode'] !== 'crash') {
+                    atomicVaultAwaitRelease($this->settings['release']);
+                }
 
-                        clearstatcache(true, $this->settings['release']);
-                        usleep(10000);
-                    }
+                if ($this->settings['mode'] === 'pause') {
+                    return $this->inner->getMasterKey();
                 }
 
                 $pid = getmypid();
@@ -220,7 +237,22 @@ try {
         $configuration,
         new AuditChainAnchorStore($pool, $keyProvider, $configuration),
     );
-    $adapter    = new LocalEncryptionAdapter(new SecretRepository($pool));
+    $registry = new LocalEncryptionAdapter(new SecretRepository($pool));
+    $adapter  = $settings['kvFile'] === '' ? $registry : new HashiCorpAdapter(
+        $registry,
+        new FileKvStore($settings['kvFile'], $settings['mode'], static function () use ($settings): void {
+            if ($settings['mode'] === 'pause') {
+                atomicVaultSignal($settings['signal'] . '.publishing', $settings['operation']);
+                atomicVaultAwaitRelease($settings['release']);
+            }
+        }),
+        $configuration,
+        new InstallationMarker($keyProvider),
+        // A worker process has no container to take the per-request journal from.
+        /** @phpstan-ignore new.internalClass */
+        new ExternalStoreJournal(),
+        new NullLogger(),
+    );
     $encryption = new EncryptionService($keyProvider, $configuration);
     $vault      = $transaction instanceof VaultMutationTransaction ? new VaultService(
         $adapter,
@@ -244,6 +276,10 @@ try {
         try {
             match ($settings['operation']) {
                 'store' => $vault->store(
+                    $settings['identifier'],
+                    'synthetic-' . $settings['mode'],
+                ),
+                'create' => $vault->create(
                     $settings['identifier'],
                     'synthetic-' . $settings['mode'],
                 ),

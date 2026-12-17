@@ -18,6 +18,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\HashiCorp\AtomicKvStoreInterface;
 use Netresearch\NrVault\Storage\HashiCorp\KvStoreInterface;
@@ -1060,6 +1061,86 @@ final class HashiCorpAdapterTest extends TestCase
         self::assertTrue($this->adapter()->isAvailable());
         self::assertFalse($this->adapter(address: 'http://vault.example.com')->isAvailable());
         self::assertSame([], $this->vaultCalls, 'availability makes no network call');
+    }
+
+    #[Test]
+    public function aCreateWritesTheRowAndThenVault(): void
+    {
+        $created = $this->adapter()->create($this->envelopeSecret('api_key'));
+
+        self::assertSame(1, $created->getUid());
+        self::assertSame(self::BINARY_VALUE, $created->getEncryptedValue());
+        self::assertSame('hashicorp', $this->rows['api_key']->getAdapter());
+        self::assertNull($this->rows['api_key']->getEncryptedValue(), 'the row holds no ciphertext');
+        self::assertSame(base64_encode(self::BINARY_VALUE), $this->vault['api_key']['encrypted_value']);
+    }
+
+    #[Test]
+    public function aCreateWhoseRowIsRefusedNeverCallsVault(): void
+    {
+        $this->failRowWrite = true;
+
+        try {
+            $this->adapter()->create($this->envelopeSecret('api_key'));
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (SimulatedFailureException) {
+            self::assertSame([], $this->vaultCalls);
+        }
+    }
+
+    #[Test]
+    public function aCreateWhoseKeyIsForeignLeavesNoRowAndKeepsTheKey(): void
+    {
+        $this->vault['api_key'] = ['theirs' => 'value'];
+
+        try {
+            $this->adapter()->create($this->envelopeSecret('api_key'));
+            self::fail('Foreign data' . self::REFUSAL_EXPECTED_SUFFIX);
+        } catch (HashiCorpException) {
+            self::assertSame([], $this->rows);
+            self::assertSame(['theirs' => 'value'], $this->vault['api_key']);
+        }
+    }
+
+    #[Test]
+    public function aCreateThatCannotRemoveItsRowNamesTheSecretToDelete(): void
+    {
+        $this->vault['api_key'] = ['theirs' => 'value'];
+        $this->failRowDelete    = true;
+
+        try {
+            $this->adapter()->create($this->envelopeSecret('api_key'));
+            self::fail('Foreign data' . self::REFUSAL_EXPECTED_SUFFIX);
+        } catch (VaultException $e) {
+            self::assertSame(1797544802, $e->getCode());
+            self::assertStringContainsString('"api_key"', $e->getMessage());
+            self::assertInstanceOf(HashiCorpException::class, $e->getPrevious());
+        }
+    }
+
+    #[Test]
+    public function aCreateWithoutAValueKeepsTheRowLocal(): void
+    {
+        $this->adapter()->create(new Secret(identifier: 'form_field'));
+
+        self::assertSame('local', $this->rows['form_field']->getAdapter());
+        self::assertSame([], $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aFailedAuditOfACreatePutsAnAdoptedKeyBack(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->create($this->envelopeSecret('api_key'));
+        $orphan = $this->vault['api_key'];
+        unset($this->rows['api_key']);
+
+        $adapter->create($this->envelopeSecret('api_key', 'second'));
+        self::assertSame(base64_encode('second'), $this->vault['api_key']['encrypted_value'] ?? null, 'the orphan was taken over');
+        $adapter->compensateCreate('api_key');
+
+        self::assertSame($orphan, $this->vault['api_key']);
+        self::assertSame([], $this->rows);
     }
 
     /**

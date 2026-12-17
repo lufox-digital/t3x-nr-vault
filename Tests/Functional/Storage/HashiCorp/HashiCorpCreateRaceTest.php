@@ -15,6 +15,8 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\HashiCorp\AtomicKvStoreInterface;
 use Netresearch\NrVault\Storage\HashiCorp\HashiCorpKvClient;
@@ -100,6 +102,22 @@ final class HashiCorpCreateRaceTest extends AbstractHashiCorpContainerTestCase
         self::assertSame(['theirs' => 'somebody-elses-value'], $this->server->storedData($identifier), 'the competing key is untouched and still there');
         self::assertSame(1, $this->server->currentVersion($identifier), 'no version was added and none removed');
         self::assertFalse($this->get(LocalEncryptionAdapter::class)->exists($identifier), 'no row was written');
+    }
+
+    #[Test]
+    public function aCreateOfATakenIdentifierAddsNoVersionToItsKey(): void
+    {
+        $identifier = $this->newIdentifier();
+        $vault      = $this->get(VaultServiceInterface::class);
+        $vault->create($identifier, 'first-value');
+        $stored = $this->server->storedData($identifier);
+
+        $failure = $this->thrownBy(static fn () => $vault->create($identifier, 'second-value'));
+
+        self::assertInstanceOf(SecretAlreadyExistsException::class, $failure);
+        self::assertSame($stored, $this->server->storedData($identifier));
+        self::assertSame(1, $this->server->currentVersion($identifier));
+        self::assertSame('first-value', $vault->retrieve($identifier));
     }
 
     protected function authSettings(VaultDevServer $server): array

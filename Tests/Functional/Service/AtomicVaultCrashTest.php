@@ -9,12 +9,15 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Service;
 
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Core\Environment;
@@ -188,6 +191,105 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Two processes create the same identifier on the stock local wiring. The
+     * first holds its uncommitted INSERT open when the second starts.
+     */
+    #[Test]
+    public function ofTwoProcessesThatCreateTheSameSecretTheSecondIsRefused(): void
+    {
+        $identifier = 'create_race_local';
+
+        $first = $this->startWorker($identifier, 'create', 'pause');
+        $this->waitForSignal($first, '.audit', 'create');
+        $second = $this->startWorker($identifier, 'create', 'success');
+        $this->waitForSignal($second, '.started', 'create');
+        file_put_contents($first['release'], 'release');
+
+        $this->assertFirstCreateWon($identifier, $first, $second);
+        self::assertSame(
+            'synthetic-pause',
+            $this->get(VaultServiceInterface::class)->retrieve($identifier),
+        );
+    }
+
+    /**
+     * An external adapter runs without the mutation lock, so here the insert
+     * is all that separates the two processes. The second one is proven to wait
+     * inside its INSERT before the first may publish its value. It must fail
+     * there: the log of the shared KV store shows that it changed nothing at
+     * any time, not only that the first value is there in the end (#599).
+     */
+    #[Test]
+    public function aCreateThatLosesTheInsertNeverWritesToTheExternalStore(): void
+    {
+        $identifier = 'create_race_external';
+        $kvFile     = $this->instancePath . '/kv-store.json';
+
+        $first = $this->startWorker($identifier, 'create', 'pause', $kvFile);
+        $this->waitForSignal($first, '.publishing', 'create');
+        $second = $this->startWorker($identifier, 'create', 'success', $kvFile);
+        $this->waitUntilInsertBlocks($second);
+        file_put_contents($first['release'], 'release');
+
+        $this->assertFirstCreateWon($identifier, $first, $second);
+        self::assertSame(
+            ['pause:create:' . $identifier],
+            (new FileKvStore($kvFile, 'test'))->changes(),
+        );
+    }
+
+    /**
+     * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $first
+     * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $second
+     */
+    private function assertFirstCreateWon(string $identifier, array $first, array $second): void
+    {
+        self::assertSame(0, $this->waitForExit($first)['exitcode'], $this->workerOutput($first));
+        self::assertSame(17, $this->waitForExit($second)['exitcode'], 'The second create must fail');
+        self::assertStringContainsString(SecretAlreadyExistsException::class, $this->workerOutput($second));
+
+        $row = $this->secretRow($identifier);
+        self::assertIsArray($row);
+        self::assertSame(1, $this->successfulAuditCount($identifier), 'Only the first create is audited');
+        self::assertSame(1, is_numeric($row['version']) ? (int) $row['version'] : null);
+        self::assertTrue(
+            $this->get(AuditLogServiceInterface::class)->verifyHashChain()->valid,
+        );
+    }
+
+    /**
+     * Wait until the database reports the worker's INSERT as waiting. SQLite
+     * has no waiting statement: it refuses the write, which the worker signals.
+     *
+     * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $worker
+     */
+    private function waitUntilInsertBlocks(array $worker): void
+    {
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $platform   = $connection->getDatabasePlatform();
+        if ($platform instanceof SQLitePlatform) {
+            $this->waitForSignal($worker, '.busy', 'create');
+
+            return;
+        }
+
+        $query = $platform instanceof PostgreSQLPlatform
+            ? "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO%tx_nrvault_secret%'"
+            : "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO%tx_nrvault_secret%'";
+        $deadline = microtime(true) + 10;
+        do {
+            $waiting = $connection->executeQuery($query)->fetchOne();
+            if (is_numeric($waiting) && (int) $waiting === 1) {
+                return;
+            }
+
+            usleep(10000);
+        } while (microtime(true) < $deadline);
+
+        self::fail('The second INSERT never waited for the first: ' . $this->workerOutput($worker));
+    }
+
+    /**
      * @return array<string, mixed>|false
      */
     private function secretRow(string $identifier): array|false
@@ -235,6 +337,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
         string $identifier,
         string $operation,
         string $mode,
+        string $kvFile = '',
     ): array {
         $globalConfiguration = $GLOBALS['TYPO3_CONF_VARS'] ?? null;
         self::assertIsArray($globalConfiguration);
@@ -262,6 +365,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
             'signal'     => $signal,
             'release'    => $signal . '.release',
             'atomic'     => getenv('NR_VAULT_TEST_LEGACY') !== '1',
+            'kvFile'     => $kvFile,
         ];
         file_put_contents(
             $configurationFile,

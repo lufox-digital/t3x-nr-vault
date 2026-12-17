@@ -66,6 +66,10 @@ Same as ADR-053
     A lost database commit response after AWS accepted the write needs
     reconciliation. The adapter logs the published version at critical
     severity and leaves it in place because the commit may have succeeded.
+    A create-only write (:php:`VaultService::create()`, #599) inserts the row
+    first on every path, also where the adapter cannot own the commit, and
+    removes the row again when the AWS write fails. A create that loses the
+    identifier never reaches AWS.
 *   **Compensating writes.** A custom repository, database connections split
     across the registry tables or a caller-owned transaction prevents the
     adapter from owning that commit. It writes AWS first. A failed first

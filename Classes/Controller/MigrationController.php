@@ -15,8 +15,7 @@ use Doctrine\DBAL\Schema\Table;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
-use Netresearch\NrVault\Exception\AccessDeniedException;
-use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
@@ -804,49 +803,30 @@ final readonly class MigrationController
         }
 
         try {
-            // store() on an identifier that exists rotates that secret: its
-            // value and record link would be replaced by this row's. Leave
-            // the row and the secret alone.
+            // create(), not store(): store() on an identifier that exists
+            // rotates that secret, so its value and record link would be
+            // replaced by this row's.
+            $this->vaultService->create($identifier, $value, [
+                // A workspace version is linked through its live uid.
+                'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
+            ]);
+
+            // The column now holds the vault identifier, not the original value.
+            $updateBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+            $updateBuilder
+                ->update($table)
+                ->set($column, $identifier)
+                ->where($updateBuilder->expr()->eq('uid', $uid))
+                ->executeStatement();
+
+            $outcome = self::ROW_MIGRATED;
+        } catch (SecretAlreadyExistsException) {
             $outcome = self::ROW_IDENTIFIER_TAKEN;
-            if (!$this->identifierIsTaken($identifier)) {
-                $this->vaultService->store($identifier, $value, [
-                    // A workspace version is linked through its live uid.
-                    'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
-                ]);
-
-                // The column now holds the vault identifier, not the original value.
-                $updateBuilder = $this->connectionPool->getQueryBuilderForTable($table);
-                $updateBuilder
-                    ->update($table)
-                    ->set($column, $identifier)
-                    ->where($updateBuilder->expr()->eq('uid', $uid))
-                    ->executeStatement();
-
-                $outcome = self::ROW_MIGRATED;
-            }
         } catch (Exception) {
             $outcome = self::ROW_FAILED;
         }
 
         return ['outcome' => $outcome, 'label' => $label];
-    }
-
-    /**
-     * Does a secret, a disabled one included, already hold this identifier?
-     * The lookup is the one store() classifies a write by. A secret the
-     * migrating user may not read exists too.
-     */
-    private function identifierIsTaken(string $identifier): bool
-    {
-        try {
-            $this->vaultService->getMetadata($identifier);
-
-            return true;
-        } catch (SecretNotFoundException) {
-            return false;
-        } catch (AccessDeniedException) {
-            return true;
-        }
     }
 
     /**

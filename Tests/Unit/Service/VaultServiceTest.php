@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Unit\Service;
 
 use DateTimeImmutable;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
+use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -22,6 +23,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\ValidationException;
@@ -147,6 +149,92 @@ final class VaultServiceTest extends TestCase
             ->method('log');
 
         $this->subject->store($identifier, $secretValue);
+    }
+
+    #[Test]
+    public function createLeavesTheDecisionToAnAdapterThatCanMakeIt(): void
+    {
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, CreateOnlyAdapterInterface::class]);
+        $adapter->expects(self::once())
+            ->method('create')
+            ->with(self::callback(static fn (Secret $secret): bool => $secret->getIdentifier() === 'new_key'
+                && $secret->getUid() === null
+                && $secret->getEncryptedValue() === 'enc'))
+            ->willReturnArgument(0);
+        // Neither a lookup that could decide instead, nor the write that
+        // replaces an existing value.
+        $adapter->expects(self::never())->method('retrieveIncludingDisabled');
+        $adapter->expects(self::never())->method('store');
+        $this->encryptionService
+            ->method('encrypt')
+            ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->auditLogService
+            ->expects(self::once())
+            ->method('log')
+            ->with('new_key', AuditAction::Create->value, true);
+
+        $this->serviceWith($adapter)->create('new_key', 'plaintext');
+    }
+
+    #[Test]
+    public function createAuditsNothingWhenTheAdapterRefusesTheIdentifier(): void
+    {
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, CreateOnlyAdapterInterface::class]);
+        $adapter->method('create')->willThrowException(SecretAlreadyExistsException::forIdentifier('taken'));
+        $adapter->expects(self::never())->method('delete');
+        $this->encryptionService
+            ->method('encrypt')
+            ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->auditLogService->expects(self::never())->method('log');
+
+        $this->expectException(SecretAlreadyExistsException::class);
+
+        $this->serviceWith($adapter)->create('taken', 'plaintext');
+    }
+
+    #[Test]
+    public function createLooksTheIdentifierUpForAnAdapterThatCannotDecide(): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('taken'));
+        $this->adapter->expects(self::never())->method('store');
+        $this->encryptionService
+            ->method('encrypt')
+            ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+
+        $this->expectException(SecretAlreadyExistsException::class);
+
+        $this->subject->create('taken', 'plaintext');
+    }
+
+    #[Test]
+    public function createStoresAFreeIdentifierThroughAnAdapterThatCannotDecide(): void
+    {
+        $this->adapter->method('retrieve')->willReturn(null);
+        $this->adapter->expects(self::once())
+            ->method('store')
+            ->with(self::callback(static fn (Secret $secret): bool => $secret->getUid() === null))
+            ->willReturnArgument(0);
+        $this->encryptionService
+            ->method('encrypt')
+            ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+
+        $this->subject->create('new_key', 'plaintext');
+    }
+
+    #[Test]
+    public function createRequiresThePermissionToCreate(): void
+    {
+        $denyingAccessControl = $this->createMock(AccessControlServiceInterface::class);
+        $denyingAccessControl->method('getCurrentActorUid')->willReturn(1);
+        $denyingAccessControl->method('getCurrentActorType')->willReturn('backend');
+        $denyingAccessControl->method('canCreate')->willReturn(false);
+        // Only the per-secret ACL refuses; the operation permission is granted.
+        $denyingAccessControl->method('isGranted')->willReturn(true);
+        $this->adapter->expects(self::never())->method('store');
+
+        $this->expectException(AccessDeniedException::class);
+
+        $this->serviceWith($this->adapter, $denyingAccessControl)->create('new_key', 'plaintext');
     }
 
     #[Test]
@@ -2321,6 +2409,18 @@ final class VaultServiceTest extends TestCase
             $this->adapter,
             $this->encryptionService,
             $accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+        );
+    }
+
+    private function serviceWith(VaultAdapterInterface $adapter, ?AccessControlServiceInterface $accessControl = null): VaultService
+    {
+        return new VaultService(
+            $adapter,
+            $this->encryptionService,
+            $accessControl ?? $this->accessControlService,
             $this->auditLogService,
             $this->configuration,
             $this->httpClientFactory,

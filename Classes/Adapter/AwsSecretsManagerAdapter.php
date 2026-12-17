@@ -53,7 +53,7 @@ use function is_string;
  * compensate an unsuccessful registry write as described in ADR-054.
  * A delete removes the AWS secret first so it can be repeated.
  */
-final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, VaultAdapterInterface
+final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'aws';
 
@@ -107,6 +107,41 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         }
 
         return $this->storeInAws($secret, $existing, $persistGroupRelations);
+    }
+
+    /**
+     * The row is inserted before AWS is written, also without a standalone
+     * registry transaction: while this call holds the identifier, a document
+     * of this installation under the name is the leftover of a crash and not
+     * the value of another secret.
+     */
+    public function create(Secret $secret): Secret
+    {
+        $this->assertNotBoundElsewhere($secret);
+
+        if (($secret->getEncryptedValue() ?? '') === '') {
+            return $this->registry->create($secret);
+        }
+
+        $identifier = $secret->getIdentifier();
+        $payload    = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
+        $published  = null;
+
+        try {
+            $saved = $this->registry->createThenPublish(
+                $secret->withExternalStorage(self::IDENTIFIER, $this->store->reference($identifier)),
+                function () use ($identifier, $payload, &$published): void {
+                    [$previous, $published] = $this->createOrAdopt($identifier, $payload);
+                    $this->journal->remember(self::IDENTIFIER, $identifier, $previous['data'] ?? null, $published);
+                },
+            );
+        } catch (Throwable $e) {
+            $this->reportUnsettledWrite($identifier, $published, $e);
+
+            throw $e;
+        }
+
+        return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
     }
 
     public function compensateCreate(string $identifier): void
@@ -257,17 +292,9 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
                     // SQLite may still hold the native transaction even if
                     // DBAL reset its nesting level after a failed commit.
                     $connection->close();
-                    $this->journal->forget(self::IDENTIFIER, $identifier);
-                    $this->logger->critical(
-                        'nr-vault: registry commit uncertain after an AWS write. Reconcile the row and AWS version before retrying.',
-                        ['secret' => $identifier, 'publishedVersionId' => $published],
-                    );
-                } elseif ($e instanceof AwsSecretsManagerException && in_array($e->getCode(), [1794500007, 1794500008], true)) {
-                    $this->logger->critical(
-                        'nr-vault: AWS write outcome uncertain. Check the registry and AWS version before retrying.',
-                        ['secret' => $identifier],
-                    );
                 }
+
+                $this->reportUnsettledWrite($identifier, $published, $e);
 
                 throw $e;
             }
@@ -288,6 +315,26 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             $this->undoRegistryWrite($identifier, $previous, $version, $read['versionId'] ?? null);
 
             throw $e;
+        }
+    }
+
+    /**
+     * A failed registry transaction around an AWS write: name the version when
+     * only the commit failed, and the open question when AWS did not answer.
+     */
+    private function reportUnsettledWrite(string $identifier, ?string $published, Throwable $e): void
+    {
+        if ($published !== null) {
+            $this->journal->forget(self::IDENTIFIER, $identifier);
+            $this->logger->critical(
+                'nr-vault: registry commit uncertain after an AWS write. Reconcile the row and AWS version before retrying.',
+                ['secret' => $identifier, 'publishedVersionId' => $published],
+            );
+        } elseif ($e instanceof AwsSecretsManagerException && in_array($e->getCode(), [1794500007, 1794500008], true)) {
+            $this->logger->critical(
+                'nr-vault: AWS write outcome uncertain. Check the registry and AWS version before retrying.',
+                ['secret' => $identifier],
+            );
         }
     }
 

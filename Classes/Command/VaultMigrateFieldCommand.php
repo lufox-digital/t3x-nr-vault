@@ -334,7 +334,7 @@ final class VaultMigrateFieldCommand extends Command
                 ? $this->recordLink($table, $field, $uidInt)
                 : ['migrated_at' => time()];
 
-            $this->vaultService->store($identifier, $valueStr, ['metadata' => $metadata]);
+            $this->vaultService->create($identifier, $valueStr, ['metadata' => $metadata]);
         } catch (VaultException|DbalException $e) {
             return ['stored' => false, 'error' => sprintf('UID %s: %s', $uid, $e->getMessage())];
         } finally {

@@ -1,0 +1,1 @@
+- The migration module and `vault:migrate-field` no longer rotate a secret that another request creates under the same identifier while a row is migrated. The row is reported as "Identifier already in use" and keeps its value (#599).

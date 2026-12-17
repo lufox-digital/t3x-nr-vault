@@ -9,16 +9,22 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Adapter;
 
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\VaultException;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
+
+use function sprintf;
 
 /**
  * Local database adapter with envelope encryption.
  */
-final readonly class LocalEncryptionAdapter implements VaultAdapterInterface
+final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public function __construct(
         private SecretRepositoryInterface $secretRepository,
@@ -38,6 +44,83 @@ final readonly class LocalEncryptionAdapter implements VaultAdapterInterface
     public function store(Secret $secret, bool $persistGroupRelations = true): Secret
     {
         return $this->secretRepository->save($secret, $persistGroupRelations);
+    }
+
+    /**
+     * A secret without a UID is written with an INSERT, and the unique key
+     * over `identifier` and `deleted` decides it. The group relation tables
+     * have no unique key, so a violation always means the identifier.
+     */
+    public function create(Secret $secret): Secret
+    {
+        if ($secret->getUid() !== null) {
+            throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
+        }
+
+        try {
+            return $this->secretRepository->save($secret);
+        } catch (UniqueConstraintViolationException $e) {
+            throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier(), $e);
+        }
+    }
+
+    /**
+     * Create the registry row of an externally stored secret, then publish its
+     * value. An identifier that is taken fails at the insert, before the
+     * external store is touched. When publishing fails, the row does not stay.
+     *
+     * Without a transaction this adapter can own (a custom repository, split
+     * connections, a caller-owned transaction) the row is deleted again.
+     *
+     * @internal
+     *
+     * @param callable():void $publish
+     */
+    public function createThenPublish(Secret $row, callable $publish): Secret
+    {
+        $connection = $this->standaloneWriteConnection();
+        if ($connection instanceof Connection) {
+            $published = false;
+
+            try {
+                return $connection->transactional(function () use ($row, $publish, &$published): Secret {
+                    $saved = $this->create($row);
+                    $publish();
+                    $published = true;
+
+                    return $saved;
+                });
+            } catch (Throwable $e) {
+                if ($published) {
+                    // The outcome of the commit is unknown, and SQLite may
+                    // still hold the native transaction although DBAL reset
+                    // its nesting level.
+                    $connection->close();
+                }
+
+                throw $e;
+            }
+        }
+
+        $saved = $this->create($row);
+
+        try {
+            $publish();
+        } catch (Throwable $e) {
+            try {
+                $this->secretRepository->delete($saved);
+            } catch (Throwable $deleteFailure) {
+                throw new VaultException(
+                    sprintf('The value of secret "%s" was not stored, and its record could not be removed (%s). Delete the secret before creating it again.', $row->getIdentifier(), $deleteFailure->getMessage()),
+                    1797544802,
+                    $e,
+                );
+            }
+
+            throw $e;
+        }
+
+        return $saved;
     }
 
     public function retrieve(string $identifier): ?Secret

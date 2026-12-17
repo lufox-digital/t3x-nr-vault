@@ -14,6 +14,7 @@ use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -63,6 +64,20 @@ final class LocalEncryptionAdapterTest extends TestCase
 
         $adapter = new LocalEncryptionAdapter($repository);
         $adapter->store($secret);
+    }
+
+    /**
+     * A UID would turn the INSERT into an UPDATE of that row.
+     */
+    #[Test]
+    public function createRefusesASecretThatIsAlreadyStored(): void
+    {
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->expects(self::never())->method('save');
+
+        $this->expectException(SecretAlreadyExistsException::class);
+
+        (new LocalEncryptionAdapter($repository))->create(new Secret(identifier: 'test', uid: 5));
     }
 
     #[Test]

@@ -181,7 +181,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             ['uid' => 2, 'api_key' => 'secret456'],
         ]);
 
-        $vaultService->expects(self::never())->method('store');
+        $vaultService->expects(self::never())->method('create');
 
         $exitCode = $this->commandTester->execute([
             'table'     => 'tx_myext_settings',
@@ -207,7 +207,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         $capturedIdentifier = null;
         $vaultService
             ->expects(self::once())
-            ->method('store')
+            ->method('create')
             ->with(
                 self::callback(static function (string $id) use (&$capturedIdentifier): bool {
                     $capturedIdentifier = $id;
@@ -247,7 +247,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             ['uid' => 1, 'api_key' => 'secret123'],
         ]);
 
-        $vaultService->expects(self::never())->method('store');
+        $vaultService->expects(self::never())->method('create');
 
         $this->commandTester->setInputs(['no']);
         $exitCode = $this->commandTester->execute([
@@ -268,7 +268,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         ]);
 
         $this->vaultService
-            ->method('store')
+            ->method('create')
             ->willThrowException(new VaultException('Storage failed'));
 
         $this->commandTester->setInputs(['yes']);
@@ -320,7 +320,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             ['uid' => 2, 'api_key' => 'secret2'],
         ]);
 
-        $vaultService->expects(self::exactly(2))->method('store');
+        $vaultService->expects(self::exactly(2))->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $exitCode = $this->commandTester->execute([
@@ -615,7 +615,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             ->willThrowException(SecretNotFoundException::forIdentifier(self::IDENTIFIER_LIKE_VALUE));
         $vaultService
             ->expects(self::once())
-            ->method('store');
+            ->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $exitCode = $this->commandTester->execute([
@@ -662,7 +662,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         $this->mockTableAndFieldExist('api_key');
         $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => $identifier]]);
         $existing($vaultService, $identifier);
-        $vaultService->expects(self::never())->method('store');
+        $vaultService->expects(self::never())->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $exitCode = $this->commandTester->execute([
@@ -687,7 +687,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             ['uid' => 5, 'api_key' => 'secret5'],
         ]);
 
-        $vaultService->expects(self::once())->method('store');
+        $vaultService->expects(self::once())->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $exitCode = $this->commandTester->execute([
@@ -712,7 +712,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         $this->mockQueryReturnsRecords($records);
 
         $this->vaultService
-            ->method('store')
+            ->method('create')
             ->willThrowException(new VaultException('Store failed'));
 
         $this->commandTester->setInputs(['yes']);
@@ -808,7 +808,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         $vaultService
             ->expects(self::once())
-            ->method('store')
+            ->method('create')
             ->with(
                 self::isString(),
                 '',                                 // null cast to empty string
@@ -870,7 +870,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         }
 
         $this->mockQueryReturnsRecords($records, new DbalInvalidArgumentException('write failed', 1795100303));
-        $vaultService->expects(self::exactly(12))->method('store');
+        $vaultService->expects(self::exactly(12))->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $this->commandTester->execute([
@@ -902,7 +902,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         $this->recordLinkFactory->method('forField')->willReturnCallback($this->linkOrFailForUidTwo(...));
         $this->rebuildCommandTester();
 
-        $vaultService->expects(self::exactly(2))->method('store');
+        $vaultService->expects(self::exactly(2))->method('create');
 
         $this->commandTester->setInputs(['yes']);
         $this->commandTester->execute([
@@ -916,7 +916,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
     /**
      * Doctrine/PDO sometimes returns integer columns as strings
      * (e.g. "1" instead of 1). The command must cope — UID should be coerced
-     * to int before being passed to `$vaultService->store()` in metadata.
+     * to int before being passed to `$vaultService->create()` in metadata.
      */
     #[Test]
     public function handlesStringUidField(): void
@@ -929,7 +929,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         $vaultService
             ->expects(self::once())
-            ->method('store')
+            ->method('create')
             ->with(
                 self::isString(),
                 'secret-str-uid',
@@ -962,7 +962,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         $vaultService
             ->expects(self::once())
-            ->method('store')
+            ->method('create')
             ->with(
                 self::isString(),
                 'secret-legacy-id',
@@ -1044,7 +1044,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
     {
         /** @var ArrayObject<int, string> $stored */
         $stored = new ArrayObject();
-        $this->useStrictVaultServiceMock()->expects(self::once())->method('store')->willReturnCallback(
+        $this->useStrictVaultServiceMock()->expects(self::once())->method('create')->willReturnCallback(
             static function (string $identifier) use ($stored): void {
                 $stored[] = $identifier;
             },

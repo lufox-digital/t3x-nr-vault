@@ -13,6 +13,7 @@ use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\ValidationException;
@@ -52,6 +53,31 @@ interface VaultServiceInterface
      * @throws EncryptionException If encryption fails
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
+
+    /**
+     * Store a new secret, never replace one.
+     *
+     * Where `store()` writes a new value into a secret that exists, this
+     * throws and leaves that secret as it is. The insert decides, not a lookup
+     * before it, so of two callers that create the same identifier at the same
+     * time one succeeds and the other gets the exception. A disabled secret and
+     * one without a value yet occupy their identifier too; a deleted one does not.
+     *
+     * A storage adapter of another extension decides in the write only when it
+     * implements CreateOnlyAdapterInterface. For any other adapter the
+     * identifier is looked up first, and a secret created after that lookup is
+     * handled by the adapter's `store()`.
+     *
+     * @param string               $identifier As for `store()`
+     * @param string               $secret     The secret value to store
+     * @param array<string, mixed> $options    As for `store()`
+     *
+     * @throws SecretAlreadyExistsException If a secret already holds the identifier
+     * @throws ValidationException          If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws AccessDeniedException        If the current user may not create secrets
+     * @throws EncryptionException          If encryption fails
+     */
+    public function create(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
     /**
      * Retrieve a secret value.

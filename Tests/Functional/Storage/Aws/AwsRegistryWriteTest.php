@@ -18,6 +18,7 @@ use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\InstallationMarker;
@@ -193,6 +194,114 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
         $entry = $this->journal->take('aws', self::NAME);
         self::assertSame('new-version', $entry['version'] ?? null);
         self::assertSame(self::NAME, $entry['previous']['identifier'] ?? null);
+    }
+
+    #[Test]
+    public function aCreateOfATakenIdentifierNeverReachesAws(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('The registry must reject the taken identifier.');
+        } catch (SecretAlreadyExistsException) {
+            $this->assertRegistryState('old', [1], [2]);
+            self::assertNull($this->journal->take('aws', self::NAME));
+        }
+    }
+
+    /**
+     * `store()` publishes to AWS before the row when the caller owns the
+     * transaction. A create must not: the name may carry the value of the
+     * secret that holds the identifier.
+     */
+    #[Test]
+    public function aCreateOfATakenIdentifierInACallersTransactionNeverReachesAws(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('The registry must reject the taken identifier.');
+        } catch (SecretAlreadyExistsException) {
+            $connection->rollBack();
+            $this->assertRegistryState('old', [1], [2]);
+        }
+    }
+
+    #[Test]
+    public function aCreateWhoseAwsWriteFailsLeavesNoRow(): void
+    {
+        $this->logger->expects(self::never())->method('critical');
+        $this->aws->expects(self::once())->method('create')->willReturnCallback(function (): never {
+            $this->assertRegistryState('new', [3], [4]);
+
+            throw new SimulatedFailureException('AWS refused the create', 9864394462);
+        });
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('AWS refusal must reach the caller.');
+        } catch (SimulatedFailureException) {
+            self::assertNull($this->registry->findByIdentifierIncludingDisabled(self::NAME));
+            self::assertNull($this->journal->take('aws', self::NAME));
+            self::assertNotNull($this->registry->standaloneWriteConnection());
+        }
+    }
+
+    #[Test]
+    public function aCreateWhoseCommitFailsIdentifiesThePublishedVersion(): void
+    {
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+        $this->aws->expects(self::never())->method('destroyIfCurrent');
+        $this->aws->expects(self::once())->method('create')->willReturnCallback(static function () use ($connection): string {
+            $connection->setRollbackOnly();
+
+            return 'published-version';
+        });
+        $this->logger->expects(self::once())->method('critical')->with(
+            self::stringContains('registry commit uncertain'),
+            ['secret' => self::NAME, 'publishedVersionId' => 'published-version'],
+        );
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('The failed commit must reach the caller.');
+        } catch (DbalException) {
+            self::assertNull($this->journal->take('aws', self::NAME));
+            self::assertFalse($connection->isConnected());
+        }
+    }
+
+    #[Test]
+    public function aSuccessfulCreateCommitsThePointerAndRetainsTheAuditJournal(): void
+    {
+        $this->aws->expects(self::once())->method('create')->willReturn('first-version');
+
+        $saved = $this->adapter->create($this->replacement(null));
+
+        self::assertNotNull($saved->getUid());
+        self::assertSame('ciphertext', $saved->getEncryptedValue());
+        $this->assertRegistryState('new', [3], [4]);
+        self::assertSame(
+            ['previous' => null, 'version' => 'first-version'],
+            $this->journal->take('aws', self::NAME),
+        );
+    }
+
+    private function expectNoAwsChange(): void
+    {
+        $this->logger->expects(self::never())->method('critical');
+        foreach (['create', 'write', 'restoreIfCurrent', 'destroyIfCurrent', 'destroy'] as $method) {
+            $this->aws->expects(self::never())->method($method);
+        }
     }
 
     /**

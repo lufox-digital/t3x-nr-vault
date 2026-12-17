@@ -47,10 +47,11 @@ use function is_int;
  *
  * Write order is Vault first, then the row. A crash between the two leaves an
  * unreferenced Vault object, which the next store of the same identifier
- * overwrites. Delete order is the reverse of what would be convenient: Vault
+ * overwrites. {@see create()} inserts the row first, so that an identifier that
+ * is taken never reaches Vault. Delete order is the reverse of what would be convenient: Vault
  * first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -154,6 +155,49 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
 
             throw $e;
         }
+    }
+
+    /**
+     * The row is inserted before Vault is written: while this call holds the
+     * identifier, a document of this installation on the path is the leftover
+     * of a crash and not the value of another secret.
+     */
+    public function create(Secret $secret): Secret
+    {
+        $this->assertNotBoundElsewhere($secret);
+
+        if (($secret->getEncryptedValue() ?? '') === '') {
+            return $this->registry->create($secret);
+        }
+
+        $identifier = $secret->getIdentifier();
+        $payload    = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
+        $published  = false;
+
+        try {
+            $saved = $this->registry->createThenPublish(
+                $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier)),
+                function () use ($identifier, $payload, &$published): void {
+                    [$previous, $version] = $this->claimPath($identifier, $payload);
+                    $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+                    $published = true;
+                },
+            );
+        } catch (Throwable $e) {
+            if ($published) {
+                // The row may have landed although the commit reported a
+                // failure, so the Vault key stays.
+                $this->journal->forget(self::IDENTIFIER, $identifier);
+                $this->logger->critical(
+                    'nr-vault: registry commit uncertain after a HashiCorp Vault write. Check whether the secret exists before creating it again.',
+                    ['secret' => $identifier],
+                );
+            }
+
+            throw $e;
+        }
+
+        return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
     }
 
     public function compensateCreate(string $identifier): void
