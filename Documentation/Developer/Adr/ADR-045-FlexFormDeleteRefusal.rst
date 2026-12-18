@@ -101,6 +101,21 @@ of either kind deleted. A deletion failure that no preflight can predict still
 leaves the earlier deletions in place, as described above. Copy compensation
 is outside this deletion repair.
 
+Amendment (2026-12-18)
+======================
+
+Core runs its record and page checks after this hook, so a delete the hook
+had already carried out could still be refused by core, leaving a record whose
+secret was gone (#596). Both vault hooks therefore only preflight and collect
+the secrets while the delete starts; ``RecordDeleteCleanup`` deletes them in
+``processCmdmap_postProcess()`` once core has removed or soft-deleted the
+record. Discovery, sharing and authorization failures still cancel the record
+deletion as decided above. A deletion failure no preflight can predict now
+happens after the record is gone: it is logged under a correlation reference,
+the remaining secrets are still deleted, and the failed one stays in the vault
+without its record. The "may already have been deleted" diagnostic is gone,
+because no secret is deleted while the record can still be kept.
+
 Related decisions
 =================
 

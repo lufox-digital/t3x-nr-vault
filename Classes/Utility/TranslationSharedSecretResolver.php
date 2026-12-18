@@ -136,10 +136,10 @@ final readonly class TranslationSharedSecretResolver
      * A soft-deleted row counts: a cascade (a page, inline children,
      * translations) and the publish of a delete placeholder discard the
      * versions of a record they only soft-delete, and that record can come
-     * back from the recycler. A record deleted by its own delete command has
-     * lost its secret in DataHandlerHook::processCmdmap_preProcess() already,
-     * unless another row that is not soft-deleted, such as one of its
-     * versions, holds it (#596).
+     * back from the recycler. A record deleted by its own delete command loses
+     * its secret through RecordDeleteCleanup once core has deleted it, unless
+     * another row that is not soft-deleted, such as one of its versions, held
+     * it when the delete started.
      */
     public function isValueHeldByAnyRow(string $table, string $column, string $identifier): bool
     {
@@ -150,6 +150,34 @@ final readonly class TranslationSharedSecretResolver
             ->from($table)
             ->where($queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)));
 
+        $count = $queryBuilder->executeQuery()->fetchOne();
+
+        return !is_numeric($count) || (int) $count > 0;
+    }
+
+    /**
+     * Whether the record exists and is not soft-deleted. A lookup that
+     * returns no count counts as live, so a secret is never deleted on it.
+     */
+    public function isRecordLive(string $table, int $uid): bool
+    {
+        $deleteField  = $this->deleteField($table);
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder
+            ->count('uid')
+            ->from($table)
+            ->where(
+                $queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+            );
+
+        if ($deleteField !== null) {
+            $queryBuilder->andWhere(
+                $queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+            );
+        }
+
+        /** @var mixed $count */
         $count = $queryBuilder->executeQuery()->fetchOne();
 
         return !is_numeric($count) || (int) $count > 0;
@@ -182,10 +210,7 @@ final readonly class TranslationSharedSecretResolver
      */
     private function liveRecordsOtherThan(string $table, int $uid): QueryBuilder
     {
-        /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
-        $tca         = $GLOBALS['TCA'] ?? [];
-        $deleteField = $tca[$table]['ctrl']['delete'] ?? null;
-
+        $deleteField  = $this->deleteField($table);
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
         $queryBuilder
@@ -195,13 +220,25 @@ final readonly class TranslationSharedSecretResolver
                 $queryBuilder->expr()->neq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
             );
 
-        if (is_string($deleteField) && $deleteField !== '') {
+        if ($deleteField !== null) {
             $queryBuilder->andWhere(
                 $queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
             );
         }
 
         return $queryBuilder;
+    }
+
+    /**
+     * The soft-delete column of $table, or null for a table core deletes rows of.
+     */
+    private function deleteField(string $table): ?string
+    {
+        /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
+        $tca         = $GLOBALS['TCA'] ?? [];
+        $deleteField = $tca[$table]['ctrl']['delete'] ?? null;
+
+        return is_string($deleteField) && $deleteField !== '' ? $deleteField : null;
     }
 
     private function hasRow(QueryBuilder $queryBuilder): bool

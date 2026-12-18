@@ -89,6 +89,7 @@ final class FlexFormVaultHook
         private readonly VaultFailureReporter $failureReporter,
         private readonly TranslationSharedSecretResolver $translationSharedSecretResolver,
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
+        private readonly RecordDeleteCleanup $recordDeleteCleanup,
     ) {}
 
     /**
@@ -155,8 +156,13 @@ final class FlexFormVaultHook
     }
 
     /**
-     * Preflight and delete unshared vault references before Core hard-deletes a record.
-     * Soft-delete/recycle keeps the secrets for record restoration.
+     * Preflight the unshared vault references of a record core is about to
+     * hard-delete, and collect them for deletion once core has deleted it.
+     * Core runs its record and page checks only after this hook, so
+     * {@see RecordDeleteCleanup::settle()} deletes them in
+     * DataHandlerHook::processCmdmap_postProcess(). When core refuses the
+     * delete, the record keeps them (#596). Soft-delete/recycle keeps the
+     * secrets for record restoration.
      *
      * @param array<string, mixed> $recordToDelete
      */
@@ -172,9 +178,8 @@ final class FlexFormVaultHook
             return;
         }
 
-        $flexFieldName    = '';
-        $identifier       = null;
-        $deletionsStarted = false;
+        $flexFieldName = '';
+        $identifier    = null;
 
         try {
             if (!$this->tcaSchemaFactory->has($table)) {
@@ -184,9 +189,7 @@ final class FlexFormVaultHook
             $selected = $this->selectDeletableFlexSecrets($table, $id, $recordToDelete, $flexFieldName, $identifier);
 
             foreach ($selected as $identifier => $flexFieldName) {
-                // A delete may persist before a post-persistence event observer throws.
-                $deletionsStarted = true;
-                $this->vaultService->delete($identifier, 'Record deleted');
+                $this->recordDeleteCleanup->collect($dataHandler, $table, $id, $flexFieldName, $identifier, true);
             }
         } catch (Throwable $error) {
             // Core must keep the record even if the reporter or editor log also fails.
@@ -197,7 +200,6 @@ final class FlexFormVaultHook
                 $id,
                 $flexFieldName,
                 $identifier,
-                $deletionsStarted,
                 $dataHandler,
             );
         }
@@ -207,14 +209,14 @@ final class FlexFormVaultHook
      * Preflight the FlexForm vault references of a record that is about to be
      * deleted, without deleting anything.
      *
-     * For {@see DataHandlerHook}, which deletes the plain TCA vault secrets of
-     * a record before core runs its delete and this hook's
-     * {@see processCmdmap_deleteAction()}. Calling this first makes the
+     * For {@see DataHandlerHook}, which preflights the plain TCA vault secrets
+     * of a record before core runs its delete and this hook's
+     * {@see processCmdmap_deleteAction()}. Calling this as well makes the
      * preflight record-wide: a FlexForm reference that would be refused, or
-     * whose vault positions cannot be located, refuses the delete before the
-     * first plain secret is gone. The selection is the one
-     * processCmdmap_deleteAction() deletes from; a soft delete selects
-     * nothing, because FlexForm secrets survive it.
+     * whose vault positions cannot be located, cancels the delete with no
+     * secret of either kind collected. The selection is the one
+     * processCmdmap_deleteAction() collects; a soft delete selects nothing,
+     * because FlexForm secrets survive it.
      *
      * @param array<string, mixed> $record        The complete row; resolving the data structure needs its record-type columns
      * @param string               $flexFieldName Set to the FlexForm column being checked when the preflight fails
@@ -1770,7 +1772,6 @@ final class FlexFormVaultHook
         int $id,
         string $flexFieldName,
         ?string $identifier,
-        bool $deletionsStarted,
         DataHandler $dataHandler,
     ): void {
         $userMessage = $this->failureReporter->report(
@@ -1783,9 +1784,6 @@ final class FlexFormVaultHook
                 'operation'  => 'flexform_delete',
             ],
         );
-        if ($deletionsStarted) {
-            $userMessage .= ' Secrets may already have been deleted and cannot be restored automatically.';
-        }
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(

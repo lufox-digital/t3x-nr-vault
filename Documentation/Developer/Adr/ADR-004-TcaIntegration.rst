@@ -278,9 +278,11 @@ Data flow
    1. DataHandlerHook.processCmdmap_preProcess finds vault fields
    2. Retrieves UUIDs from record
    3. Asserts every field's delete gate BEFORE removing the first secret
-   4. Deletes corresponding vault secrets
-   5. On failure: processCmdmap cancels the record delete, so the record and
-      its surviving secret stay together rather than orphaning either
+   4. On a refused gate: processCmdmap cancels the record delete, so the
+      record and its secret stay together
+   5. Otherwise core runs its own delete checks; processCmdmap_postProcess
+      deletes the secrets only if core deleted the record (#596), and logs a
+      delete that fails then
 
    Record Copy:
    1. DataHandlerHook.processCmdmap_postProcess detects copy

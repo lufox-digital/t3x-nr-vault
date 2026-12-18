@@ -1,0 +1,1 @@
+- Keep the vault secrets of a record whose delete TYPO3 refuses (no permission for the record or its page). Plain TCA and FlexForm vault secrets are now deleted after TYPO3 has deleted the record; a delete failure at that point is logged and no longer keeps the record (#596).

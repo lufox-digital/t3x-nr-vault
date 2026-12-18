@@ -83,10 +83,11 @@ Creating secrets
     clones its secrets under fresh identifiers; if any clone fails, the ones
     already made are deleted and every vault field of the copy is blanked, so
     a copy never quietly shares the original's secrets. Deleting a record
-    checks every vault field's delete permission *before* removing the first
-    secret, and cancels the record delete outright if the cleanup fails —
-    the vault will not give a deleted secret back, so the record is kept
-    rather than orphaning a secret.
+    checks every vault field's delete permission first and cancels the
+    record delete outright if any is refused — the vault will not give a
+    deleted secret back, so the record is kept rather than orphaning a
+    secret. The secrets are deleted only after TYPO3 has deleted the record,
+    so a delete TYPO3 refuses keeps both.
 
 .. _usage-record-operations-refused:
 

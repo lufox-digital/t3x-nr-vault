@@ -132,6 +132,7 @@ final class DataHandlerHook
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly WorkspaceDiscardCleanup $workspaceDiscardCleanup,
+        private readonly RecordDeleteCleanup $recordDeleteCleanup,
     ) {}
 
     /**
@@ -343,7 +344,7 @@ final class DataHandlerHook
 
     /**
      * Called before every command.
-     * Removes the vault secrets of a deleted record, and keeps the live
+     * Checks the vault secrets of a record to be deleted, and keeps the live
      * secrets of a record whose workspace version is published.
      *
      * @param bool|array<string, mixed> $pasteUpdate TYPO3 core defaults this to `false`
@@ -456,10 +457,10 @@ final class DataHandlerHook
             return;
         }
 
-        // FlexFormVaultHook deletes the record's FlexForm references later,
-        // while core runs the delete. Preflight them now, before the first
-        // plain secret goes: a FlexForm reference refused there would keep the
-        // record after its plain secrets were already deleted.
+        // FlexFormVaultHook checks the record's FlexForm references again
+        // while core runs the delete. Preflight them now as well, so a refused
+        // or unlocatable FlexForm reference cancels the delete here, as a
+        // refused plain secret does.
         $flexFieldName  = '';
         $flexIdentifier = null;
 
@@ -479,35 +480,12 @@ final class DataHandlerHook
             return;
         }
 
-        $deletedCount = 0;
+        // Core runs its own delete checks (record and page permissions) only
+        // after this hook, and may still keep the record. The secrets are
+        // deleted in processCmdmap_postProcess(), once the record is gone
+        // (#596).
         foreach ($identifiers as $fieldName => $vaultIdentifier) {
-            try {
-                $this->vaultService->delete($vaultIdentifier, 'Record deleted');
-                ++$deletedCount;
-            } catch (SecretNotFoundException) {
-                // Idempotent: the goal state — no secret under this identifier
-                // — already holds, so a dangling reference must not make the
-                // record undeletable forever.
-                continue;
-            } catch (Throwable $e) {
-                // The preflight passed, so this is a failure the gates cannot
-                // predict (audit write, vault outage, revoked in between).
-                // Stop the loop: every further delete would enlarge the
-                // unrecoverable damage while the record is preserved anyway.
-                $this->cancelRecordDeletion(
-                    $table,
-                    $uid,
-                    $fieldName,
-                    $vaultIdentifier,
-                    $e,
-                    $dataHandler,
-                    $deletedCount === 0
-                        ? self::NOTHING_DELETED_NOTICE
-                        : $deletedCount . ' secret(s) of preceding fields were already deleted and cannot be restored.',
-                );
-
-                return;
-            }
+            $this->recordDeleteCleanup->collect($dataHandler, $table, $uid, $fieldName, $vaultIdentifier, false);
         }
     }
 
@@ -528,7 +506,7 @@ final class DataHandlerHook
     }
 
     /**
-     * Cancels a record delete whose vault-secret cleanup failed in
+     * Cancels a record delete whose vault-secret preflight failed in
      * processCmdmap_preProcess(). Setting $commandIsProcessed = true makes
      * core skip its own deleteAction() (DataHandler runs this hook before the
      * command switch), so the record survives together with its secret.
@@ -586,6 +564,7 @@ final class DataHandlerHook
         try {
             $this->settleKeptLiveSecrets($dataHandler);
             $this->workspaceDiscardCleanup->settle($dataHandler);
+            $this->recordDeleteCleanup->settle($dataHandler);
 
             if (!$isDuplication) {
                 return;
@@ -644,6 +623,7 @@ final class DataHandlerHook
     public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $this->workspaceDiscardCleanup->reset($dataHandler);
+        $this->recordDeleteCleanup->reset($dataHandler);
 
         $handlerId = spl_object_id($dataHandler);
         unset(

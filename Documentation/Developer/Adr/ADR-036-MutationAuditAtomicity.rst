@@ -185,7 +185,7 @@ An auditor should read them as the boundary of the claim.
 
 L1 — multi-field record copy and delete are preflight plus best-effort
    A record spanning several vault fields is **not** covered by this ADR's all-or-nothing rule.
-   A delete asserts every field's delete gate before removing the first secret and a copy that cannot clone every secret deletes the ones it made and blanks every vault field, but a failure the preflight cannot predict leaves the already-deleted secrets unrestorable.
+   A delete asserts every field's delete gate before removing the first secret and a copy that cannot clone every secret deletes the ones it made and blanks every vault field, but a failure the preflight cannot predict comes after core has deleted the record and leaves that secret without its record.
    The residuals are enumerated in :ref:`tca-record-operations` and declared in :ref:`auditor-control-mapping-access`; they are not restated here.
 
 L2 — compensation is not a transaction
