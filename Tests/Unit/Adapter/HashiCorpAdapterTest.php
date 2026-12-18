@@ -870,6 +870,30 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aValuelessStoreOfARowThatWasOvertakenIsRefusedBeforeTheKeyIsTouched(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $row   = $this->rows['api_key'];
+        $stale = new Secret(identifier: 'api_key', uid: $row->getUid(), revision: $row->getRevision())
+            ->withExternalStorage('hashicorp', (string) $row->getExternalReference());
+        $before = $this->vault;
+
+        // Another writer changed the row after the caller read it.
+        $this->rows['api_key'] = $row->withRevision($row->getRevision() + 1);
+
+        try {
+            $adapter->store($stale);
+            self::fail('A store that was overtaken must be refused');
+        } catch (ConcurrentModificationException) {
+            // expected
+        }
+
+        self::assertEquals($before, $this->vault, 'the refused write did not touch the key in Vault');
+    }
+
+    #[Test]
     public function aFailedRestoreOfAWriteIsReportedWithoutASecret(): void
     {
         $adapter = $this->adapter();

@@ -1072,6 +1072,30 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aValuelessStoreOfARowThatWasOvertakenIsRefusedBeforeTheSecretIsTouched(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $row   = $this->rows['api_key'];
+        $stale = new Secret(identifier: 'api_key', uid: $row->getUid(), revision: $row->getRevision())
+            ->withExternalStorage('aws', (string) $row->getExternalReference());
+        $before = $this->aws;
+
+        // Another writer changed the row after the caller read it.
+        $this->rows['api_key'] = $row->withRevision($row->getRevision() + 1);
+
+        try {
+            $adapter->store($stale);
+            self::fail('A store that was overtaken must be refused');
+        } catch (ConcurrentModificationException) {
+            // expected
+        }
+
+        self::assertEquals($before, $this->aws, 'the refused write did not touch the secret in AWS');
+    }
+
+    #[Test]
     public function theValuelessCompensationOfACompletionDestroysASecretItCreated(): void
     {
         $adapter               = $this->adapter();

@@ -52,7 +52,7 @@ interface VaultServiceInterface
      *
      * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
      * @throws EncryptionException             If encryption fails
-     * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it (nothing was written)
+     * @throws ConcurrentModificationException If the secret was changed or disabled by another write after this one read it, and again after the single repeat with a fresh read (nothing was written)
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -173,7 +173,7 @@ interface VaultServiceInterface
      * @throws SecretNotFoundException         If secret doesn't exist
      * @throws AccessDeniedException           If current user lacks permission
      * @throws EncryptionException             If encryption fails
-     * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it (nothing was written)
+     * @throws ConcurrentModificationException If another write changed or disabled the secret after this one read it, and again after the single repeat with a fresh read (nothing was written)
      */
     public function rotate(string $identifier, #[SensitiveParameter] string $newSecret, string $reason = ''): void;
 

@@ -15,6 +15,17 @@ use Netresearch\NrVault\Domain\Model\Secret;
 
 /**
  * Interface for vault storage adapters.
+ *
+ * Revision contract (#576): the secret row carries a `revision`. {@see store()}
+ * of an existing secret writes only if the row still has the revision of the
+ * entity handed in, advances it by one, returns the entity at the advanced
+ * revision and throws
+ * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
+ * the row has another revision. {@see delete()} and {@see setHidden()} advance
+ * it by one without comparing. An adapter that can report the current revision
+ * implements {@see RevisionAwareAdapterInterface}, so the service restores at
+ * the revision the row really has after a failed audit entry; without it the
+ * service assumes one step.
  */
 #[ExtensionPoint]
 interface VaultAdapterInterface
@@ -34,7 +45,7 @@ interface VaultAdapterInterface
     /**
      * Store a secret. Returns the persisted instance; on INSERT this
      * carries the newly-assigned UID (the input has uid=null), on
-     * UPDATE the original is returned unchanged. Callers that dispatch
+     * UPDATE it is the entity at the advanced revision. Callers that dispatch
      * events about the just-stored secret MUST use the return value so
      * downstream consumers see the populated UID.
      *

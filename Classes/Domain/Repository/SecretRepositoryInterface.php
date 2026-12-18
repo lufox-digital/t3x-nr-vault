@@ -14,6 +14,17 @@ use Netresearch\NrVault\Domain\Model\Secret;
 
 /**
  * Interface for secret repository operations.
+ *
+ * Revision contract (#576): every row has a `revision` that counts its writes.
+ * {@see save()} of an existing row writes it only if the row still has the
+ * revision of the entity handed in, advances it by exactly one, returns the
+ * entity with the advanced revision, and throws
+ * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
+ * the row has another revision. {@see delete()}, {@see setHidden()} and
+ * {@see setMetadata()} advance it by one without comparing. Reading the
+ * counters does not touch it. {@see findRevisionByUid()} reports it, also for a
+ * soft-deleted row. A repository that advances by more than one still works:
+ * the service reads the revision back after a write.
  */
 interface SecretRepositoryInterface
 {
@@ -66,7 +77,7 @@ interface SecretRepositoryInterface
     /**
      * Persist the Secret. Returns the (possibly new) Secret instance.
      * On INSERT, the returned instance carries the freshly-assigned
-     * UID; on UPDATE, the original is returned unchanged. Callers must
+     * UID; on UPDATE, it is the entity at the advanced revision. Callers must
      * use the return value if they need the populated UID — the input
      * is readonly and cannot be mutated in place.
      *

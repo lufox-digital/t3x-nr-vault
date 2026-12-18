@@ -54,7 +54,7 @@ use function is_string;
  * compensate an unsuccessful registry write as described in ADR-054.
  * A delete removes the AWS secret first so it can be repeated.
  */
-final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'aws';
 
@@ -232,6 +232,11 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         }
     }
 
+    public function currentRevision(int $uid): ?int
+    {
+        return $this->registry->currentRevision($uid);
+    }
+
     public function exists(string $identifier): bool
     {
         return $this->registry->exists($identifier);
@@ -393,6 +398,9 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         $previous = null;
         $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+        // Before the secret is touched: a write that was overtaken is refused
+        // without having changed anything in AWS.
+        $this->assertRowNotOvertaken($secret);
         // This is also the compensation of a failed audit write on the
         // FormEngine completion path. A store recorded in this request is
         // taken back exactly: a secret it created is destroyed, one it

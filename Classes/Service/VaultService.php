@@ -13,6 +13,7 @@ use DateTimeInterface;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Adapter\RevisionAwareAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogService;
@@ -34,6 +35,7 @@ use Netresearch\NrVault\Event\SecretRotatedEvent;
 use Netresearch\NrVault\Event\SecretUpdatedEvent;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
@@ -84,10 +86,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         array $options = [],
     ): void {
         try {
-            $this->mutate(
-                function () use ($identifier, $secret, $options): void {
-                    $this->doStore($identifier, $secret, $options);
-                },
+            $this->repeatOnceIfOvertaken(
+                fn () => $this->mutate(
+                    function () use ($identifier, $secret, $options): void {
+                        $this->doStore($identifier, $secret, $options);
+                    },
+                ),
             );
         } finally {
             sodium_memzero($secret);
@@ -184,10 +188,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         string $reason = '',
     ): void {
         try {
-            $this->mutate(
-                function () use ($identifier, $newSecret, $reason): void {
-                    $this->doRotate($identifier, $newSecret, $reason);
-                },
+            $this->repeatOnceIfOvertaken(
+                fn () => $this->mutate(
+                    function () use ($identifier, $newSecret, $reason): void {
+                        $this->doRotate($identifier, $newSecret, $reason);
+                    },
+                ),
             );
         } finally {
             sodium_memzero($newSecret);
@@ -1061,6 +1067,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                     !$isCreation || !$existing instanceof Secret || isset($options['groups']),
                 );
 
+            // What the compensation below restores at: the revision the row has
+            // now, not the one the repository was meant to produce.
+            $revisionAfterStore = $existing instanceof Secret
+                ? $this->revisionLeftBy($secretEntity->getUid(), $secretEntity->getRevision())
+                : 0;
+
             // The stock local path is transactional. Compensation below is
             // retained only for legacy constructions and custom backends.
             try {
@@ -1076,12 +1088,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($existing, $identifier, $secretEntity): void {
+                    function () use ($existing, $identifier, $revisionAfterStore): void {
                         if ($existing instanceof Secret) {
                             // Update: restore the prior encrypted envelope/version.
-                            // The row is at the revision this store wrote; a
+                            // The row is at the revision this store left; a
                             // write that came after it is not overwritten.
-                            $this->adapter->store($existing->withRevision($secretEntity->getRevision()));
+                            $this->adapter->store($existing->withRevision($revisionAfterStore));
                             if ($this->adapter instanceof CreateCompensatingAdapterInterface) {
                                 $this->adapter->releaseStore($identifier);
                             }
@@ -1125,6 +1137,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         // Delete
         $this->adapter->delete($identifier);
+        $revisionAfterDelete = $this->revisionLeftBy($secret->getUid(), $secret->getRevision() + 1);
 
         // The coordinated stock path rolls back its transaction on failure.
         // Legacy/custom constructions retain their compensating recovery.
@@ -1140,10 +1153,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         } catch (AuditWriteException $auditException) {
             $this->compensateAuditFailure(
                 $identifier,
-                function () use ($secret): void {
-                    // The delete advanced the revision once. If somebody
+                function () use ($secret, $revisionAfterDelete): void {
+                    // The row is at the revision the delete left. If somebody
                     // wrote since, the row refuses the restore.
-                    $this->adapter->store($secret->withRevision($secret->getRevision() + 1));
+                    $this->adapter->store($secret->withRevision($revisionAfterDelete));
                 },
                 $auditException,
             );
@@ -1216,6 +1229,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // and the rotated event need.
             $secret = $this->adapter->store($secret);
 
+            $revisionAfterRotation = $this->revisionLeftBy($secret->getUid(), $secret->getRevision());
+
             // The coordinated stock path rolls back its transaction on failure.
             // Legacy/custom constructions retain their compensating recovery.
             try {
@@ -1231,9 +1246,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($previousSecret, $secret): void {
-                        // The row is at the revision the rotation wrote.
-                        $this->adapter->store($previousSecret->withRevision($secret->getRevision()));
+                    function () use ($previousSecret, $revisionAfterRotation): void {
+                        // The row is at the revision the rotation left.
+                        $this->adapter->store($previousSecret->withRevision($revisionAfterRotation));
                     },
                     $auditException,
                 );
@@ -1374,6 +1389,46 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
 
         $mutation();
+    }
+
+    /**
+     * The revision a write left on the row, for the compensation of its audit
+     * entry. Read back from the adapter that can say it; the revision the
+     * contract names otherwise, also when the read fails: the write has to be
+     * audited either way. Not read inside the stock mutation transaction, which
+     * rolls back as a whole and compensates nothing.
+     */
+    private function revisionLeftBy(?int $uid, int $contractRevision): int
+    {
+        if ($uid === null
+            || !$this->adapter instanceof RevisionAwareAdapterInterface
+            || $this->mutationTransaction?->isActive() === true
+        ) {
+            return $contractRevision;
+        }
+
+        try {
+            return $this->adapter->currentRevision($uid) ?? $contractRevision;
+        } catch (Throwable) {
+            return $contractRevision;
+        }
+    }
+
+    /**
+     * A write that sets a value and depends on nothing it read (store(),
+     * rotate()) is repeated once in a new mutation, with a fresh read, when
+     * another write changed the row in between. A second loss is thrown.
+     */
+    /**
+     * @param callable():void $write
+     */
+    private function repeatOnceIfOvertaken(callable $write): void
+    {
+        try {
+            $write();
+        } catch (ConcurrentModificationException) {
+            $write();
+        }
     }
 
     private function dispatchMutationEvent(object $event): void

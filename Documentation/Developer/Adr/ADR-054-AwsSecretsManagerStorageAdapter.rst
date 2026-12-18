@@ -80,7 +80,9 @@ Same as ADR-053
     included, so the take-back of a delete whose audit entry failed is not
     refused), so a store that was overtaken
     earlier is refused without writing over the winner; a write landing between
-    that comparison and the AWS write is not detected. A failed first
+    that comparison and the AWS write is not detected. A write that only
+    restores a row without a value compares first, before the secret is touched.
+    A failed first
     insert removes the AWS secret it just created, unless a row for the
     identifier exists by now. A failed row update moves ``AWSCURRENT`` back to
     the version it replaced when the store implements

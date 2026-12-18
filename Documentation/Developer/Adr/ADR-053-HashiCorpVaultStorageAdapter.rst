@@ -70,20 +70,35 @@ envelope to Vault.
     update checks the row's ``revision`` column (#576): the row is updated only
     if it still has the revision the writer read. A store, rotation, disable,
     metadata change and delete through :php:`VaultService` advance it, and so
-    does a backend form edit (DataHandler, :php:`SecretTcaHook`): the hook puts
-    the next revision into DataHandler's own ``UPDATE``, also when only the
-    group relations changed. Three writes do not advance it and are known
+    does a backend form edit (DataHandler, :php:`SecretTcaHook`): the hook opens
+    a transaction and runs ``UPDATE ... SET revision = revision + 1`` before
+    DataHandler writes, which locks the row; DataHandler's own ``UPDATE`` runs
+    in that transaction and the hook commits it afterwards. A store that
+    commits in between waits for the lock or finds the revision moved, and the
+    advance is relative, so two writers never leave the row at the same
+    revision. It runs also when only the group relations changed; DataHandler
+    writes those relation rows later, outside the transaction, and an edit of
+    only them does not write an audit entry. The blocking on MariaDB and
+    PostgreSQL is inferred from their row locks and not measured; SQLite is
+    covered by a functional test. Three writes do not advance it and are known
     exceptions: the revert of a failed form edit (:php:`SecretTcaHook` restoring
     the previous columns), the read counter, and the demo seed command. A store
     that was overtaken by another store, rotation, disable
     or delete is refused with a :php:`ConcurrentModificationException` before it
-    reaches Vault, and the caller reads the secret again. Without a transaction
+    reaches Vault. :php:`VaultService::store()` and ``rotate()`` set a value and
+    depend on nothing they read, so they read the secret again and repeat the
+    write once; a second refusal is thrown to the caller. A compensation restores
+    the row at the revision the adapter reports after the write
+    (:php:`RevisionAwareAdapterInterface`), not at the revision the service
+    computed, so a repository that advances by more than one step still works. Without a transaction
     this adapter controls (a custom repository, split connections, a transaction
     the caller owns), Vault is written first and taken back when the row write
     fails or is refused. The revision is compared again immediately before that
     Vault write, by uid and with a soft-deleted row included, so the take-back of
     a delete whose audit entry failed is not refused. A store that was overtaken
-    earlier is refused without writing over the winner; a write landing between that comparison and the
+    earlier is refused without writing over the winner. The comparison also runs
+    first when the write only restores a row without a value, before the key is
+    touched. A write landing between that comparison and the
     Vault write is not detected, and the take-back, a check-and-set against the
     version this call wrote, leaves the key alone if somebody wrote since. On delete, Vault is
     emptied first, then the row, so a half-finished delete can be repeated. KV

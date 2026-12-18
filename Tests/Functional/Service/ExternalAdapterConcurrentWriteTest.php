@@ -27,6 +27,7 @@ use Netresearch\NrVault\Storage\InstallationMarker;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\DelegatingSecretRepository;
 use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
+use Netresearch\NrVault\Tests\Functional\Fixtures\RevisionProbeHook;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\NullLogger;
@@ -57,69 +58,112 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     protected array $extensionConfiguration = ['auditHmacEpoch' => 1];
 
     #[Test]
-    public function aStoreThatReadItsSecretBeforeAnotherStoreCommittedIsRefusedAndWritesNothingExternal(): void
+    public function aStoreThatReadItsSecretBeforeAnotherStoreCommittedIsRepeatedOnceOnTheCurrentState(): void
     {
         $identifier = 'concurrent_store';
         $this->seed($identifier);
         $other = $this->service('B');
 
-        $loser   = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value', ['description' => 'written by B']));
-        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        $loser = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value', ['description' => 'written by B']));
+        $loser->store($identifier, 'a-value');
 
-        self::assertNotNull($failure, 'A store that was overtaken must be refused, not silently applied');
-        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
-        self::assertSame('written by B', $this->row($identifier)->getDescription(), 'the description of the winner is kept');
-        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
-        self::assertSame([], $this->changesBy('A'), 'the loser changed nothing in the external store');
+        self::assertSame('written by B', $this->row($identifier)->getDescription(), 'what the winner changed besides the value is kept');
+        self::assertSame('a-value', $this->service('C')->retrieve($identifier), 'the repeated store sets its value');
     }
 
     #[Test]
-    public function aRotationThatReadItsSecretBeforeAnotherRotationCommittedIsRefused(): void
+    public function aStoreThatLosesTwiceIsRefusedAndWritesNothingExternal(): void
+    {
+        $identifier = 'concurrent_store_twice';
+        $this->seed($identifier);
+        $other = $this->service('B');
+        $round = 0;
+
+        $loser = $this->service('L1', afterFirstRead: static function () use ($other, $identifier, &$round): void {
+            $other->store($identifier, 'b-value-' . ++$round, ['description' => 'written by B']);
+        }, times: 2);
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A second loss is not hidden');
+        self::assertSame('written by B', $this->row($identifier)->getDescription());
+        self::assertSame('b-value-2', $this->service('C')->retrieve($identifier));
+        self::assertSame([], $this->changesBy('L1'), 'the loser changed nothing in the external store');
+    }
+
+    #[Test]
+    public function aRotationThatReadItsSecretBeforeAnotherRotationCommittedIsRepeatedOnce(): void
     {
         $identifier = 'concurrent_rotate';
         $this->seed($identifier);
         $other = $this->service('B');
 
-        $loser   = $this->service('A', afterFirstRead: static fn () => $other->rotate($identifier, 'b-value'));
-        $failure = $this->thrownBy(static fn () => $loser->rotate($identifier, 'a-value'));
+        $loser = $this->service('A', afterFirstRead: static fn () => $other->rotate($identifier, 'b-value'));
+        $loser->rotate($identifier, 'a-value');
 
-        self::assertNotNull($failure, 'A rotation that was overtaken must be refused');
-        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
-        self::assertSame(2, $this->row($identifier)->getVersion(), 'one rotation took the version, the other did not repeat it');
-        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
-        self::assertSame([], $this->changesBy('A'));
+        self::assertSame(3, $this->row($identifier)->getVersion(), 'both rotations took a version');
+        self::assertSame('a-value', $this->service('C')->retrieve($identifier));
     }
 
     #[Test]
-    public function aStoreThatReadItsSecretBeforeItWasDeletedDoesNotBringTheSecretBack(): void
+    public function aRotationThatLosesTwiceIsRefused(): void
+    {
+        $identifier = 'concurrent_rotate_twice';
+        $this->seed($identifier);
+        $other = $this->service('B');
+        $round = 0;
+
+        $loser = $this->service('L2', afterFirstRead: static function () use ($other, $identifier, &$round): void {
+            $other->rotate($identifier, 'b-value-' . ++$round);
+        }, times: 2);
+        $failure = $this->thrownBy(static fn () => $loser->rotate($identifier, 'a-value'));
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertSame(3, $this->row($identifier)->getVersion(), 'the two winners took the versions');
+        self::assertSame('b-value-2', $this->service('C')->retrieve($identifier));
+        self::assertSame([], $this->changesBy('L2'));
+    }
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeItWasDeletedCreatesItAgainOnTheCurrentState(): void
     {
         $identifier = 'concurrent_delete';
         $this->seed($identifier);
         $other = $this->service('B');
 
-        $loser   = $this->service('A', afterFirstRead: static fn () => $other->delete($identifier));
-        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        $loser = $this->service('A', afterFirstRead: static fn () => $other->delete($identifier));
+        $loser->store($identifier, 'a-value');
 
-        self::assertNotNull($failure, 'A store that was overtaken by a delete must be refused');
-        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
-        self::assertFalse($this->service('C')->exists($identifier), 'the delete holds');
-        self::assertSame([], $this->changesBy('A'));
+        self::assertSame('a-value', $this->service('C')->retrieve($identifier), 'a store sets the value of a secret that is gone, as it would have after the delete');
     }
 
     #[Test]
-    public function aStoreThatReadItsSecretBeforeItWasDisabledIsRefused(): void
+    public function aStoreThatReadItsSecretBeforeItWasDisabledKeepsItDisabled(): void
     {
         $identifier = 'concurrent_disable';
         $this->seed($identifier);
         $other = $this->service('B');
 
-        $loser   = $this->service('A', afterFirstRead: static fn () => $other->setEnabled($identifier, false));
+        $loser = $this->service('A', afterFirstRead: static fn () => $other->setEnabled($identifier, false));
+        $loser->store($identifier, 'a-value');
+
+        self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
+    }
+
+    #[Test]
+    public function aStoreThatLosesTwiceToAvailabilityChangesIsRefused(): void
+    {
+        $identifier = 'concurrent_disable_twice';
+        $this->seed($identifier);
+        $other = $this->service('B');
+        $round = 0;
+
+        $loser = $this->service('L3', afterFirstRead: static function () use ($other, $identifier, &$round): void {
+            $other->setEnabled($identifier, ++$round % 2 === 0);
+        }, times: 2);
         $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
 
-        self::assertNotNull($failure, 'A store that was overtaken by an availability change must be refused');
         self::assertInstanceOf(ConcurrentModificationException::class, $failure);
-        self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
-        self::assertSame([], $this->changesBy('A'));
+        self::assertSame([], $this->changesBy('L3'));
     }
 
     #[Test]
@@ -164,7 +208,7 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
-    public function aStoreThatReadItsSecretBeforeAFormEditThatOnlyReplacedAGroupIsRefused(): void
+    public function aStoreThatReadItsSecretBeforeAFormEditThatOnlyReplacedAGroupKeepsTheGroup(): void
     {
         $identifier = 'concurrent_group_edit';
         $this->seed($identifier);
@@ -185,17 +229,16 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         $revisionBefore = $this->row($identifier)->getRevision();
 
         // The group count stays 1, so the column DataHandler writes does not change.
-        $loser   = $this->service('A', afterFirstRead: static fn () => $edit('92'));
-        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        $loser = $this->service('A', afterFirstRead: static fn () => $edit('92'));
+        $loser->store($identifier, 'a-value');
 
-        self::assertSame([92], $this->row($identifier)->getAllowedGroups(), 'the group was replaced');
+        self::assertSame([92], $this->row($identifier)->getAllowedGroups(), 'the group the edit set is kept');
         self::assertGreaterThan($revisionBefore, $this->row($identifier)->getRevision(), 'the group change advanced the revision');
-        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A store that was overtaken by a group change must be refused');
-        self::assertSame([], $this->changesBy('A'));
+        self::assertSame('a-value', $this->service('C')->retrieve($identifier), 'the repeated store sets its value');
     }
 
     #[Test]
-    public function aStoreThatReadItsSecretBeforeABackendFormEditIsRefusedAndTheEditStays(): void
+    public function aStoreThatReadItsSecretBeforeABackendFormEditIsRepeatedAndTheEditStays(): void
     {
         $identifier = 'concurrent_form_edit';
         $this->seed($identifier);
@@ -209,28 +252,32 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
             $dataHandler->process_datamap();
         };
 
-        $loser   = $this->service('A', afterFirstRead: $edit);
-        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        $loser = $this->service('A', afterFirstRead: $edit);
+        $loser->store($identifier, 'a-value');
 
-        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A store that was overtaken by a form edit must be refused');
-        self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
-        self::assertSame([], $this->changesBy('A'));
+        self::assertTrue($this->row($identifier)->isHidden(), 'the edit stays');
     }
 
     #[Test]
-    public function aRefusedWriteCanBeRepeatedOnTheCurrentState(): void
+    public function aStoreThatLosesTwiceToBackendFormEditsIsRefused(): void
     {
-        $identifier = 'concurrent_retry';
+        $identifier = 'concurrent_form_edit_twice';
         $this->seed($identifier);
-        $other = $this->service('B');
+        $uid   = (int) $this->row($identifier)->getUid();
+        $round = 0;
 
-        $loser = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value'));
-        $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        $edit = static function () use ($uid, &$round): void {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start(['tx_nrvault_secret' => [$uid => ['description' => 'edit ' . ++$round]]], []);
+            $dataHandler->process_datamap();
+        };
 
-        $this->service('A')->store($identifier, 'a-value');
+        $loser   = $this->service('L4', afterFirstRead: $edit, times: 2);
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
 
-        self::assertSame('a-value', $this->service('C')->retrieve($identifier));
-        self::assertSame(1, $this->row($identifier)->getVersion());
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertSame('edit 2', $this->row($identifier)->getDescription(), 'the edit stays');
+        self::assertSame([], $this->changesBy('L4'));
     }
 
     #[Test]
@@ -248,6 +295,76 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
 
         $this->service('A')->store($identifier, 'v1');
         self::assertSame('v1', $this->service('C')->retrieve($identifier), 'the compensated secret accepts the next write');
+    }
+
+    #[Test]
+    public function aDeleteWhoseAuditEntryFailsIsTakenBackOnARepositoryThatAdvancesTheRevisionByMoreThanOne(): void
+    {
+        $identifier = 'wide_delete';
+        $this->seed($identifier);
+        $service = $this->service('X1', customRepository: true, extraAdvance: 3);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->delete($identifier));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertTrue($this->service('C')->exists($identifier), 'the secret is back');
+        self::assertSame('v0', $this->service('C')->retrieve($identifier), 'the key is back');
+    }
+
+    #[Test]
+    public function aRotationWhoseAuditEntryFailsIsTakenBackOnARepositoryThatAdvancesTheRevisionByMoreThanOne(): void
+    {
+        $identifier = 'wide_rotate';
+        $this->seed($identifier);
+        $service = $this->service('X2', customRepository: true, extraAdvance: 3);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->rotate($identifier, 'rotated'));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame(1, $this->row($identifier)->getVersion());
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    #[Test]
+    public function aStoreWhoseAuditEntryFailsIsTakenBackOnARepositoryThatAdvancesTheRevisionByMoreThanOne(): void
+    {
+        $identifier = 'wide_store';
+        $this->seed($identifier);
+        $service = $this->service('X3', customRepository: true, extraAdvance: 3);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->store($identifier, 'new-value'));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    #[Test]
+    public function aBackendFormEditAdvancesTheRevisionInATransactionBeforeDataHandlerWrites(): void
+    {
+        $identifier = 'form_edit_transaction';
+        $this->seed($identifier);
+        $uid        = (int) $this->row($identifier)->getUid();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $before     = $this->row($identifier)->getRevision();
+        $level      = $connection->getTransactionNestingLevel();
+
+        RevisionProbeHook::$seen = [];
+        /** @phpstan-ignore offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible */
+        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][] = RevisionProbeHook::class;
+        GeneralUtility::addInstance(RevisionProbeHook::class, new RevisionProbeHook($this->get(ConnectionPool::class)));
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tx_nrvault_secret' => [$uid => ['description' => 'edited in the form']]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame(
+            [['level' => $level + 1, 'revision' => $before + 1]],
+            RevisionProbeHook::$seen,
+            'when DataHandler is about to write, the revision is advanced in a transaction that holds the row',
+        );
+        self::assertSame($level, $connection->getTransactionNestingLevel(), 'the save ends the transaction');
+        self::assertSame('edited in the form', $this->row($identifier)->getDescription());
+        self::assertSame($before + 1, $this->row($identifier)->getRevision(), 'advanced exactly once');
     }
 
     #[Test]
@@ -287,25 +404,26 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
      * A vault service on the external adapter, as another PHP process would
      * have it: the same database, the same KV file, a journal of its own.
      *
-     * @param (Closure():void)|null $afterFirstRead   runs once, after the first read of the KV store
+     * @param (Closure():void)|null $afterFirstRead   runs after the first read of the KV store, $times times in all
+     * @param int                   $extraAdvance     makes the custom repository advance the revision that many steps more after a save and a delete
      * @param bool                  $customRepository wraps the repository, so the adapter writes Vault first and the row second
      */
-    private function service(string $writer, ?Closure $afterFirstRead = null, bool $customRepository = false): VaultService
+    private function service(string $writer, ?Closure $afterFirstRead = null, bool $customRepository = false, int $times = 1, int $extraAdvance = 0): VaultService
     {
         $hook = null;
         if ($afterFirstRead instanceof Closure) {
-            $hook = static function () use (&$afterFirstRead): void {
-                $run = $afterFirstRead;
-                // Once: the writer under test reads again, and the other writer reads inside its own operation.
-                $afterFirstRead = null;
-                if ($run instanceof Closure) {
-                    $run();
+            // A store or rotation reads the KV store twice per attempt, so the
+            // other writer commits after the first read of each of the first $times attempts.
+            $reads = 0;
+            $hook  = static function () use (&$reads, $afterFirstRead, $times): void {
+                if ($reads++ % 2 === 0 && intdiv($reads - 1, 2) < $times) {
+                    $afterFirstRead();
                 }
             };
         }
 
         $registry = $customRepository
-            ? new LocalEncryptionAdapter(new DelegatingSecretRepository($this->get(SecretRepositoryInterface::class)))
+            ? new LocalEncryptionAdapter(new DelegatingSecretRepository($this->get(SecretRepositoryInterface::class), $this->get(ConnectionPool::class), $extraAdvance))
             : $this->get(LocalEncryptionAdapter::class);
         $adapter = new HashiCorpAdapter(
             $registry,

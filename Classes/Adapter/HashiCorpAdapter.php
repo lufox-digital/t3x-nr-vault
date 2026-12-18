@@ -57,7 +57,7 @@ use function is_int;
  * Vault write back. Delete order is the reverse of what would be convenient:
  * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -108,6 +108,9 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             $previous = null;
             if ($boundToVault) {
                 $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+                // Before the key is touched: a write that was overtaken is
+                // refused without having changed anything in Vault.
+                $this->assertRowNotOvertaken($secret);
                 // This is also the compensation of a failed audit write on the
                 // FormEngine completion path. A store recorded in this request is
                 // taken back exactly: a key it created is destroyed, one it took
@@ -295,6 +298,11 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
 
             throw $e;
         }
+    }
+
+    public function currentRevision(int $uid): ?int
+    {
+        return $this->registry->currentRevision($uid);
     }
 
     public function exists(string $identifier): bool

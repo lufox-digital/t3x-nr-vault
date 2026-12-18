@@ -12,17 +12,24 @@ namespace Netresearch\NrVault\Tests\Functional\Fixtures;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 
 /**
  * A repository that is not the stock one, so the registry reports no
  * standalone write connection and the external adapters take the path for
  * custom repositories, split connections and caller-owned transactions
  * (external store first, row second). Every call goes to the real repository.
+ *
+ * With $extraAdvance it also behaves like a repository that advances the
+ * revision by more than the one step the stock repository takes: after every
+ * save of an existing row and every delete it advances the row that many more.
  */
 final readonly class DelegatingSecretRepository implements SecretRepositoryInterface
 {
     public function __construct(
         private SecretRepositoryInterface $inner,
+        private ?ConnectionPool $connectionPool = null,
+        private int $extraAdvance = 0,
     ) {}
 
     public function findByIdentifier(string $identifier): ?Secret
@@ -57,7 +64,12 @@ final readonly class DelegatingSecretRepository implements SecretRepositoryInter
 
     public function save(Secret $secret, bool $persistGroupRelations = true): Secret
     {
-        return $this->inner->save($secret, $persistGroupRelations);
+        $saved = $this->inner->save($secret, $persistGroupRelations);
+        if ($secret->getUid() !== null) {
+            $this->advanceFurther($secret->getUid());
+        }
+
+        return $saved;
     }
 
     public function setHidden(int $uid, bool $hidden): void
@@ -73,6 +85,7 @@ final readonly class DelegatingSecretRepository implements SecretRepositoryInter
     public function delete(Secret $secret): void
     {
         $this->inner->delete($secret);
+        $this->advanceFurther($secret->getUid());
     }
 
     public function findIdentifiers(?SecretFilters $filters = null): array
@@ -113,5 +126,17 @@ final readonly class DelegatingSecretRepository implements SecretRepositoryInter
     public function incrementReadCount(int $uid): void
     {
         $this->inner->incrementReadCount($uid);
+    }
+
+    private function advanceFurther(?int $uid): void
+    {
+        if ($uid === null || $this->extraAdvance === 0 || !$this->connectionPool instanceof ConnectionPool) {
+            return;
+        }
+
+        $this->connectionPool->getConnectionForTable('tx_nrvault_secret')->executeStatement(
+            'UPDATE tx_nrvault_secret SET revision = revision + ? WHERE uid = ?',
+            [$this->extraAdvance, $uid],
+        );
     }
 }
