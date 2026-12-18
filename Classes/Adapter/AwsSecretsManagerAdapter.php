@@ -54,7 +54,7 @@ use function is_string;
  * compensate an unsuccessful registry write as described in ADR-054.
  * A delete removes the AWS secret first so it can be repeated.
  */
-final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareAdapterInterface, VaultAdapterInterface
+final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'aws';
 
@@ -230,11 +230,6 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
                 ['secret' => $identifier],
             );
         }
-    }
-
-    public function currentRevision(int $uid): ?int
-    {
-        return $this->registry->currentRevision($uid);
     }
 
     public function exists(string $identifier): bool

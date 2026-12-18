@@ -13,7 +13,6 @@ use DateTimeInterface;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
-use Netresearch\NrVault\Adapter\RevisionAwareAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogService;
@@ -1067,11 +1066,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                     !$isCreation || !$existing instanceof Secret || isset($options['groups']),
                 );
 
-            // What the compensation below restores at: the revision the row has
-            // now, not the one the repository was meant to produce.
-            $revisionAfterStore = $existing instanceof Secret
-                ? $this->revisionLeftBy($secretEntity->getUid(), $secretEntity->getRevision())
-                : 0;
+            // What the compensation below restores at: the revision this write
+            // produced, as the adapter returned it. Never a fresh read of the row,
+            // which would accept a concurrent writer's revision.
+            $revisionAfterStore = $existing instanceof Secret ? $secretEntity->getRevision() : 0;
 
             // The stock local path is transactional. Compensation below is
             // retained only for legacy constructions and custom backends.
@@ -1137,7 +1135,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         // Delete
         $this->adapter->delete($identifier);
-        $revisionAfterDelete = $this->revisionLeftBy($secret->getUid(), $secret->getRevision() + 1);
+        // delete() returns nothing, so the revision it left is the one the contract
+        // names: the entity's revision plus one step.
+        $revisionAfterDelete = $secret->getRevision() + 1;
 
         // The coordinated stock path rolls back its transaction on failure.
         // Legacy/custom constructions retain their compensating recovery.
@@ -1229,7 +1229,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // and the rotated event need.
             $secret = $this->adapter->store($secret);
 
-            $revisionAfterRotation = $this->revisionLeftBy($secret->getUid(), $secret->getRevision());
+            $revisionAfterRotation = $secret->getRevision();
 
             // The coordinated stock path rolls back its transaction on failure.
             // Legacy/custom constructions retain their compensating recovery.
@@ -1389,29 +1389,6 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
 
         $mutation();
-    }
-
-    /**
-     * The revision a write left on the row, for the compensation of its audit
-     * entry. Read back from the adapter that can say it; the revision the
-     * contract names otherwise, also when the read fails: the write has to be
-     * audited either way. Not read inside the stock mutation transaction, which
-     * rolls back as a whole and compensates nothing.
-     */
-    private function revisionLeftBy(?int $uid, int $contractRevision): int
-    {
-        if ($uid === null
-            || !$this->adapter instanceof RevisionAwareAdapterInterface
-            || $this->mutationTransaction?->isActive() === true
-        ) {
-            return $contractRevision;
-        }
-
-        try {
-            return $this->adapter->currentRevision($uid) ?? $contractRevision;
-        } catch (Throwable) {
-            return $contractRevision;
-        }
     }
 
     /**

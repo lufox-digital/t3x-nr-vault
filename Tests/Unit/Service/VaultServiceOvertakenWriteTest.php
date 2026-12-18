@@ -10,7 +10,6 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Unit\Service;
 
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
-use Netresearch\NrVault\Adapter\RevisionAwareAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
@@ -139,44 +138,40 @@ final class VaultServiceOvertakenWriteTest extends TestCase
     }
 
     #[Test]
-    public function aStoreThatFailsItsAuditEntryRestoresTheRowAtTheRevisionTheAdapterReports(): void
+    public function aRotationThatFailsItsAuditEntryRestoresTheRowAtTheRevisionItsWriteReturned(): void
     {
-        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareAdapterInterface::class]);
-        $adapter->method('retrieve')->willReturn($this->existing());
-        $adapter->method('retrieveIncludingDisabled')->willReturn($this->existing());
-        // A repository that advanced the row by more than one step.
-        $adapter->method('currentRevision')->willReturn(9);
-        $stored = [];
+        $adapter = $this->adapter($this->existing());
+        $stored  = [];
         $adapter->expects(self::exactly(2))->method('store')->willReturnCallback(
             static function (Secret $secret) use (&$stored): Secret {
                 $stored[] = $secret->getRevision();
 
-                return $secret;
+                return $secret->withRevision(9);
             },
         );
         $this->audit->method('log')->willThrowException(new AuditWriteException('audit down', 1747825331));
 
         try {
-            $this->service($adapter)->store('key', 'plaintext');
+            $this->service($adapter)->rotate('key', 'plaintext');
             self::fail('The audit failure must reach the caller');
         } catch (AuditWriteException) {
             // expected
         }
 
-        self::assertSame([4, 9], $stored, 'the compensation expects the revision the adapter reports');
+        self::assertSame([4, 9], $stored);
     }
 
     #[Test]
-    public function anAdapterWithoutRevisionReportKeepsTheOneStepContract(): void
+    public function aStoreThatFailsItsAuditEntryRestoresTheRowAtTheRevisionItsWriteReturned(): void
     {
         $adapter = $this->adapter($this->existing());
-        $adapter->method('retrieveIncludingDisabled')->willReturn($this->existing());
-        $stored = [];
+        $stored  = [];
         $adapter->expects(self::exactly(2))->method('store')->willReturnCallback(
             static function (Secret $secret) use (&$stored): Secret {
                 $stored[] = $secret->getRevision();
 
-                return $secret->withRevision($secret->getRevision() + 1);
+                // A repository that advanced the row by more than one step reports it.
+                return $secret->withRevision(9);
             },
         );
         $this->audit->method('log')->willThrowException(new AuditWriteException('audit down', 1747825331));
@@ -188,7 +183,7 @@ final class VaultServiceOvertakenWriteTest extends TestCase
             // expected
         }
 
-        self::assertSame([4, 5], $stored);
+        self::assertSame([4, 9], $stored, 'the compensation expects the revision the write returned');
     }
 
     private function adapter(?Secret $existing = null): VaultAdapterInterface&MockObject

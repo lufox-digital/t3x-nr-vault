@@ -23,8 +23,10 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * the row has another revision. {@see delete()}, {@see setHidden()} and
  * {@see setMetadata()} advance it by one without comparing. Reading the
  * counters does not touch it. {@see findRevisionByUid()} reports it, also for a
- * soft-deleted row. A repository that advances by more than one still works:
- * the service reads the revision back after a write.
+ * soft-deleted row. The entity {@see save()} returns carries the revision the
+ * write produced, so a repository that advances by more than one step still
+ * works for a save. For {@see delete()}, which returns nothing, the service
+ * assumes one step.
  */
 interface SecretRepositoryInterface
 {

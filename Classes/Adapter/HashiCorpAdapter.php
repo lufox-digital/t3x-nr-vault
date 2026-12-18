@@ -57,7 +57,7 @@ use function is_int;
  * Vault write back. Delete order is the reverse of what would be convenient:
  * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -298,11 +298,6 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
 
             throw $e;
         }
-    }
-
-    public function currentRevision(int $uid): ?int
-    {
-        return $this->registry->currentRevision($uid);
     }
 
     public function exists(string $identifier): bool

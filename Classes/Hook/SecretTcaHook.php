@@ -309,6 +309,8 @@ final class SecretTcaHook
         string|int $id,
         DataHandler $dataHandler,
     ): void {
+        $this->settleRevisionTransactions($dataHandler);
+
         if ($table !== self::TABLE || $fieldArray === null) {
             return;
         }
@@ -488,6 +490,14 @@ final class SecretTcaHook
      * relative, so a store that committed first cannot make it land on a
      * revision another reader already saw (#576).
      *
+     * The transaction is short: any other hook call, of another record or
+     * table, commits it first (settleRevisionTransactions()), because
+     * DataHandler's UPDATE for this record has run by then. A transaction the
+     * caller already owns is not nested; the advance joins it. DataHandler
+     * offers no way to put the revision into the WHERE clause of its own
+     * UPDATE (Connection::update() takes the uid only), which is why the row is
+     * locked instead.
+     *
      * It runs also when only the group relations changed and the field array
      * is empty. DataHandler writes those relation rows after all records
      * (dbAnalysisStoreExec()), outside the transaction.
@@ -506,6 +516,11 @@ final class SecretTcaHook
         ?array &$fieldArray,
         DataHandler $dataHandler,
     ): void {
+        // Another record's hook has come: a transaction still open for an earlier
+        // record has seen its UPDATE, so it ends here and holds nothing across
+        // the writes of this one.
+        $this->settleRevisionTransactions($dataHandler);
+
         if ($table !== self::TABLE || $status !== 'update' || $fieldArray === null) {
             return;
         }
@@ -519,7 +534,12 @@ final class SecretTcaHook
 
         try {
             $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
-            $connection->beginTransaction();
+            // A transaction the caller owns is never nested: the advance joins it
+            // and its lock lasts until the caller ends it.
+            $opened = $connection->getTransactionNestingLevel() === 0;
+            if ($opened) {
+                $connection->beginTransaction();
+            }
         } catch (Throwable $e) {
             $this->logRevisionFailure($dataHandler, (int) $id, 'could not be opened', $e);
 
@@ -533,13 +553,18 @@ final class SecretTcaHook
                 [Connection::PARAM_INT],
             );
         } catch (Throwable $e) {
-            $this->rollBackQuietly($connection);
+            if ($opened) {
+                $this->rollBackQuietly($connection);
+            }
+
             $this->logRevisionFailure($dataHandler, (int) $id, 'could not be advanced', $e);
 
             return;
         }
 
-        $this->revisionTransactions[(string) $id] = $connection;
+        if ($opened) {
+            $this->revisionTransactions[(string) $id] = $connection;
+        }
     }
 
     /**
@@ -555,6 +580,8 @@ final class SecretTcaHook
         array $fieldArray,
         DataHandler $dataHandler,
     ): void {
+        $this->settleRevisionTransactions($dataHandler, $table === self::TABLE ? (string) $id : null);
+
         if ($table !== self::TABLE) {
             return;
         }
@@ -569,7 +596,12 @@ final class SecretTcaHook
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
         unset($this->groupsChanged[$originalId]);
-        $this->commitRevisionTransaction($originalId, $uid, $dataHandler);
+        if (!$this->commitRevisionTransaction($originalId, $uid, $dataHandler)) {
+            // The edit was rolled back: nothing is rotated, audited or stored for it.
+            $this->discardPendingSecret($originalId);
+
+            return;
+        }
 
         // The parked plaintext is consumed below. A read that fails or finds no
         // record must not leave it behind in the property.
@@ -706,12 +738,8 @@ final class SecretTcaHook
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         // A transaction whose record never reached afterDatabaseOperations()
-        // must not stay open: roll it back, its UPDATE did not complete.
-        foreach ($this->revisionTransactions as $connection) {
-            $this->rollBackQuietly($connection);
-        }
-
-        $this->revisionTransactions = [];
+        // must not stay open.
+        $this->settleRevisionTransactions($dataHandler);
 
         $revertedUids            = array_keys($this->revertedCreations);
         $this->revertedCreations = [];
@@ -859,13 +887,13 @@ final class SecretTcaHook
      * rolled back and logged: the edit is then lost, as it would be for any
      * failed UPDATE.
      */
-    private function commitRevisionTransaction(string $originalId, int $uid, DataHandler $dataHandler): void
+    private function commitRevisionTransaction(string $originalId, int $uid, DataHandler $dataHandler): bool
     {
         $connection = $this->revisionTransactions[$originalId] ?? null;
         unset($this->revisionTransactions[$originalId]);
 
         if ($connection === null) {
-            return;
+            return true;
         }
 
         try {
@@ -873,6 +901,29 @@ final class SecretTcaHook
         } catch (Throwable $e) {
             $this->rollBackQuietly($connection);
             $this->logRevisionFailure($dataHandler, $uid, 'could not be committed, the edit was not saved', $e);
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Commit the revision transactions of other records. DataHandler runs a
+     * record's UPDATE right after processDatamap_postProcessFieldArray(), so a
+     * transaction still open when any other hook runs, of this table or another,
+     * has already seen it. It is committed there and then, so it never holds
+     * other records' writes; a record deferred by DataHandler's remap stack
+     * does not stretch it.
+     */
+    private function settleRevisionTransactions(DataHandler $dataHandler, ?string $except = null): void
+    {
+        foreach (array_keys($this->revisionTransactions) as $recordId) {
+            if ((string) $recordId === $except) {
+                continue;
+            }
+
+            $this->commitRevisionTransaction((string) $recordId, (int) $recordId, $dataHandler);
         }
     }
 

@@ -298,20 +298,6 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
-    public function aDeleteWhoseAuditEntryFailsIsTakenBackOnARepositoryThatAdvancesTheRevisionByMoreThanOne(): void
-    {
-        $identifier = 'wide_delete';
-        $this->seed($identifier);
-        $service = $this->service('X1', customRepository: true, extraAdvance: 3);
-
-        $failure = $this->withoutAuditTable(static fn () => $service->delete($identifier));
-
-        self::assertInstanceOf(AuditWriteException::class, $failure);
-        self::assertTrue($this->service('C')->exists($identifier), 'the secret is back');
-        self::assertSame('v0', $this->service('C')->retrieve($identifier), 'the key is back');
-    }
-
-    #[Test]
     public function aRotationWhoseAuditEntryFailsIsTakenBackOnARepositoryThatAdvancesTheRevisionByMoreThanOne(): void
     {
         $identifier = 'wide_rotate';
@@ -368,6 +354,42 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
+    public function aBackendFormSaveOfTwoSecretsAdvancesEachRevisionOnceAndLeavesNoTransactionOpen(): void
+    {
+        $this->seed('multi_a');
+        $this->seed('multi_b');
+        $uidA       = (int) $this->row('multi_a')->getUid();
+        $uidB       = (int) $this->row('multi_b')->getUid();
+        $beforeA    = $this->row('multi_a')->getRevision();
+        $beforeB    = $this->row('multi_b')->getRevision();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $level      = $connection->getTransactionNestingLevel();
+
+        RevisionProbeHook::$seen = [];
+        /** @phpstan-ignore offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible */
+        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][] = RevisionProbeHook::class;
+        GeneralUtility::addInstance(RevisionProbeHook::class, new RevisionProbeHook($this->get(ConnectionPool::class)));
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tx_nrvault_secret' => [
+            $uidA => ['description' => 'edited a'],
+            $uidB => ['description' => 'edited b'],
+        ]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame(
+            [['level' => $level + 1, 'revision' => $beforeA + 1], ['level' => $level + 1, 'revision' => $beforeB + 1]],
+            RevisionProbeHook::$seen,
+            'each record has its own transaction, and never two are open',
+        );
+        self::assertSame($level, $connection->getTransactionNestingLevel(), 'no transaction is left open');
+        self::assertSame('edited a', $this->row('multi_a')->getDescription());
+        self::assertSame('edited b', $this->row('multi_b')->getDescription());
+        self::assertSame($beforeA + 1, $this->row('multi_a')->getRevision());
+        self::assertSame($beforeB + 1, $this->row('multi_b')->getRevision());
+    }
+
+    #[Test]
     public function aRotationWhoseAuditEntryFailsIsTakenBack(): void
     {
         $identifier = 'compensated_rotate';
@@ -405,7 +427,7 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
      * have it: the same database, the same KV file, a journal of its own.
      *
      * @param (Closure():void)|null $afterFirstRead   runs after the first read of the KV store, $times times in all
-     * @param int                   $extraAdvance     makes the custom repository advance the revision that many steps more after a save and a delete
+     * @param int                   $extraAdvance     makes the custom repository advance the revision that many steps more after a save, and report it
      * @param bool                  $customRepository wraps the repository, so the adapter writes Vault first and the row second
      */
     private function service(string $writer, ?Closure $afterFirstRead = null, bool $customRepository = false, int $times = 1, int $extraAdvance = 0): VaultService

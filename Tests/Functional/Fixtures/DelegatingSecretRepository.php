@@ -22,7 +22,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
  *
  * With $extraAdvance it also behaves like a repository that advances the
  * revision by more than the one step the stock repository takes: after every
- * save of an existing row and every delete it advances the row that many more.
+ * save of an existing row it advances the row that many more and returns the entity at that revision.
  */
 final readonly class DelegatingSecretRepository implements SecretRepositoryInterface
 {
@@ -65,11 +65,14 @@ final readonly class DelegatingSecretRepository implements SecretRepositoryInter
     public function save(Secret $secret, bool $persistGroupRelations = true): Secret
     {
         $saved = $this->inner->save($secret, $persistGroupRelations);
-        if ($secret->getUid() !== null) {
-            $this->advanceFurther($secret->getUid());
+        if ($secret->getUid() === null || $this->extraAdvance === 0) {
+            return $saved;
         }
 
-        return $saved;
+        $this->advanceFurther($secret->getUid());
+
+        // The entity reports the revision the write produced, as the contract says.
+        return $saved->withRevision($saved->getRevision() + $this->extraAdvance);
     }
 
     public function setHidden(int $uid, bool $hidden): void
@@ -85,7 +88,6 @@ final readonly class DelegatingSecretRepository implements SecretRepositoryInter
     public function delete(Secret $secret): void
     {
         $this->inner->delete($secret);
-        $this->advanceFurther($secret->getUid());
     }
 
     public function findIdentifiers(?SecretFilters $filters = null): array

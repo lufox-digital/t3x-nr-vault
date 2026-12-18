@@ -73,7 +73,13 @@ envelope to Vault.
     does a backend form edit (DataHandler, :php:`SecretTcaHook`): the hook opens
     a transaction and runs ``UPDATE ... SET revision = revision + 1`` before
     DataHandler writes, which locks the row; DataHandler's own ``UPDATE`` runs
-    in that transaction and the hook commits it afterwards. A store that
+    in that transaction and the hook commits it as soon as the next hook call
+    of any record or table arrives, at the latest in
+    ``processDatamap_afterDatabaseOperations()`` of the same record; a
+    transaction the caller owns is not nested, and a failed commit skips the
+    rotation and the audit entry of that save. DataHandler cannot put the
+    revision into the ``WHERE`` clause of its own ``UPDATE``, which is why the
+    row is locked instead. A store that
     commits in between waits for the lock or finds the revision moved, and the
     advance is relative, so two writers never leave the row at the same
     revision. It runs also when only the group relations changed; DataHandler
@@ -88,9 +94,9 @@ envelope to Vault.
     reaches Vault. :php:`VaultService::store()` and ``rotate()`` set a value and
     depend on nothing they read, so they read the secret again and repeat the
     write once; a second refusal is thrown to the caller. A compensation restores
-    the row at the revision the adapter reports after the write
-    (:php:`RevisionAwareAdapterInterface`), not at the revision the service
-    computed, so a repository that advances by more than one step still works. Without a transaction
+    the row at the revision the write returned, never at a fresh read of the
+    row, which would accept a concurrent writer's revision. A delete returns
+    nothing; its compensation assumes one step. Without a transaction
     this adapter controls (a custom repository, split connections, a transaction
     the caller owns), Vault is written first and taken back when the row write
     fails or is refused. The revision is compared again immediately before that

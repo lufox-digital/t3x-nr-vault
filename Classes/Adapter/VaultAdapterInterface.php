@@ -22,10 +22,10 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * revision and throws
  * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
  * the row has another revision. {@see delete()} and {@see setHidden()} advance
- * it by one without comparing. An adapter that can report the current revision
- * implements {@see RevisionAwareAdapterInterface}, so the service restores at
- * the revision the row really has after a failed audit entry; without it the
- * service assumes one step.
+ * it by one without comparing. The compensation of a failed audit entry restores
+ * a row at the revision {@see store()} returned; {@see delete()} returns nothing,
+ * so for it the service assumes one step. An adapter or repository that cannot
+ * report the revision of its own write must advance by exactly one.
  */
 #[ExtensionPoint]
 interface VaultAdapterInterface

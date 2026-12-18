@@ -23,7 +23,7 @@ use function sprintf;
 /**
  * Local database adapter with envelope encryption.
  */
-final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, RevisionAwareAdapterInterface, VaultAdapterInterface
+final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, VaultAdapterInterface
 {
     public function __construct(
         private SecretRepositoryInterface $secretRepository,
