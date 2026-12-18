@@ -122,13 +122,17 @@ The main service for interacting with the vault.
       A storage adapter of another extension decides in the write only if it
       implements :php:`Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface`
       (:ref:`developer-custom-adapters`).
+      With a custom :php:`SecretRepositoryInterface` implementation the
+      identifier is looked up before the write, so two simultaneous creates
+      can both pass the lookup; the repository's ``save()`` decides then.
+      A refused create writes an ``access_denied`` audit entry.
 
       :param string $identifier: As for ``store()``.
       :param string $secret: The secret value to store (``#[\SensitiveParameter]``).
       :param array $options: As for ``store()``.
       :throws SecretAlreadyExistsException: If a secret already holds the identifier (code ``1797544801``).
       :throws ValidationException: If the identifier is invalid.
-      :throws AccessDeniedException: If the per-secret ACL or the ``secret.create`` operation permission refuses the write, or ``secret.manage_policy`` when the options set the owner or the group tiers.
+      :throws AccessDeniedException: If the per-secret ACL or the ``secret.create`` operation permission refuses the write.
       :throws EncryptionException: If encryption fails.
 
    .. php:method:: retrieve(string $identifier)

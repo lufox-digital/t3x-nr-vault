@@ -925,15 +925,29 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
      */
     private function createInAdapter(Secret $secret): Secret
     {
-        if ($this->adapter instanceof CreateOnlyAdapterInterface) {
-            return $this->adapter->create($secret);
-        }
+        try {
+            if ($this->adapter instanceof CreateOnlyAdapterInterface) {
+                return $this->adapter->create($secret);
+            }
 
-        if ($this->adapter->retrieveIncludingDisabled($secret->getIdentifier()) instanceof Secret) {
-            throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
-        }
+            if ($this->adapter->retrieveIncludingDisabled($secret->getIdentifier()) instanceof Secret) {
+                throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
+            }
 
-        return $this->adapter->store($secret);
+            return $this->adapter->store($secret);
+        } catch (SecretAlreadyExistsException $e) {
+            // The refusal tells the caller that the identifier exists, so it
+            // is audited like any other refusal. Inside the mutation
+            // transaction the denial is written after the rollback.
+            $this->auditLogService->log(
+                $secret->getIdentifier(),
+                AuditAction::AccessDenied->value,
+                false,
+                'Create refused: identifier already exists',
+            );
+
+            throw $e;
+        }
     }
 
     /**

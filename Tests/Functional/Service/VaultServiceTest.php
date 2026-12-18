@@ -15,6 +15,7 @@ use Netresearch\NrVault\Audit\AuditLogFilter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\ValidationException;
 use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -260,6 +261,35 @@ final class VaultServiceTest extends FunctionalTestCase
             static fn (AuditLogEntry $entry): bool => $entry->action === 'read' && $entry->success,
         );
         self::assertCount(2, $readEntries, 'each retrieve() must write its own read audit entry');
+    }
+
+    /**
+     * A refused create tells its caller that the identifier exists, so it
+     * leaves an audit entry, written after the mutation rolled back.
+     */
+    #[Test]
+    public function aCreateOfATakenIdentifierIsAudited(): void
+    {
+        $identifier = 'create_taken_test';
+        $subject    = $this->getSubject();
+        $subject->store($identifier, 'first-value');
+
+        $refused = false;
+
+        try {
+            $subject->create($identifier, 'second-value');
+        } catch (SecretAlreadyExistsException) {
+            $refused = true;
+        }
+
+        self::assertTrue($refused, 'A taken identifier must be refused.');
+        self::assertSame('first-value', $subject->retrieve($identifier));
+
+        $denials = array_filter(
+            $this->get(AuditLogServiceInterface::class)->query(AuditLogFilter::forSecret($identifier)),
+            static fn (AuditLogEntry $entry): bool => $entry->action === 'access_denied' && !$entry->success,
+        );
+        self::assertCount(1, $denials, 'The refused create must write one access_denied entry.');
     }
 
     /**

@@ -78,6 +78,8 @@ changing anything of the secret that holds it.
 For an adapter without it, the service looks the identifier up first and then
 calls ``store()``; a secret created after that lookup is then up to the
 adapter's ``store()``.
+The local adapter decides in the insert only with the stock repository; with a
+custom :php:`SecretRepositoryInterface` implementation it looks up first too.
 
 
 .. code-block:: php

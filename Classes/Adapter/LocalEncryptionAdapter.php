@@ -47,9 +47,14 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
     }
 
     /**
-     * A secret without a UID is written with an INSERT, and the unique key
-     * over `identifier` and `deleted` decides it. The group relation tables
-     * have no unique key, so a violation always means the identifier.
+     * With the stock repository a secret without a UID is written with an
+     * INSERT, and the unique key over `identifier` and `deleted` decides it.
+     * The group relation tables have no unique key, so a violation always
+     * means the identifier.
+     *
+     * A custom repository's save() makes no such promise: its create looks
+     * the identifier up first, and a secret created between the lookup and
+     * the write is up to that save().
      */
     public function create(Secret $secret): Secret
     {
@@ -57,10 +62,16 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
             throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
         }
 
+        if (!$this->secretRepository instanceof SecretRepository) {
+            if ($this->secretRepository->findByIdentifierIncludingDisabled($secret->getIdentifier()) instanceof Secret) {
+                throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
+            }
+
+            return $this->secretRepository->save($secret);
+        }
+
         try {
-            return $this->secretRepository instanceof SecretRepository
-                ? $this->secretRepository->saveNew($secret)
-                : $this->secretRepository->save($secret);
+            return $this->secretRepository->saveNew($secret);
         } catch (UniqueConstraintViolationException $e) {
             throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier(), $e);
         }

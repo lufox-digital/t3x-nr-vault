@@ -177,7 +177,7 @@ final class VaultServiceTest extends TestCase
     }
 
     #[Test]
-    public function createAuditsNothingWhenTheAdapterRefusesTheIdentifier(): void
+    public function createAuditsTheRefusalWhenTheAdapterRefusesTheIdentifier(): void
     {
         $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, CreateOnlyAdapterInterface::class]);
         $adapter->method('create')->willThrowException(SecretAlreadyExistsException::forIdentifier('taken'));
@@ -185,7 +185,12 @@ final class VaultServiceTest extends TestCase
         $this->encryptionService
             ->method('encrypt')
             ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
-        $this->auditLogService->expects(self::never())->method('log');
+        $this->auditLogService->expects(self::once())->method('log')->with(
+            'taken',
+            AuditAction::AccessDenied->value,
+            false,
+            'Create refused: identifier already exists',
+        );
 
         $this->expectException(SecretAlreadyExistsException::class);
 
@@ -200,6 +205,12 @@ final class VaultServiceTest extends TestCase
         $this->encryptionService
             ->method('encrypt')
             ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->auditLogService->expects(self::once())->method('log')->with(
+            'taken',
+            AuditAction::AccessDenied->value,
+            false,
+            'Create refused: identifier already exists',
+        );
 
         $this->expectException(SecretAlreadyExistsException::class);
 

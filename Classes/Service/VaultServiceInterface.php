@@ -64,9 +64,12 @@ interface VaultServiceInterface
      * one without a value yet occupy their identifier too; a deleted one does not.
      *
      * A storage adapter of another extension decides in the write only when it
-     * implements CreateOnlyAdapterInterface. For any other adapter the
-     * identifier is looked up first, and a secret created after that lookup is
-     * handled by the adapter's `store()`.
+     * implements CreateOnlyAdapterInterface. For any other adapter, and for a
+     * custom SecretRepositoryInterface implementation, the identifier is looked
+     * up first, and a secret created after that lookup is handled by the
+     * adapter's `store()` or the repository's `save()`.
+     *
+     * A refused create is audited as `access_denied`.
      *
      * @param string               $identifier As for `store()`
      * @param string               $secret     The secret value to store
