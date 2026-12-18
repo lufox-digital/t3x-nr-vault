@@ -105,6 +105,27 @@ final class RecordDeleteCleanupTest extends TestCase
     }
 
     #[Test]
+    public function aCommandIsInProgressFromItsBeginUntilItsEndOrAReset(): void
+    {
+        $other = self::createStub(DataHandler::class);
+
+        $states = [$this->subject->isCommandInProgress($this->dataHandler)];
+        $this->subject->beginCommand($this->dataHandler);
+        $this->subject->beginCommand($this->dataHandler);
+        $states[] = $this->subject->isCommandInProgress($this->dataHandler);
+        $states[] = $this->subject->isCommandInProgress($other);
+        $this->subject->endCommand($this->dataHandler);
+        $states[] = $this->subject->isCommandInProgress($this->dataHandler);
+        $this->subject->endCommand($this->dataHandler);
+        $states[] = $this->subject->isCommandInProgress($this->dataHandler);
+        $this->subject->beginCommand($this->dataHandler);
+        $this->subject->reset($this->dataHandler);
+        $states[] = $this->subject->isCommandInProgress($this->dataHandler);
+
+        self::assertSame([false, true, false, true, false, false], $states);
+    }
+
+    #[Test]
     public function aRecordLookupWithoutACountKeepsTheSecrets(): void
     {
         $this->counts = [null];

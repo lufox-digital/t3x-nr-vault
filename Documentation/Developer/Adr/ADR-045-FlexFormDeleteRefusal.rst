@@ -113,8 +113,10 @@ record. Discovery, sharing and authorization failures still cancel the record
 deletion as decided above. A deletion failure no preflight can predict now
 happens after the record is gone: it is logged under a correlation reference,
 the remaining secrets are still deleted, and the failed one stays in the vault
-without its record. The "may already have been deleted" diagnostic is gone,
-because no secret is deleted while the record can still be kept.
+without its record. The "may already have been deleted" diagnostic remains
+only for a direct ``deleteAction()`` call outside a command map (core's
+``cleanup:versions``): no ``processCmdmap_postProcess()`` follows it, so
+there the secrets are still deleted at once and a failure keeps the record.
 
 Related decisions
 =================

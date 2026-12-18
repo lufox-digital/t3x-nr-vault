@@ -27,11 +27,18 @@ use function spl_object_id;
  * {@see settle()} in processCmdmap_postProcess() of the same DataHandler,
  * which deletes the secrets of every collected record core has removed or
  * soft-deleted. A record core kept keeps its secrets (#596).
+ *
+ * {@see beginCommand()} and {@see endCommand()} mark the commands of a
+ * command map, so {@see FlexFormVaultHook} can tell a deleteAction() call no
+ * processCmdmap_postProcess() follows (core's cleanup:versions command).
  */
 final class RecordDeleteCleanup
 {
     /** @var array<int, array<string, array<int, list<array{field: string, identifier: string, embedded: bool}>>>> spl_object_id() of the DataHandler => table => record uid => secrets */
     private array $candidates = [];
+
+    /** @var array<int, int> spl_object_id() of the DataHandler => commands begun and not yet ended */
+    private array $commandsInProgress = [];
 
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
@@ -40,11 +47,43 @@ final class RecordDeleteCleanup
     ) {}
 
     /**
+     * Mark a command of the DataHandler's command map as begun; called from
+     * processCmdmap_preProcess().
+     */
+    public function beginCommand(DataHandler $dataHandler): void
+    {
+        $handlerId                            = spl_object_id($dataHandler);
+        $this->commandsInProgress[$handlerId] = ($this->commandsInProgress[$handlerId] ?? 0) + 1;
+    }
+
+    /**
+     * Mark a command as ended; called from processCmdmap_postProcess().
+     */
+    public function endCommand(DataHandler $dataHandler): void
+    {
+        $handlerId = spl_object_id($dataHandler);
+        $remaining = ($this->commandsInProgress[$handlerId] ?? 0) - 1;
+        if ($remaining > 0) {
+            $this->commandsInProgress[$handlerId] = $remaining;
+        } else {
+            unset($this->commandsInProgress[$handlerId]);
+        }
+    }
+
+    /**
+     * Whether a command of this DataHandler's command map runs, so a collected
+     * secret is settled in its processCmdmap_postProcess().
+     */
+    public function isCommandInProgress(DataHandler $dataHandler): bool
+    {
+        return isset($this->commandsInProgress[spl_object_id($dataHandler)]);
+    }
+
+    /**
      * Note a secret the record takes with it if core deletes the record.
      *
-     * A delete core runs while no DataHandler command map is processed (a
-     * direct deleteAction() call, as core's `cleanup:versions` command
-     * makes) is collected but never settled: its secret stays.
+     * Only collect while {@see isCommandInProgress()}: a collect outside a
+     * command map is never settled.
      *
      * @param bool $embedded The identifier sits inside a FlexForm column's XML
      *                       rather than being the column's whole value
@@ -70,7 +109,7 @@ final class RecordDeleteCleanup
      */
     public function reset(DataHandler $dataHandler): void
     {
-        unset($this->candidates[spl_object_id($dataHandler)]);
+        unset($this->candidates[spl_object_id($dataHandler)], $this->commandsInProgress[spl_object_id($dataHandler)]);
     }
 
     /**

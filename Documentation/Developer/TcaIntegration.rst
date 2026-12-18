@@ -510,9 +510,10 @@ that fails, a vault outage, a permission revoked between the check and the
 delete. Such a failure now happens after the record is gone, so it can no
 longer keep the record: it is logged on the DataHandler under a correlation
 reference, the remaining secrets are still deleted, and the failed secret
-stays in the vault without its record. A delete that runs outside a
-DataHandler command map, such as a direct ``deleteAction()`` call, is never
-followed by that step and keeps its FlexForm secrets.
+stays in the vault without its record. A direct ``deleteAction()`` call
+outside a DataHandler command map, as core's ``cleanup:versions`` command
+makes, is never followed by that step; there the FlexForm secrets are deleted
+at once, before TYPO3's checks, as before, and a failure keeps the record.
 See :ref:`adr-045-flexform-delete-refusal`.
 
 

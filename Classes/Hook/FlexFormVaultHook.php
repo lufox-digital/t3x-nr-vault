@@ -161,8 +161,11 @@ final class FlexFormVaultHook
      * Core runs its record and page checks only after this hook, so
      * {@see RecordDeleteCleanup::settle()} deletes them in
      * DataHandlerHook::processCmdmap_postProcess(). When core refuses the
-     * delete, the record keeps them (#596). Soft-delete/recycle keeps the
-     * secrets for record restoration.
+     * delete, the record keeps them (#596). A direct deleteAction() call
+     * outside a command map (core's cleanup:versions) gets no
+     * processCmdmap_postProcess(), so there the secrets are deleted at once,
+     * before core's checks, and a failure keeps the record. Soft-delete/recycle
+     * keeps the secrets for record restoration.
      *
      * @param array<string, mixed> $recordToDelete
      */
@@ -178,18 +181,30 @@ final class FlexFormVaultHook
             return;
         }
 
-        $flexFieldName = '';
-        $identifier    = null;
+        $flexFieldName    = '';
+        $identifier       = null;
+        $deletionsStarted = false;
 
         try {
             if (!$this->tcaSchemaFactory->has($table)) {
                 return;
             }
 
-            $selected = $this->selectDeletableFlexSecrets($table, $id, $recordToDelete, $flexFieldName, $identifier);
+            $selected  = $this->selectDeletableFlexSecrets($table, $id, $recordToDelete, $flexFieldName, $identifier);
+            $inCommand = $this->recordDeleteCleanup->isCommandInProgress($dataHandler);
 
             foreach ($selected as $identifier => $flexFieldName) {
-                $this->recordDeleteCleanup->collect($dataHandler, $table, $id, $flexFieldName, $identifier, true);
+                if ($inCommand) {
+                    $this->recordDeleteCleanup->collect($dataHandler, $table, $id, $flexFieldName, $identifier, true);
+                    continue;
+                }
+
+                // No processCmdmap_postProcess() follows a direct deleteAction()
+                // call (core's cleanup:versions), so the secret goes now, before
+                // core's checks, as it did before #596. A delete may persist
+                // before a post-persistence event observer throws.
+                $deletionsStarted = true;
+                $this->vaultService->delete($identifier, 'Record deleted');
             }
         } catch (Throwable $error) {
             // Core must keep the record even if the reporter or editor log also fails.
@@ -200,6 +215,7 @@ final class FlexFormVaultHook
                 $id,
                 $flexFieldName,
                 $identifier,
+                $deletionsStarted,
                 $dataHandler,
             );
         }
@@ -1772,6 +1788,7 @@ final class FlexFormVaultHook
         int $id,
         string $flexFieldName,
         ?string $identifier,
+        bool $deletionsStarted,
         DataHandler $dataHandler,
     ): void {
         $userMessage = $this->failureReporter->report(
@@ -1784,6 +1801,9 @@ final class FlexFormVaultHook
                 'operation'  => 'flexform_delete',
             ],
         );
+        if ($deletionsStarted) {
+            $userMessage .= ' Secrets may already have been deleted and cannot be restored automatically.';
+        }
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(

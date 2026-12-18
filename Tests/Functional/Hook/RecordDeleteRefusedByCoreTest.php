@@ -115,6 +115,64 @@ final class RecordDeleteRefusedByCoreTest extends AbstractVaultFunctionalTestCas
     }
 
     /**
+     * A deleteAction() call outside a DataHandler command map, as core's
+     * cleanup:versions command makes, is followed by no
+     * processCmdmap_postProcess(). The FlexForm secret of the row core removes
+     * must still go.
+     */
+    #[Test]
+    public function aDirectDeleteActionOutsideACommandMapRemovesTheFlexFormSecret(): void
+    {
+        $flex = $this->seedSecret();
+        $uid  = $this->seedRow('tx_nrvaulttest_flex', self::OWN_PAGE, ['settings' => $this->flexValue($flex)]);
+
+        $GLOBALS['LANG'] = $this
+            ->get(LanguageServiceFactory::class)
+            ->createFromUserPreferences(null);
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], []);
+        /** @phpstan-ignore method.internal (core's cleanup:versions makes this call) */
+        $handler->deleteAction('tx_nrvaulttest_flex', $uid);
+
+        self::assertSame(
+            ['record' => 0, 'flex deleted' => 1],
+            ['record' => $this->rowCount('tx_nrvaulttest_flex', $uid), 'flex deleted' => $this->secretDeletedFlag($flex)],
+        );
+    }
+
+    /**
+     * A DataHandler that already ran a command map and then gets a direct
+     * deleteAction() call: the ended command map must not make the call
+     * collect a secret no processCmdmap_postProcess() settles.
+     */
+    #[Test]
+    public function aDirectDeleteActionAfterACommandMapOfTheSameDataHandlerRemovesTheFlexFormSecret(): void
+    {
+        $plain    = $this->seedSecret();
+        $plainUid = $this->seedRow('tx_nrvaulttest_record', self::OWN_PAGE, ['api_key' => $plain]);
+        $flex     = $this->seedSecret();
+        $flexUid  = $this->seedRow('tx_nrvaulttest_flex', self::OWN_PAGE, ['settings' => $this->flexValue($flex)]);
+
+        $GLOBALS['LANG'] = $this
+            ->get(LanguageServiceFactory::class)
+            ->createFromUserPreferences(null);
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], ['tx_nrvaulttest_record' => [$plainUid => ['delete' => 1]]]);
+        $handler->process_cmdmap();
+        /** @phpstan-ignore method.internal (core's cleanup:versions makes this call) */
+        $handler->deleteAction('tx_nrvaulttest_flex', $flexUid);
+
+        self::assertSame(
+            ['plain deleted' => 1, 'record' => 0, 'flex deleted' => 1],
+            [
+                'plain deleted' => $this->secretDeletedFlag($plain),
+                'record'        => $this->rowCount('tx_nrvaulttest_flex', $flexUid),
+                'flex deleted'  => $this->secretDeletedFlag($flex),
+            ],
+        );
+    }
+
+    /**
      * The same user on their own page: core deletes, and the secrets go with
      * the record. This shows that page 2 is refused by core's page check,
      * not by the vault or the table permission.

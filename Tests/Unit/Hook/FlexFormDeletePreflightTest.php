@@ -949,6 +949,8 @@ final class FlexFormDeletePreflightTest extends TestCase
     private function runDeleteRow(array $row, bool &$cancelled): ?Throwable
     {
         try {
+            // A command of a command map, as the backend's delete runs it.
+            $this->recordDeleteCleanup->beginCommand($this->dataHandler);
             $this->subject->processCmdmap_deleteAction(
                 self::TABLE,
                 42,

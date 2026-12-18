@@ -363,6 +363,7 @@ final class DataHandlerHook
         bool|array $pasteUpdate,
     ): void {
         $this->workspaceDiscardCleanup->beginCommand($dataHandler);
+        $this->recordDeleteCleanup->beginCommand($dataHandler);
 
         if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
             $handlerId                             = spl_object_id($dataHandler);
@@ -562,6 +563,7 @@ final class DataHandlerHook
         bool|array $pasteUpdate,
     ): void {
         $this->workspaceDiscardCleanup->endCommand($dataHandler);
+        $this->recordDeleteCleanup->endCommand($dataHandler);
         $isDuplication = in_array($command, self::DUPLICATION_COMMANDS, true);
 
         try {
