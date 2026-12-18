@@ -412,6 +412,7 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         );
         self::assertStringContainsString(
             'could not be deleted',
+            /** @phpstan-ignore property.internal */
             implode("\n", $dataHandler->errorLog),
             'The failed delete must be logged on the DataHandler.',
         );
