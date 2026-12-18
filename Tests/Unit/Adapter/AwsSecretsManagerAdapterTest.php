@@ -1077,9 +1077,9 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $adapter = $this->adapter();
         $adapter->store($this->envelopeSecret('api_key'));
         $adapter->releaseStore('api_key');
-        $row   = $this->rows['api_key'];
-        $stale = new Secret(identifier: 'api_key', uid: $row->getUid(), revision: $row->getRevision())
-            ->withExternalStorage('aws', (string) $row->getExternalReference());
+        $row    = $this->rows['api_key'];
+        $bare   = new Secret(identifier: 'api_key', uid: $row->getUid(), revision: $row->getRevision());
+        $stale  = $bare->withExternalStorage('aws', (string) $row->getExternalReference());
         $before = $this->aws;
 
         // Another writer changed the row after the caller read it.
