@@ -77,13 +77,15 @@ envelope to Vault.
     ``processDatamap_afterDatabaseOperations()``. One affected row means no
     other writer got in between, and the save goes on as before. Zero affected
     rows means one did: the submitted secret value is neither rotated nor
-    stored, the conflict is written to the audit log (naming the columns the
-    edit wrote) and shown to the editor, and the revision is advanced anyway, so
+    stored, DataHandler's change is audited as a metadata update that names the
+    conflict (when that audit write fails, the columns and relation rows are
+    put back from the snapshots taken before the edit, as for any form edit) and
+    shown to the editor, and the revision is advanced anyway, so
     a store that read the row earlier is refused. The advance is relative, so
     two writers never leave the row at the same revision. It runs also when
     only the group relations changed; DataHandler writes the relation rows of
     an existing record while it checks the values, so they stand in a conflict
-    too and are named in its audit entry. An edit of only the group relations
+    too, and the audit entry covers them. An edit of only the group relations
     is otherwise not audited. **Known limit:** the hook detects the overlap
     afterwards and cannot prevent it. DataHandler's ``UPDATE`` matches on the
     uid only (``Connection::update()`` takes no further condition), so for the

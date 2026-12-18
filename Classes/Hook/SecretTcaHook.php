@@ -888,8 +888,11 @@ final class SecretTcaHook
      * The edit lost against another writer: DataHandler's UPDATE has run and
      * stays, since nothing of it can be told apart afterwards, and so do the
      * group relations it wrote. The parked secret is neither rotated nor
-     * stored. The conflict is audited with the columns the edit submitted and
-     * the editor is told to check the record.
+     * stored. DataHandler's change is audited as a metadata update that names
+     * the conflict, through the same path as an ordinary edit: when that audit
+     * write fails, the metadata and relation rows are put back from the
+     * snapshots taken before the edit, which are released only afterwards.
+     * The editor is told to check the record.
      *
      * @param array<string, mixed> $fieldArray
      */
@@ -902,18 +905,26 @@ final class SecretTcaHook
     ): void {
         $hadSecret = isset($this->pendingSecrets[$originalId]);
         $this->discardPendingSecret($originalId);
-        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId]);
+
+        $originalMetadata    = $this->originalMetadata[$originalId] ?? null;
+        $originalMmRelations = $this->originalMmRelations[$originalId] ?? [];
 
         $columns = $this->submittedColumns($fieldArray);
-        $reason  = 'FormEngine edit overlapped another write; columns written: '
-            . ($columns === [] ? 'none' : implode(', ', $columns))
+        $reason  = 'overlapped another write (revision conflict)'
             . ($hadSecret ? '; the submitted secret value was not stored' : '');
 
-        try {
-            $this->auditService->log($identifier, AuditAction::MetadataUpdate->value, false, 'Concurrent modification', $reason);
-        } catch (Throwable $e) {
-            $reason .= ' (audit entry failed: ' . $e->getMessage() . ')';
-        }
+        // The snapshots stay until the audit write has succeeded or the
+        // compensation has run; both happen inside this call.
+        $this->auditMetadataUpdateOrCompensate(
+            $identifier,
+            $uid,
+            $columns,
+            $originalMetadata,
+            $originalMmRelations,
+            $dataHandler,
+            $reason,
+        );
+        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId]);
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(
@@ -922,7 +933,8 @@ final class SecretTcaHook
             2,
             null,
             1,
-            'The vault secret was changed by another process while it was saved, check the record: ' . $reason,
+            'The vault secret was changed by another process while it was saved, check the record: ' . $reason
+            . ($columns === [] ? '' : '; columns written: ' . implode(', ', $columns)),
         );
     }
 
@@ -1122,6 +1134,7 @@ final class SecretTcaHook
      * @param list<string>                                                                     $changedColumns
      * @param array<string, mixed>|null                                                        $originalMetadata
      * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $originalMmRelations
+     * @param string                                                                           $note                an addition to the audit reason, e.g. the revision conflict this edit ran into
      */
     private function auditMetadataUpdateOrCompensate(
         string $identifier,
@@ -1130,6 +1143,7 @@ final class SecretTcaHook
         ?array $originalMetadata,
         array $originalMmRelations,
         DataHandler $dataHandler,
+        string $note = '',
     ): void {
         try {
             $this->auditService->log(
@@ -1137,7 +1151,8 @@ final class SecretTcaHook
                 AuditAction::MetadataUpdate->value,
                 true,
                 null,
-                'FormEngine edit: ' . implode(', ', $changedColumns),
+                'FormEngine edit: ' . ($changedColumns === [] ? 'group relations' : implode(', ', $changedColumns))
+                . ($note === '' ? '' : '; ' . $note),
             );
         } catch (Throwable $e) {
             $reverted = $originalMetadata !== null

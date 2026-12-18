@@ -1421,6 +1421,62 @@ final class SecretTcaHookTest extends TestCase
     }
 
     #[Test]
+    public function aConflictWhoseAuditEntryFailsPutsMetadataAndRelationsBackFromTheSnapshots(): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $writes     = [];
+        $connection = $this->recordingConnection($writes);
+        $hook       = $this->hookWith($this->poolWith([
+            self::TABLE          => $connection,
+            self::READ_GROUPS_MM => $connection,
+        ]));
+        $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
+        $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]]]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([
+            ['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5]],
+            ['transactional'],
+            ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
+            ['insert', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $writes, 'row columns and relation rows are written back from the snapshots');
+        self::assertStringContainsString('was reverted', implode(' | ', $messages));
+        self::assertStringContainsString('changed by another process', implode(' | ', $messages));
+        self::assertSame([], $this->readPrivate($hook, 'originalMetadata'), 'released after the compensation');
+        self::assertSame([], $this->readPrivate($hook, 'originalMmRelations'));
+    }
+
+    #[Test]
+    public function aConflictWhoseAuditEntrySucceedsLeavesDataHandlersChangeAndReleasesTheSnapshots(): void
+    {
+        $logged = [];
+        $this->auditService->method('log')->willReturnCallback(
+            static function (string $identifier, string $action, bool $success, ?string $error, ?string $reason) use (&$logged): void {
+                $logged[] = [$identifier, $action, $success, $reason];
+            },
+        );
+
+        $writes     = [];
+        $connection = $this->recordingConnection($writes);
+        $hook       = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
+        $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
+        $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => []]]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([], $writes, 'nothing is written back when the entry was written');
+        self::assertCount(1, $logged);
+        self::assertSame([self::SECRET_IDENTIFIER, 'metadata_update', true], array_slice($logged[0], 0, 3));
+        self::assertStringContainsString('revision conflict', (string) $logged[0][3]);
+        self::assertStringContainsString('allowed_groups', (string) $logged[0][3]);
+        self::assertSame([], $this->readPrivate($hook, 'originalMmRelations'));
+    }
+
+    #[Test]
     public function metadataAuditFailureIsNotRevertibleWhenAChangedAclTierIsMissingFromTheSnapshot(): void
     {
         $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
@@ -2274,7 +2330,7 @@ final class SecretTcaHookTest extends TestCase
             array_slice($calls, 1),
             'the revision is advanced all the same, so an older reader is refused',
         );
-        self::assertSame([[self::SECRET_IDENTIFIER, 'metadata_update', false]], $logged, 'the conflict is audited as a failure, once');
+        self::assertSame([[self::SECRET_IDENTIFIER, 'metadata_update', true]], $logged, 'the change DataHandler left is audited as a metadata update, once');
         self::assertStringContainsString('changed by another process', implode(' | ', $messages));
         self::assertStringContainsString('allowed_groups', implode(' | ', $messages), 'the entry names what the edit wrote');
         self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'), 'the parked secret is wiped, not stored');
@@ -2794,6 +2850,11 @@ final class SecretTcaHookTest extends TestCase
             $this->secretRepository,
             $connectionPool,
         );
+    }
+
+    private function setPrivate(SecretTcaHook $hook, string $property, mixed $value): void
+    {
+        (new ReflectionClass($hook))->getProperty($property)->setValue($hook, $value);
     }
 
     /**

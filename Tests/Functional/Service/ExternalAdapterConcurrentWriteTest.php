@@ -367,7 +367,7 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         self::assertSame(
             1,
             $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_audit_log')
-                ->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $identifier, 'action' => 'metadata_update', 'success' => 0]),
+                ->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $identifier, 'action' => 'metadata_update', 'success' => 1]),
             'the conflict is audited',
         );
     }
