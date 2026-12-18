@@ -9,7 +9,6 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Adapter;
 
-use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
@@ -49,8 +48,8 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
     /**
      * With the stock repository a secret without a UID is written with an
      * INSERT, and the unique key over `identifier` and `deleted` decides it.
-     * The group relation tables have no unique key, so a violation always
-     * means the identifier.
+     * A violation from the group relation rows is not a taken identifier and
+     * is passed on as it is.
      *
      * A custom repository's save() makes no such promise: its create looks
      * the identifier up first, and a secret created between the lookup and
@@ -70,11 +69,7 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
             return $this->secretRepository->save($secret);
         }
 
-        try {
-            return $this->secretRepository->saveNew($secret);
-        } catch (UniqueConstraintViolationException $e) {
-            throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier(), $e);
-        }
+        return $this->secretRepository->saveNew($secret);
     }
 
     /**

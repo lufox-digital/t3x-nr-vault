@@ -197,7 +197,8 @@ the row's identifier and no other installation's marker before it is overwritten
 or destroyed. A document without a marker (an earlier write) is accepted for a
 row bound to it, because such a row holds no envelope to compare, and the next
 write stamps the marker. A document that is not a JSON object does not make the
-row undeletable.
+row undeletable: nr-vault never writes one, so delete keeps that AWS secret,
+removes only the row and logs a warning.
 
 Taking a write back does not compare payloads. ``CreateSecret`` and
 ``PutSecretValue`` return the ``VersionId`` they created, and a rollback applies

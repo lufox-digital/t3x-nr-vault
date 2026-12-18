@@ -190,20 +190,26 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->assertNotBoundElsewhere($row);
 
         $previous = null;
+        $kept     = false;
         if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
             $this->assertOwnsLocation($row);
 
             try {
                 $previous = $this->readOwned($identifier);
             } catch (AwsSecretsManagerException $e) {
-                // The row owns this secret by its recorded location; a value that
-                // is not even a JSON object must not make the row undeletable.
+                // nr-vault writes JSON objects only, so a value that is none was
+                // not written by this installation: it must not make the row
+                // undeletable, and it must not be destroyed either.
                 if ($e->getCode() !== 1794500008) {
                     throw $e;
                 }
+
+                $kept = true;
             }
 
-            $this->store->destroy($identifier);
+            if (!$kept) {
+                $this->store->destroy($identifier);
+            }
         }
 
         try {
@@ -215,6 +221,13 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             }
 
             throw $e;
+        }
+
+        if ($kept) {
+            $this->logger->warning(
+                'nr-vault: the AWS secret under this name is not an nr-vault secret, so it was kept; only the registry row was deleted.',
+                ['secret' => $identifier],
+            );
         }
     }
 

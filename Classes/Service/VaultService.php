@@ -791,7 +791,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             }
         }
 
-        return $groups;
+        // Each group is one relation row, and TYPO3 keys the relation tables
+        // on (uid_local, uid_foreign).
+        return array_values(array_unique($groups));
     }
 
     private function coerceToString(mixed $raw): string
