@@ -94,12 +94,13 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
     {
         $vaultService      = $this->get(VaultServiceInterface::class);
         $encryptionService = $this->get(EncryptionServiceInterface::class);
-        $hook              = $this->createHookWithVaultFields('tx_test', ['secret_field']);
+        $hook              = $this->createHookWithVaultFields('pages', ['title']);
 
         // Pre-create the secret
         $vaultIdentifier = $this->generateUuidV7();
         $originalValue   = 'original-value';
         $vaultService->store($vaultIdentifier, $originalValue);
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier);
 
         try {
             $originalChecksum = $encryptionService->calculateChecksum($originalValue);
@@ -107,19 +108,19 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             // Update: field array has new value + existing identifier + checksum
             $newValue   = 'rotated-value';
             $fieldArray = [
-                'secret_field' => [
+                'title' => [
                     'value'             => $newValue,
                     '_vault_identifier' => $vaultIdentifier,
                     '_vault_checksum'   => $originalChecksum,
                 ],
             ];
 
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99);
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid);
             // After pre-processing the identifier must still be the existing one
-            self::assertSame($vaultIdentifier, $fieldArray['secret_field'], 'Existing identifier must be preserved');
+            self::assertSame($vaultIdentifier, $fieldArray['title'], 'Existing identifier must be preserved');
 
             $dataHandler = $this->createDataHandler();
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $dataHandler);
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $dataHandler);
 
             $retrieved = $vaultService->retrieve($vaultIdentifier);
             self::assertSame($newValue, $retrieved, 'Vault must contain rotated secret value');
@@ -265,15 +266,16 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $this->setUpVaultFieldPermissionUser();
 
         $vaultService = $this->get(VaultServiceInterface::class);
-        $hook         = $this->createHookWithVaultFields('tx_test', ['secret_unrestricted']);
+        $hook         = $this->createHookWithVaultFields('pages', ['title']);
 
         $vaultIdentifier = $this->generateUuidV7();
         $vaultService->store($vaultIdentifier, 'original-value');
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier);
 
         try {
             $newValue   = 'value-from-regular-save';
             $fieldArray = [
-                'secret_unrestricted' => [
+                'title' => [
                     'value'             => $newValue,
                     '_vault_identifier' => $vaultIdentifier,
                     '_vault_checksum'   => hash('sha256', $vaultIdentifier),
@@ -281,10 +283,10 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             ];
 
             $dataHandler = $this->createDataHandler();
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99, $dataHandler);
-            self::assertSame($vaultIdentifier, $fieldArray['secret_unrestricted'], 'Existing identifier must be preserved');
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid, $dataHandler);
+            self::assertSame($vaultIdentifier, $fieldArray['title'], 'Existing identifier must be preserved');
 
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $dataHandler);
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $dataHandler);
 
             self::assertSame(
                 $newValue,
@@ -576,6 +578,18 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $cacheProperty->setValue($hook, [$table => $vaultFields]);
 
         return $hook;
+    }
+
+    /**
+     * A live row of $table whose `title` holds $identifier, so the hook
+     * finds the identifier the record itself stores. Returns its uid.
+     */
+    private function insertRecordHolding(string $table, string $identifier): int
+    {
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable($table);
+        $connection->insert($table, ['pid' => 0, 'title' => $identifier]);
+
+        return (int) $connection->lastInsertId();
     }
 
     /**

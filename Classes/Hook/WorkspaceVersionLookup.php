@@ -16,6 +16,7 @@ use TYPO3\CMS\Core\Information\Typo3Version;
 
 use function is_array;
 use function is_numeric;
+use function is_string;
 use function property_exists;
 
 /**
@@ -97,7 +98,9 @@ final readonly class WorkspaceVersionLookup
      * failing lookup throws.
      *
      * Only versions of the given live records count, never a version of
-     * another record that happens to hold the identifier.
+     * another record that happens to hold the identifier. A translation
+     * created inside a workspace has no live original (`t3ver_oid` 0) and
+     * counts through its translation pointer.
      *
      * @param list<int> $liveUids the live records whose versions are meant
      *
@@ -112,13 +115,21 @@ final readonly class WorkspaceVersionLookup
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
 
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca      = $GLOBALS['TCA'] ?? [];
+        $pointer  = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $ofRecord = [$queryBuilder->expr()->in('t3ver_oid', $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY))];
+        if (is_string($pointer) && $pointer !== '') {
+            $ofRecord[] = $queryBuilder->expr()->in($pointer, $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY));
+        }
+
         $rows = $queryBuilder
             ->select('uid', 't3ver_wsid', 't3ver_oid')
             ->from($table)
             ->where(
                 $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
                 $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
-                $queryBuilder->expr()->in('t3ver_oid', $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY)),
+                $queryBuilder->expr()->or(...$ofRecord),
             )
             ->orderBy('uid')
             ->executeQuery()

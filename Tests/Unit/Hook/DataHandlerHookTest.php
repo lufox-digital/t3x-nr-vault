@@ -225,6 +225,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function preProcessFieldArrayKeepsExistingUuidForUpdate(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -351,6 +352,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function aRotateBuildsNoRecordLink(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -405,6 +407,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function afterDatabaseOperationsRotatesExistingSecret(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -472,6 +475,76 @@ final class DataHandlerHookTest extends TestCase
         $this->clearAndPersist();
 
         self::assertSame([['tx_test', ['api_key' => ''], ['uid' => 8]], ['tx_test', ['api_key' => ''], ['uid' => 9]]], $updated);
+    }
+
+    /**
+     * A translatable table without workspace support has no t3ver_* columns:
+     * a live clear must not look for versions, so it queries none and logs no
+     * error.
+     */
+    #[Test]
+    public function aLiveClearOnATableWithoutWorkspaceSupportQueriesNoVersions(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $GLOBALS['TCA']['tx_test']['ctrl']['transOrigPointerField'] = 'l10n_parent';
+        $this->stubConnection();
+        $criteria = [];
+        $this->connection->method('select')->willReturnCallback(
+            function (array $columns, string $table, array $where = []) use (&$criteria): Result {
+                $criteria[] = $where;
+
+                return $this->createMock(Result::class);
+            },
+        );
+        $this->dataHandler->expects(self::never())->method('log');
+
+        $this->clearAndPersist();
+
+        foreach ($criteria as $where) {
+            self::assertArrayNotHasKey('t3ver_wsid', $where, 'No version column is queried on a table without workspace support');
+        }
+    }
+
+    /**
+     * A rotate names an identifier too: a foreign one rotates nothing and
+     * writes nothing into this record.
+     */
+    #[Test]
+    public function aRotateSubmittingAForeignIdentifierIsRefused(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->stubConnection();
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 42, 2, null, 1, self::stringContains('does not belong to this record'));
+
+        $fieldArray = ['api_key' => ['value' => 'hijacked', '_vault_identifier' => self::SECOND_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $this->dataHandler);
+
+        self::assertArrayNotHasKey('api_key', $fieldArray, 'The field is not written');
+    }
+
+    /**
+     * In a workspace the identifier is compared with the record's own
+     * version; a live row without a version is the fallback.
+     */
+    #[Test]
+    public function aWorkspaceWriteIsComparedWithTheRecordsOwnVersion(): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 7, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($version, ['api_key' => ''], $version);
+        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 8, 2, null, 1, self::stringContains('does not belong to this record'));
+
+        $fieldArray = ['api_key' => ['value' => 'hijacked', '_vault_identifier' => self::SECOND_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 8, $this->dataHandler);
+
+        self::assertArrayNotHasKey('api_key', $fieldArray, 'The field is not written');
     }
 
     /**
@@ -711,14 +784,12 @@ final class DataHandlerHookTest extends TestCase
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
 
-        $connection = $this->createMock(Connection::class);
-        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
-
         $flashMessageQueue = $this->createMock(FlashMessageQueue::class);
         $this->flashMessageService->method('getMessageQueueByIdentifier')->willReturn($flashMessageQueue);
 
         $crafted = self::EXISTING_UUID
             . "\nMon, 01 Jan 2035 00:00:00 +0000 [ALERT] request=\"0\" component=\"forged\": owned\r\n\x07";
+        $this->stubConnection(['api_key' => $crafted, 't3ver_wsid' => 0, 't3ver_oid' => 0]);
 
         $fieldArray = [
             'api_key' => [
@@ -837,6 +908,9 @@ final class DataHandlerHookTest extends TestCase
             ->expects(self::once())
             ->method('update')
             ->with('tx_test', ['api_key' => $existingUuid], ['uid' => 42]);
+        $stored = $this->createMock(Result::class);
+        $stored->method('fetchAssociative')->willReturn(['api_key' => $existingUuid]);
+        $connection->method('select')->willReturn($stored);
         $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
 
         // Mock flash message queue
@@ -1746,6 +1820,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function afterDatabaseOperationsHandlesStatusUpdate(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -3051,7 +3126,8 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->mockRows(['t3ver_wsid' => 1, 't3ver_oid' => 0, 'api_key' => self::EXISTING_UUID]);
+        $row                        = ['t3ver_wsid' => 1, 't3ver_oid' => 0, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($row, $row);
         $this->dataHandler->expects(self::never())->method('log');
 
         $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
@@ -3062,14 +3138,14 @@ final class DataHandlerHookTest extends TestCase
 
     /**
      * In the live workspace a write rotates the submitted identifier and
-     * reads no live record.
+     * reads only its own row.
      */
     #[Test]
-    public function aLiveWorkspaceWriteReadsNoLiveRecord(): void
+    public function aLiveWorkspaceWriteReadsOnlyItsOwnRow(): void
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(0);
-        $this->connectionPool->expects(self::never())->method('getConnectionForTable');
+        $this->stubConnection();
 
         $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
@@ -3272,7 +3348,7 @@ final class DataHandlerHookTest extends TestCase
         $workspace->method('fetchOne')->willReturn('Draft workspace');
         $stored = $this->createMock(Result::class);
         $stored->method('fetchOne')->willReturn(self::EXISTING_UUID);
-        $stored->method('fetchAssociative')->willReturn($row ?? false);
+        $stored->method('fetchAssociative')->willReturn($row ?? ['api_key' => self::EXISTING_UUID, 't3ver_wsid' => 0, 't3ver_oid' => 0]);
         $stored->method('fetchFirstColumn')->willReturn([]);
         $this->connection->method('select')->willReturnCallback(
             static fn (array $columns, string $table): Result => $table === 'sys_workspace' ? $workspace : $stored,

@@ -549,6 +549,105 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * A translation created inside a workspace is a new record (no live
+     * original) that points at the default record and carries its identifier.
+     */
+    #[Test]
+    public function aLiveClearEmptiesATranslationLocalizedInAWorkspaceAndPublishingKeepsItEmpty(): void
+    {
+        $actionService = new ActionService();
+        $created       = $actionService->createNewRecord(self::TRANSLATED_TABLE, 1, ['title' => 'Default record', 'api_token' => 'live-' . bin2hex(random_bytes(8))]);
+        $createdUids   = $created[self::TRANSLATED_TABLE] ?? null;
+        self::assertIsArray($createdUids);
+        $defaultUid = $createdUids[0] ?? null;
+        self::assertIsInt($defaultUid);
+        $liveId = $this->tokenOf($defaultUid);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $localized     = $actionService->localizeRecord(self::TRANSLATED_TABLE, $defaultUid, 1);
+        $localizedUids = $localized[self::TRANSLATED_TABLE] ?? null;
+        self::assertIsArray($localizedUids);
+        $translationUid = $localizedUids[$defaultUid] ?? null;
+        self::assertIsInt($translationUid);
+        self::assertSame($liveId, $this->tokenOf($translationUid), 'The workspace translation shares the live identifier');
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $defaultUid, ['api_token' => $this->clearValue($liveId)]);
+        self::assertSame('', $this->tokenOf($translationUid), 'The workspace translation is emptied');
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->publishRecord(self::TRANSLATED_TABLE, $translationUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->tokenOf($translationUid), 'The published translation is empty');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The old secret does not come back');
+    }
+
+    /**
+     * A write names an identifier the form carried. Every update of an
+     * existing secret, a rotate as well as a clear, acts only on the
+     * identifier the record stores: a foreign one changes nothing in the
+     * other record and is refused.
+     */
+    #[Test]
+    public function aRotateSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService = new ActionService();
+        $foreignValue  = 'foreign-' . bin2hex(random_bytes(8));
+        $ownValue      = 'own-' . bin2hex(random_bytes(8));
+        $foreignUid    = $this->createLiveRecord($actionService, ['api_key' => $foreignValue]);
+        $foreignId     = $this->fieldOf($foreignUid);
+        $ownUid        = $this->createLiveRecord($actionService, ['api_key' => $ownValue]);
+        $ownId         = $this->fieldOf($ownUid);
+        $errorsBefore  = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('hijacked', $foreignId, $foreignValue)]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other record keeps its identifier');
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId), 'Its own secret is not rotated either');
+        self::assertGreaterThan($errorsBefore, $this->errorLogEntries(), 'The refusal is logged as an error');
+    }
+
+    /**
+     * In a workspace the comparison is made with the record's own version, or
+     * with the live row where there is none: a rotate or a clear that names
+     * another record's identifier is refused there too.
+     */
+    #[Test]
+    public function aWorkspaceWriteSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService = new ActionService();
+        $foreignValue  = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignUid    = $this->createLiveRecord($actionService, ['api_key' => $foreignValue]);
+        $foreignId     = $this->fieldOf($foreignUid);
+        $ownUid        = $this->createLiveRecord($actionService, []);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $draftValue = 'draft-' . bin2hex(random_bytes(8));
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $draftValue]);
+        $ownVersion = $this->versionUidOf($ownUid);
+        $ownId      = $this->fieldOf($ownVersion);
+        self::assertNotSame('', $ownId, 'The version holds a secret of its own');
+        self::assertNotSame($foreignId, $ownId);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('rotated', $ownId, $draftValue)]);
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($ownId), "A rotate of the version's own secret still works");
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('hijacked', $foreignId, $foreignValue)]);
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($foreignId)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is neither rotated nor deleted");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other live record keeps its identifier');
+        self::assertSame($ownId, $this->fieldOf($ownVersion), 'The version keeps its own identifier');
+        self::assertSame('rotated', $vault->retrieve($ownId), 'Its own secret survives');
+    }
+
+    /**
      * Only versions of the cleared record (and its translations) are emptied,
      * even when a version of another record holds the same identifier.
      */

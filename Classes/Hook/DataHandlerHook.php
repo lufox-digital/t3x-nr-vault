@@ -240,10 +240,10 @@ final class DataHandlerHook
                 continue;
             }
 
-            // A clear acts on the identifier the live row stores, never on the
-            // one the form submits: a foreign identifier would delete another
-            // record's secret and empty its versions.
-            if (!$this->clearMatchesStoredIdentifier($table, $fieldName, $pending, $id, $dataHandler)) {
+            // An update acts on the identifier the record itself stores, never on
+            // the one the form submits: a foreign identifier would rotate or
+            // delete another record's secret.
+            if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, $pending, $id, $dataHandler)) {
                 unset($fieldArray[$fieldName]);
                 continue;
             }
@@ -654,23 +654,25 @@ final class DataHandlerHook
     }
 
     /**
-     * Is this clear, outside a workspace, for the identifier the live row
-     * stores in the field? Anything else is refused and logged as an error the
-     * editor sees; a failing lookup refuses too. Other writes pass.
+     * Does the identifier an update of an existing secret submits (a rotate
+     * or a clear) belong to this record? Only the identifier the record
+     * itself stores counts, never the one the form carries: a foreign one
+     * would rotate or delete another record's secret and write it into this
+     * one. Refused writes are logged as an error the editor sees; a failing
+     * lookup refuses too. A new secret submits no identifier and passes.
      */
-    private function clearMatchesStoredIdentifier(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler): bool
+    private function submittedIdentifierBelongsToRecord(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler): bool
     {
-        if ($pending->value !== '' || $pending->identifier === ''
-            || ($dataHandler instanceof DataHandler && $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0)
-        ) {
+        if ($pending->isNew || $pending->identifier === '') {
             return true;
         }
 
         try {
-            $stored = is_numeric($id) ? $this->storedValueOf($table, $fieldName, (int) $id) : '';
+            $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
+            $stored    = is_numeric($id) ? $this->storedValueOf($table, $fieldName, (int) $id, $workspace) : '';
         } catch (Throwable $e) {
             if ($dataHandler instanceof DataHandler) {
-                $this->logVaultLookupFailure($dataHandler, $e, $table, is_numeric($id) ? (int) $id : 0, 'clear_stored_lookup', 'Field "' . $fieldName . '" was not cleared and its secret was left unchanged.');
+                $this->logVaultLookupFailure($dataHandler, $e, $table, is_numeric($id) ? (int) $id : 0, 'stored_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
             }
 
             return false;
@@ -688,7 +690,7 @@ final class DataHandlerHook
                 2,
                 null,
                 1,
-                'Vault field "' . $fieldName . '" was not cleared: the identifier submitted does not belong to this record. Nothing was changed.',
+                'Vault field "' . $fieldName . '" was not saved: the identifier submitted does not belong to this record. Nothing was changed.',
             );
         }
 
@@ -696,15 +698,25 @@ final class DataHandlerHook
     }
 
     /**
-     * What the row itself stores in the field; '' for a row that does not
-     * exist. A failing lookup throws.
+     * What the record itself stores in the field: in the live workspace the
+     * row, in a workspace the record's own version of $workspace, or the live
+     * row where there is none. '' for a row that does not exist. A failing
+     * lookup throws.
      */
-    private function storedValueOf(string $table, string $fieldName, int $uid): string
+    private function storedValueOf(string $table, string $fieldName, int $uid, int $workspace): string
     {
-        $value = $this->connectionPool
-            ->getConnectionForTable($table)
-            ->select([$fieldName], $table, ['uid' => $uid])
-            ->fetchOne();
+        $connection = $this->connectionPool->getConnectionForTable($table);
+        if ($workspace > 0) {
+            $row = $connection->select(['t3ver_wsid', $fieldName], $table, ['uid' => $uid])->fetchAssociative();
+            if (is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
+                $version = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace);
+                $row     = $version ?? $row;
+            }
+        } else {
+            $row = $connection->select([$fieldName], $table, ['uid' => $uid])->fetchAssociative();
+        }
+
+        $value = is_array($row) ? ($row[$fieldName] ?? '') : '';
 
         return is_string($value) ? $value : '';
     }
@@ -747,7 +759,7 @@ final class DataHandlerHook
     private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler): void
     {
         try {
-            if ($this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0) {
+            if (!$this->workspaceVersionLookup->isWorkspaceAware($table) || $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0) {
                 return;
             }
 
@@ -762,7 +774,7 @@ final class DataHandlerHook
             foreach ($versions as $version) {
                 $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
                 if ($this->mayAccessWorkspace($dataHandler, $version['workspace'])) {
-                    $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . $version['live'];
+                    $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
                 } else {
                     ++$hidden;
                 }

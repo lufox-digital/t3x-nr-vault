@@ -1,1 +1,2 @@
 - Empty a vault field in the workspace versions that still hold its identifier when the field is cleared on the live record, after the secret is deleted, and tell the editor which workspaces and records were emptied, so publishing such a version no longer gives the live record an identifier without a secret (#609).
+- Refuse a rotate or a clear that submits an identifier the record does not store, so a forged form value cannot rotate or delete another record's secret.
