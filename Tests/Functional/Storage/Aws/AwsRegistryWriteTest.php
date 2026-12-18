@@ -296,6 +296,83 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
         );
     }
 
+    /**
+     * Without a transaction of its own the adapter removes the row again. A
+     * soft delete would collide with an earlier deleted row of the same
+     * identifier on the unique key over identifier and deleted.
+     */
+    #[Test]
+    public function aCreateWhoseAwsWriteFailsInACallersTransactionRemovesItsRowBesideADeletedOne(): void
+    {
+        $this->registry->delete($this->seedRow());
+        $this->logger->expects(self::never())->method('critical');
+        $this->aws->expects(self::once())->method('create')->willThrowException(
+            new SimulatedFailureException('AWS refused the create', 9864394463),
+        );
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('AWS refusal must reach the caller.');
+        } catch (SimulatedFailureException) {
+            $connection->commit();
+        } finally {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+        }
+
+        self::assertNull($this->registry->findByIdentifierIncludingDisabled(self::NAME));
+        self::assertSame(1, $this->rowCount('tx_nrvault_secret', 'identifier', self::NAME));
+        self::assertSame(0, $this->rowCount('tx_nrvault_secret_begroups_mm', 'uid_foreign', 3));
+        self::assertSame(0, $this->rowCount('tx_nrvault_secret_writegroups_mm', 'uid_foreign', 4));
+        self::assertNull($this->journal->take('aws', self::NAME));
+    }
+
+    /**
+     * PostgreSQL aborts a transaction at the first failed statement. The
+     * refused insert must not take the caller's transaction with it.
+     */
+    #[Test]
+    public function aCreateOfATakenIdentifierLeavesTheCallersTransactionUsable(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('The registry must reject the taken identifier.');
+        } catch (SecretAlreadyExistsException) {
+            self::assertSame(1, $this->rowCount('tx_nrvault_secret', 'identifier', self::NAME));
+            $connection->commit();
+        } finally {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+        }
+
+        $this->assertRegistryState('old', [1], [2]);
+    }
+
+    /**
+     * Counts every row, soft-deleted ones included.
+     */
+    private function rowCount(string $table, string $column, int|string $value): int
+    {
+        $count = $this->getConnectionPool()->getConnectionForTable($table)
+            ->executeQuery('SELECT COUNT(*) FROM ' . $table . ' WHERE ' . $column . ' = ?', [$value])
+            ->fetchOne();
+
+        return is_numeric($count) ? (int) $count : -1;
+    }
+
     private function expectNoAwsChange(): void
     {
         $this->logger->expects(self::never())->method('critical');

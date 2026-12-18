@@ -58,7 +58,9 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
         }
 
         try {
-            return $this->secretRepository->save($secret);
+            return $this->secretRepository instanceof SecretRepository
+                ? $this->secretRepository->saveNew($secret)
+                : $this->secretRepository->save($secret);
         } catch (UniqueConstraintViolationException $e) {
             throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier(), $e);
         }
@@ -70,7 +72,8 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
      * external store is touched. When publishing fails, the row does not stay.
      *
      * Without a transaction this adapter can own (a custom repository, split
-     * connections, a caller-owned transaction) the row is deleted again.
+     * connections, a caller-owned transaction) the row is removed again, with
+     * its group rows; a custom repository soft-deletes it through delete().
      *
      * @internal
      *
@@ -108,7 +111,7 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
             $publish();
         } catch (Throwable $e) {
             try {
-                $this->secretRepository->delete($saved);
+                $this->discard($saved);
             } catch (Throwable $deleteFailure) {
                 throw new VaultException(
                     sprintf('The value of secret "%s" was not stored, and its record could not be removed (%s). Delete the secret before creating it again.', $row->getIdentifier(), $deleteFailure->getMessage()),
@@ -242,5 +245,20 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
     public function sharesConnection(Connection $connection): bool
     {
         return $this->secretRepository instanceof SecretRepository && $this->secretRepository->sharesConnection($connection);
+    }
+
+    /**
+     * The stock repository removes the row and its group rows outright; a
+     * custom repository has only its own delete().
+     */
+    private function discard(Secret $saved): void
+    {
+        if ($this->secretRepository instanceof SecretRepository) {
+            $this->secretRepository->discardNew($saved);
+
+            return;
+        }
+
+        $this->secretRepository->delete($saved);
     }
 }

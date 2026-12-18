@@ -234,6 +234,48 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     }
 
     /**
+     * Insert a new secret so that a refused insert leaves an enclosing
+     * transaction usable. PostgreSQL aborts a transaction at its first failed
+     * statement, so inside one the insert runs under a savepoint that the
+     * failure rolls back to.
+     *
+     * @internal
+     */
+    public function saveNew(Secret $secret): Secret
+    {
+        $connection = $this->getConnection();
+        if (!$connection->isTransactionActive()) {
+            return $this->save($secret);
+        }
+
+        return $connection->transactional(fn (): Secret => $this->save($secret));
+    }
+
+    /**
+     * Remove a secret that {@see saveNew()} inserted and nobody has read, with
+     * both group tiers. A soft delete would collide with an earlier deleted
+     * row of the same identifier on the unique key over identifier and
+     * deleted. The group rows go first: a row left behind is named by the
+     * caller, group rows left behind would grant access to a later secret
+     * that reuses the UID.
+     *
+     * @internal
+     */
+    public function discardNew(Secret $secret): void
+    {
+        $uid = $secret->getUid();
+        if ($uid === null) {
+            return;
+        }
+
+        foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
+            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
+        }
+
+        $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $uid]);
+    }
+
+    /**
      * Set a record's availability, addressed by UID.
      *
      * The counterpart of {@see incrementReadCount()} for the `hidden` column:
