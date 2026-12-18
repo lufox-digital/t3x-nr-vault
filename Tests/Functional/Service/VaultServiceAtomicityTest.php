@@ -226,7 +226,7 @@ final class VaultServiceAtomicityTest extends AbstractVaultFunctionalTestCase
                 'The compensation must not roll back a read that committed in the window.',
             );
 
-            foreach (['hidden', 'tstamp', 'read_count', 'last_read_at'] as $expected) {
+            foreach (['hidden', 'tstamp', 'revision', 'read_count', 'last_read_at'] as $expected) {
                 unset($before[$expected], $after[$expected]);
             }
 

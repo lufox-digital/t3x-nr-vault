@@ -13,6 +13,7 @@ use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -443,8 +444,9 @@ final class SecretRepositoryTest extends TestCase
             ->with(
                 'tx_nrvault_secret',
                 self::anything(),
-                ['uid' => 42],
-            );
+                ['uid' => 42, 'revision' => 0],
+            )
+            ->willReturn(1);
 
         // save() clears BOTH MM tiers (read + write) for the secret's uid,
         // so delete() is called once per MM table with the same criteria.
@@ -460,6 +462,59 @@ final class SecretRepositoryTest extends TestCase
             );
 
         $this->subject->save($secret);
+    }
+
+    #[Test]
+    public function saveRefusesAnUpdateThatMatchesNoRowAndWritesNoGroups(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+
+        $secret = $this->newEncryptedSecret('stale-secret', uid: 42, allowedGroups: [3]);
+
+        $connection
+            ->expects(self::once())
+            ->method('update')
+            ->with('tx_nrvault_secret', self::anything(), ['uid' => 42, 'revision' => 0])
+            ->willReturn(0);
+        $connection->expects(self::never())->method('delete');
+        $connection->expects(self::never())->method('insert');
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($secret);
+    }
+
+    #[Test]
+    public function saveWritesTheNextRevisionAndReturnsTheEntityAtIt(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+
+        $secret = new Secret(
+            identifier: 'revisioned',
+            uid: 42,
+            encryptedValue: 'encrypted',
+            encryptedDek: 'dek',
+            dekNonce: 'deknonce',
+            valueNonce: 'valuenonce',
+            encryptionVersion: 1,
+            valueChecksum: str_repeat('c', 64),
+            revision: 4,
+        );
+
+        $written = null;
+        $connection
+            ->expects(self::once())
+            ->method('update')
+            ->willReturnCallback(static function (string $table, array $data, array $criteria) use (&$written): int {
+                $written = [$data['revision'] ?? null, $criteria];
+
+                return 1;
+            });
+
+        $saved = $this->subject->save($secret);
+
+        self::assertSame([5, ['uid' => 42, 'revision' => 4]], $written);
+        self::assertSame(5, $saved->getRevision());
     }
 
     #[Test]
@@ -485,11 +540,10 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static fn (array $data): bool => $data['deleted'] === 1 && isset($data['tstamp'])),
-                ['uid' => 42],
+                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42),
             );
 
         $this->subject->delete($secret);
@@ -509,16 +563,10 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static function (array $data): bool {
-                    $keys = array_keys($data);
-                    sort($keys);
-
-                    return $keys === ['hidden', 'tstamp'] && $data['hidden'] === 1;
-                }),
-                ['uid' => 42],
+                'UPDATE tx_nrvault_secret SET hidden = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42),
             );
 
         $this->subject->setHidden(42, true);
@@ -531,11 +579,10 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static fn (array $data): bool => $data['hidden'] === 0),
-                ['uid' => 7],
+                'UPDATE tx_nrvault_secret SET hidden = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 0 && $values[2] === 7),
             );
 
         $this->subject->setHidden(7, false);
@@ -1128,7 +1175,7 @@ final class SecretRepositoryTest extends TestCase
 
         // 1 update on the secret row, 2 inserts on the read-tier MM table for
         // the 2 read groups. The write tier is empty, so it adds no inserts.
-        $connection->expects(self::once())->method('update');
+        $connection->expects(self::once())->method('update')->willReturn(1);
         $connection->expects(self::exactly(2))->method('insert')
             ->with(
                 'tx_nrvault_secret_begroups_mm',

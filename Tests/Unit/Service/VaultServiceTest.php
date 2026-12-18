@@ -2265,7 +2265,11 @@ final class VaultServiceTest extends TestCase
             ->method('encrypt')
             ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
 
-        $this->adapter->method('retrieve')->willReturn($existing);
+        // A fresh adapter double: the shared one answers store() with its
+        // argument, and the registry answers with the next revision.
+        $adapter = $this->createMock(VaultAdapterInterface::class);
+        $adapter->method('retrieve')->willReturn($existing);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($existing);
         $this->accessControlService->method('canWrite')->willReturn(true);
 
         $this->auditLogService
@@ -2275,22 +2279,23 @@ final class VaultServiceTest extends TestCase
         // On update, the compensating action restores the prior instance:
         // store() is called twice — once for the mutation, once to restore.
         $storeArgs = [];
-        $this->adapter
+        $adapter
             ->expects(self::exactly(2))
             ->method('store')
             ->willReturnCallback(static function (Secret $s) use (&$storeArgs): Secret {
                 $storeArgs[] = $s;
 
-                return $s;
+                return $s->withRevision($s->getRevision() + 1);
             });
 
         $this->expectException(AuditWriteException::class);
 
         try {
-            $this->subject->store('rollback_update', 'new-value');
+            $this->serviceWith($adapter)->store('rollback_update', 'new-value');
         } finally {
-            // The second (compensating) store must be the original $existing.
-            self::assertSame($existing, $storeArgs[1] ?? null);
+            // The second (compensating) store is the original $existing, at
+            // the revision the first store wrote, or the registry refuses it.
+            self::assertEquals($existing->withRevision(1), $storeArgs[1] ?? null);
         }
     }
 
@@ -2308,11 +2313,12 @@ final class VaultServiceTest extends TestCase
             ->method('log')
             ->willThrowException(new AuditWriteException(self::AUDIT_WRITE_ERROR, 1747825331));
 
-        // Compensating action: re-insert the just-deleted record.
+        // Compensating action: re-insert the just-deleted record. The delete
+        // advanced the revision once, and the restore names that revision.
         $this->adapter
             ->expects(self::once())
             ->method('store')
-            ->with($secret)
+            ->with(self::equalTo($secret->withRevision(1)))
             ->willReturnArgument(0);
 
         $this->expectException(AuditWriteException::class);
@@ -2325,7 +2331,9 @@ final class VaultServiceTest extends TestCase
     {
         $secret = $this->createSecretEntity('rollback_rotate', version: 1);
 
-        $this->adapter->method('retrieve')->willReturn($secret);
+        $adapter = $this->createMock(VaultAdapterInterface::class);
+        $adapter->method('retrieve')->willReturn($secret);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
         $this->accessControlService->method('canWrite')->willReturn(true);
 
         $this->encryptionService
@@ -2339,22 +2347,23 @@ final class VaultServiceTest extends TestCase
         // store() called twice: rotated value, then compensating restore of
         // the pre-rotation instance.
         $storeArgs = [];
-        $this->adapter
+        $adapter
             ->expects(self::exactly(2))
             ->method('store')
             ->willReturnCallback(static function (Secret $s) use (&$storeArgs): Secret {
                 $storeArgs[] = $s;
 
-                return $s;
+                return $s->withRevision($s->getRevision() + 1);
             });
 
         $this->expectException(AuditWriteException::class);
 
         try {
-            $this->subject->rotate('rollback_rotate', 'new-value', 'reason');
+            $this->serviceWith($adapter)->rotate('rollback_rotate', 'new-value', 'reason');
         } finally {
-            // The compensating store must be the original pre-rotation secret.
-            self::assertSame($secret, $storeArgs[1] ?? null);
+            // The compensating store is the original pre-rotation secret at
+            // the revision the rotation wrote.
+            self::assertEquals($secret->withRevision(1), $storeArgs[1] ?? null);
         }
     }
 

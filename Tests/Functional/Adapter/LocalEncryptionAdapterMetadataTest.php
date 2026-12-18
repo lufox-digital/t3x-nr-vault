@@ -91,7 +91,7 @@ final class LocalEncryptionAdapterMetadataTest extends FunctionalTestCase
         // `tstamp` moves by design (the record changed); `metadata` is the
         // change; `read_count` and `last_read_at` were moved by the concurrent
         // read and asserted above.
-        foreach (['metadata', 'tstamp', 'read_count', 'last_read_at'] as $expected) {
+        foreach (['metadata', 'tstamp', 'revision', 'read_count', 'last_read_at'] as $expected) {
             unset($before[$expected], $after[$expected]);
         }
 

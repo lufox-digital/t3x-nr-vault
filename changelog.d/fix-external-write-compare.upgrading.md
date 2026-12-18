@@ -1,0 +1,1 @@
+- Run the database schema update after deploying this version (Admin Tools > Maintenance > Analyze Database Structure, or `typo3 extension:setup`). It adds the `revision` column to `tx_nrvault_secret`; until then an update of an existing secret fails on the missing column. Rows that exist get revision 0 (#576).

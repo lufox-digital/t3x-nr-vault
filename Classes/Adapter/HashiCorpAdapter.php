@@ -24,6 +24,7 @@ use Netresearch\NrVault\Storage\InstallationMarker;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
 use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
 
 use function array_key_exists;
 use function in_array;
@@ -45,11 +46,15 @@ use function is_int;
  * not exist yet (or exists without a value, the FormEngine creation path) goes
  * to Vault.
  *
- * Write order is Vault first, then the row. A crash between the two leaves an
- * unreferenced Vault object, which the next store of the same identifier
- * overwrites. {@see create()} inserts the row first, so that an identifier that
- * is taken never reaches Vault. Delete order is the reverse of what would be convenient: Vault
- * first, then the row, so a delete that fails half-way can be repeated.
+ * A write goes to the row first, in a transaction this adapter owns, and then
+ * to Vault, so that an identifier that is taken ({@see create()}) or a store
+ * that was overtaken by another write (the row carries a revision, #576) never
+ * reaches Vault. Without such a transaction (a custom repository, split
+ * connections, a caller-owned transaction) the order is Vault first, then the
+ * row: a crash between the two leaves an unreferenced Vault object, which the
+ * next store of the same identifier overwrites, and a failed row write takes the
+ * Vault write back. Delete order is the reverse of what would be convenient:
+ * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
 final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
 {
@@ -136,15 +141,30 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // unreferenced one left by a crash). Only a key this call created is
         // destroyed again on failure; an adopted one is put back.
         $payload = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
-        if ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER) {
+        $bound   = $existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER;
+        $read    = null;
+        if ($bound) {
             $this->assertOwnsLocation($existing);
-            $previous = $this->readOwned($identifier);
+            $read = $this->readOwned($identifier);
+        }
+
+        $row        = $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier));
+        $connection = $this->registry->standaloneWriteConnection();
+        if ($connection instanceof Connection) {
+            return $this->updateThenPublish($connection, $row, $secret, $persistGroupRelations, $payload, $bound, $read);
+        }
+
+        // Custom repositories, split connections and caller-owned transactions
+        // have no commit boundary this adapter controls: Vault is written first
+        // and taken back if the row write fails, which includes a row write
+        // that was overtaken (#576).
+        if ($bound) {
+            $previous = $read;
             $version  = $this->put($identifier, $payload);
         } else {
             [$previous, $version] = $this->claimPath($identifier, $payload);
         }
 
-        $row = $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier));
         $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
 
         try {
@@ -303,6 +323,67 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     public function incrementReadCount(int $uid): void
     {
         $this->registry->incrementReadCount($uid);
+    }
+
+    /**
+     * The row is written before Vault, in the transaction this adapter owns:
+     * a write that was overtaken fails at the row, so it never reaches Vault,
+     * and of two writers that overlap, the second waits for the row lock of
+     * the first and then finds the revision it read replaced (#576). A Vault
+     * failure rolls the row back.
+     *
+     * Once Vault was written, a failure of the commit leaves the key as it is:
+     * the commit may have succeeded.
+     *
+     * @param array<string, mixed>      $payload
+     * @param array<string, mixed>|null $read    The earlier write of a row that is bound to Vault
+     */
+    private function updateThenPublish(
+        Connection $connection,
+        Secret $row,
+        Secret $secret,
+        bool $persistGroupRelations,
+        #[SensitiveParameter]
+        array $payload,
+        bool $bound,
+        #[SensitiveParameter]
+        ?array $read,
+    ): Secret {
+        $identifier = $row->getIdentifier();
+        $published  = false;
+
+        try {
+            $saved = $connection->transactional(function () use ($row, $persistGroupRelations, $identifier, $payload, $bound, $read, &$published): Secret {
+                $saved = $this->registry->store($row, $persistGroupRelations);
+                if ($bound) {
+                    $previous = $read;
+                    $version  = $this->put($identifier, $payload);
+                } else {
+                    [$previous, $version] = $this->claimPath($identifier, $payload);
+                }
+
+                $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+                $published = true;
+
+                return $saved;
+            });
+        } catch (Throwable $e) {
+            if ($published) {
+                // The row may have landed although the commit reported a
+                // failure, so the Vault key stays. SQLite may still hold the
+                // native transaction although DBAL reset its nesting level.
+                $connection->close();
+                $this->journal->forget(self::IDENTIFIER, $identifier);
+                $this->logger->critical(
+                    'nr-vault: registry commit uncertain after a HashiCorp Vault write. Check the secret before writing it again.',
+                    ['secret' => $identifier],
+                );
+            }
+
+            throw $e;
+        }
+
+        return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
     }
 
     /**

@@ -59,6 +59,9 @@ Same as ADR-053
     exists without a value, goes to AWS. Nothing migrates existing secrets.
 *   **Order of writes.** The stock registry saves the pointer and both group
     tiers in a database transaction before publishing the envelope (#587).
+    The update names the revision the writer read (the ``revision`` column,
+    #576): a store that was overtaken by another write is refused with a
+    :php:`ConcurrentModificationException` and never publishes a version.
     A rejected statement leaves the current AWS version untouched, even if
     the role cannot move staging labels. An AWS refusal rolls the database
     transaction back. The row stays locked during the remote write. The

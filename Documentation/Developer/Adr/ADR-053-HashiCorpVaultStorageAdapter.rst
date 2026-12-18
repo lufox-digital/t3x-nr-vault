@@ -63,12 +63,18 @@ envelope to Vault.
     stored locally before the switch stays local and keeps working; a new
     secret, and a row that exists without a value (the FormEngine creation
     path), goes to Vault. Nothing migrates existing secrets.
-*   **Order of writes.** On store, Vault is written first, then the row. A
-    failed first insert removes the Vault key it just wrote. A create-only
-    write (:php:`VaultService::create()`, #599) inserts the row first and
-    writes Vault only after the insert succeeded, so a create that loses the
-    identifier never touches the key; in the stock wiring the insert and the
-    Vault write share one database transaction. On delete, Vault is
+*   **Order of writes.** The row is written first and Vault second, in the
+    stock wiring inside one database transaction; the row write is the
+    decision. A create-only write (:php:`VaultService::create()`, #599) inserts
+    the row, so a create that loses the identifier never touches the key. An
+    update checks the row's ``revision`` column (#576): the row is updated only
+    if it still has the revision the writer read, and every write to the row
+    advances it. A store that was overtaken by another store, rotation, disable
+    or delete is refused with a :php:`ConcurrentModificationException` before it
+    reaches Vault, and the caller reads the secret again. Without a transaction
+    this adapter controls (a custom repository, split connections, a transaction
+    the caller owns), Vault is written first and taken back when the row write
+    fails or is refused. On delete, Vault is
     emptied first, then the row, so a half-finished delete can be repeated. KV
     v2 keeps versions; delete removes the key through the metadata path, so no
     version survives.

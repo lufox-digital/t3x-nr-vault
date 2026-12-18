@@ -12,12 +12,15 @@ namespace Netresearch\NrVault\Domain\Repository;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
 
+use function implode;
+use function is_int;
 use function is_string;
 
 /**
@@ -267,11 +270,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function setHidden(int $uid, bool $hidden): void
     {
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['hidden' => $hidden ? 1 : 0, 'tstamp' => time()],
-            ['uid' => $uid],
-        );
+        $this->advance($uid, ['hidden' => $hidden ? 1 : 0]);
     }
 
     /**
@@ -286,25 +285,19 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function setMetadata(int $uid, array $metadata): void
     {
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['metadata' => json_encode($metadata), 'tstamp' => time()],
-            ['uid' => $uid],
-        );
+        $this->advance($uid, ['metadata' => json_encode($metadata)]);
     }
 
     public function delete(Secret $secret): void
     {
-        if ($secret->getUid() === null) {
+        $uid = $secret->getUid();
+        if ($uid === null) {
             return;
         }
 
-        // Soft delete
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['deleted' => 1, 'tstamp' => time()],
-            ['uid' => $secret->getUid()],
-        );
+        // Soft delete. It advances the revision, so a write that read the
+        // secret before this delete is refused instead of undoing it.
+        $this->advance($uid, ['deleted' => 1]);
     }
 
     /**
@@ -623,6 +616,31 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         return $this->getConnection() === $connection && $this->getMmConnection(self::MM_TABLE_NAME) === $connection && $this->getMmConnection(self::MM_WRITE_TABLE_NAME) === $connection;
     }
 
+    /**
+     * Change single columns of a row and advance its revision, which makes any
+     * write that read the row earlier stale. The revision is not compared:
+     * these writes do not depend on what they read.
+     *
+     * @param array<string, int|string|false> $columns column => value
+     */
+    private function advance(int $uid, array $columns): void
+    {
+        $assignments = [];
+        $values      = [];
+        $types       = [];
+        foreach ($columns as $column => $value) {
+            $assignments[] = $column . ' = ?';
+            $values[]      = $value;
+            $types[]       = is_int($value) ? Connection::PARAM_INT : Connection::PARAM_STR;
+        }
+
+        $this->getConnection()->executeStatement(
+            'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE uid = ?',
+            [...$values, time(), $uid],
+            [...$types, Connection::PARAM_INT, Connection::PARAM_INT],
+        );
+    }
+
     private function write(Secret $secret, bool $persistGroupRelations, bool $refuseTakenIdentifier): Secret
     {
         $connection = $this->getConnection();
@@ -649,12 +667,22 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             $lastId = $connection->lastInsertId();
             $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0);
         } else {
-            // Update existing secret
-            $connection->update(
+            // Update existing secret, but only the revision this entity was
+            // read at. A write that was overtaken matches no row and is
+            // refused, so a concurrent store, rotation, disable or delete is
+            // never overwritten by a state derived from before it (#576).
+            $expected         = $secret->getRevision();
+            $data['revision'] = $expected + 1;
+            $affected         = $connection->update(
                 self::TABLE_NAME,
                 $data,
-                ['uid' => $secret->getUid()],
+                ['uid' => $secret->getUid(), 'revision' => $expected],
             );
+            if ($affected === 0) {
+                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+            }
+
+            $secret = $secret->withRevision($expected + 1);
         }
 
         // Update MM tables for the read-tier and write-tier groups.
