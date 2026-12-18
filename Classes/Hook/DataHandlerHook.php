@@ -386,7 +386,10 @@ final class DataHandlerHook
 
         // Read the whole row: the vault fields hold the UUIDs, and the FlexForm
         // preflight below resolves its data structure from the record-type
-        // columns.
+        // columns. The default restrictions skip a record that is already
+        // soft-deleted, so a delete of a record in the recycler collects
+        // nothing, and RecordDeleteCleanup never mistakes it for one this
+        // command deleted.
         $connection = $this->connectionPool
             ->getConnectionForTable($table);
 

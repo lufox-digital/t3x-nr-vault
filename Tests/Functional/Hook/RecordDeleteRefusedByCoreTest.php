@@ -96,6 +96,25 @@ final class RecordDeleteRefusedByCoreTest extends AbstractVaultFunctionalTestCas
     }
 
     /**
+     * A record already in the recycler: the delete command finds the row,
+     * core refuses it on page 2, and the row is soft-deleted before and after.
+     * Its secret stays, because this command deleted nothing.
+     */
+    #[Test]
+    public function aRefusedDeleteOfARecordAlreadyInTheRecyclerKeepsTheSecret(): void
+    {
+        $secret = $this->seedSecret();
+        $uid    = $this->seedRow('tx_nrvaulttest_record', self::FOREIGN_PAGE, ['api_key' => $secret, 'deleted' => '1']);
+
+        $this->runCoreDelete('tx_nrvaulttest_record', $uid);
+
+        self::assertSame(
+            ['record deleted' => 1, 'secret deleted' => 0],
+            ['record deleted' => $this->recordDeletedFlag($uid), 'secret deleted' => $this->secretDeletedFlag($secret)],
+        );
+    }
+
+    /**
      * The same user on their own page: core deletes, and the secrets go with
      * the record. This shows that page 2 is refused by core's page check,
      * not by the vault or the table permission.
