@@ -15,6 +15,7 @@ use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\VaultSecretInventoryTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -74,6 +75,7 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     protected array $coreExtensionsToLoad = [
         'backend',
         'frontend',
+        'workspaces',
     ];
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
@@ -298,6 +300,95 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * A rotate, a clear and an untouched save of the FlexForm field each
+     * submit an identifier. One that is another record's identifier rotates
+     * nothing, deletes nothing and is not written into this record's XML.
+     *
+     * @return iterable<string, array{array<string, string>}>
+     */
+    public static function foreignIdentifierSubmissions(): iterable
+    {
+        yield 'rotate' => [['value' => 'hijacked', '_vault_checksum' => 'checksum']];
+        yield 'clear' => [['value' => '', '_vault_checksum' => '']];
+        yield 'untouched save' => [['value' => '', '_vault_checksum' => 'checksum']];
+    }
+
+    /**
+     * @param array<string, string> $submission
+     */
+    #[Test]
+    #[DataProvider('foreignIdentifierSubmissions')]
+    public function aFlexFormWriteSubmittingAnotherRecordsIdentifierChangesNothing(array $submission): void
+    {
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $foreignUid   = $this->createContentElement($foreignValue);
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownUid       = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => $submission + ['_vault_identifier' => $foreignId]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is neither rotated nor deleted");
+        self::assertSame($foreignId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid), 'The other record keeps its identifier');
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId), 'Its own secret is not touched either');
+    }
+
+    /**
+     * In a workspace the identifier is compared with the XML of the record's
+     * own version: an untouched save of the version's own secret passes, and
+     * another record's identifier is refused.
+     */
+    #[Test]
+    public function aWorkspaceFlexFormWriteIsComparedWithTheRecordsOwnVersion(): void
+    {
+        $this->importCSVDataSet(__DIR__ . '/../Task/Fixtures/sys_workspace.csv');
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $this->createContentElement($foreignValue));
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $liveUid      = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $liveUid);
+        $ciphertext   = $this->ciphertextOf($ownId);
+
+        // The version created by this write carries the live XML, so it holds the live identifier.
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$liveUid => ['header' => 'Draft']]], []);
+        $dataHandler->process_datamap();
+        $versionUid = $this->versionUid($liveUid);
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $versionUid), 'The version holds the live identifier');
+
+        // Give the version a secret of its own, as a version that rotated one does.
+        $versionOwnId      = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $this->createContentElement('version-' . bin2hex(random_bytes(8))));
+        $versionCiphertext = $this->ciphertextOf($versionOwnId);
+        $connection        = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $versionXml        = $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$versionUid]);
+        self::assertIsString($versionXml);
+        $connection->update('tt_content', ['pi_flexform' => str_replace($ownId, $versionOwnId, $versionXml)], ['uid' => $versionUid]);
+        $errorsBefore = $this->errorCount();
+
+        $this->writeApiKey($liveUid, ['value' => '', '_vault_identifier' => $versionOwnId, '_vault_checksum' => 'checksum']);
+        self::assertSame($errorsBefore, $this->errorCount(), "An untouched save naming the version's own identifier is not refused");
+
+        $this->writeApiKey($liveUid, ['value' => 'hijacked', '_vault_identifier' => $ownId, '_vault_checksum' => 'checksum']);
+        self::assertSame($errorsBefore + 1, $this->errorCount(), "The live identifier is not the version's own and is refused");
+
+        $this->writeApiKey($liveUid, ['value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum']);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore + 2, $this->errorCount(), 'The foreign identifier is refused with an error');
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($versionOwnId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $versionUid), 'The version keeps the identifier it stores');
+        self::assertSame($ciphertext, $this->ciphertextOf($ownId), 'The live secret is not rotated');
+        self::assertSame($versionCiphertext, $this->ciphertextOf($versionOwnId), 'The version secret is not rotated');
+    }
+
+    /**
      * A record of the hard-deleting fixture table whose FlexForm column holds
      * one vault secret.
      */
@@ -424,6 +515,53 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
                 locale: de_DE.UTF-8
                 flag: de
             YAML);
+    }
+
+    /**
+     * @param array<string, string> $value
+     */
+    private function writeApiKey(int $uid, array $value): void
+    {
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => $value]]]]]]]], []);
+        $dataHandler->process_datamap();
+    }
+
+    private function ciphertextOf(string $identifier): string
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('tx_nrvault_secret');
+        $queryBuilder->getRestrictions()->removeAll();
+        $value = $queryBuilder->select('encrypted_value')->from('tx_nrvault_secret')->where(
+            $queryBuilder->expr()->eq('identifier', $queryBuilder->createNamedParameter($identifier)),
+        )->executeQuery()->fetchOne();
+
+        if (is_resource($value)) {
+            return (string) stream_get_contents($value);
+        }
+
+        self::assertIsString($value, 'Secret ' . $identifier . ' not found');
+
+        return $value;
+    }
+
+    private function versionUid(int $liveUid): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('tt_content');
+        $queryBuilder->getRestrictions()->removeAll();
+        $uid = $queryBuilder->select('uid')->from('tt_content')->where(
+            $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
+            $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(1, Connection::PARAM_INT)),
+        )->executeQuery()->fetchOne();
+        self::assertNotFalse($uid, 'The workspace save must have created a version');
+
+        return (int) $uid;
+    }
+
+    private function errorCount(): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('sys_log');
+
+        return (int) $queryBuilder->count('uid')->from('sys_log')->where($queryBuilder->expr()->gt('error', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)))->executeQuery()->fetchOne();
     }
 
     private function createContentElement(string $plaintext): int

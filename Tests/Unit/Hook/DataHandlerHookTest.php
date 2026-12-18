@@ -635,6 +635,43 @@ final class DataHandlerHookTest extends TestCase
         $this->clearAndPersist();
     }
 
+    /**
+     * Every version is emptied before the notice is built: a title lookup
+     * that throws after the first version must not leave the second holding
+     * the deleted identifier, and its log line must say the versions were
+     * emptied.
+     */
+    #[Test]
+    public function aFailingNoticeLookupLeavesNoVersionUnemptied(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 42], ['uid' => 9, 't3ver_wsid' => 2, 't3ver_oid' => 42]], null, true);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->dataHandler->BE_USER->method('checkWorkspace')->willReturn(['uid' => 1]);
+        $updated = [];
+        $this->connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$updated): int {
+                $updated[] = $identifier;
+
+                return 1;
+            },
+        );
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            42,
+            2,
+            null,
+            1,
+            self::logicalAnd(
+                self::stringContains('were emptied; the notice naming them could not be shown'),
+                self::logicalNot(self::stringContains('could not be emptied')),
+            ),
+        );
+
+        $this->clearAndPersist();
+
+        self::assertSame([['uid' => 8], ['uid' => 9]], $updated, 'Both versions are emptied');
+    }
+
     #[Test]
     public function afterDatabaseOperationsDeletesSecretWhenExplicitlyCleared(): void
     {
@@ -3317,8 +3354,9 @@ final class DataHandlerHookTest extends TestCase
      *
      * @param list<array<string, int>>  $versions
      * @param array<string, mixed>|null $row
+     * @param bool                      $titleLookupFails whether reading a workspace title throws
      */
-    private function mockVersionsHolding(array $versions, ?array $row = null): void
+    private function mockVersionsHolding(array $versions, ?array $row = null, bool $titleLookupFails = false): void
     {
         $this->mockVersionedTable();
 
@@ -3332,7 +3370,7 @@ final class DataHandlerHookTest extends TestCase
         $queryBuilder->method('executeQuery')->willReturn($queryResult);
         $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
 
-        $this->stubConnection($row);
+        $this->stubConnection($row, $titleLookupFails);
     }
 
     /**
@@ -3342,10 +3380,15 @@ final class DataHandlerHookTest extends TestCase
      *
      * @param array<string, mixed>|null $row
      */
-    private function stubConnection(?array $row = null): void
+    private function stubConnection(?array $row = null, bool $titleLookupFails = false): void
     {
         $workspace = $this->createMock(Result::class);
-        $workspace->method('fetchOne')->willReturn('Draft workspace');
+        if ($titleLookupFails) {
+            $workspace->method('fetchOne')->willThrowException(new RuntimeException('Title lookup down', 1797571303));
+        } else {
+            $workspace->method('fetchOne')->willReturn('Draft workspace');
+        }
+
         $stored = $this->createMock(Result::class);
         $stored->method('fetchOne')->willReturn(self::EXISTING_UUID);
         $stored->method('fetchAssociative')->willReturn($row ?? ['api_key' => self::EXISTING_UUID, 't3ver_wsid' => 0, 't3ver_oid' => 0]);
@@ -3403,6 +3446,7 @@ final class DataHandlerHookTest extends TestCase
             new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
             $recordLinkFactory,
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
+            $workspaceVersionLookup,
         );
 
         return new DataHandlerHook(

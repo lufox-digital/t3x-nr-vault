@@ -764,35 +764,69 @@ final class DataHandlerHook
             }
 
             $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $this->liveRecordsOf($table, $uid));
-            if ($versions === []) {
-                return;
-            }
-
-            $connection = $this->connectionPool->getConnectionForTable($table);
-            $emptied    = [];
-            $hidden     = 0;
-            foreach ($versions as $version) {
-                $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
-                if ($this->mayAccessWorkspace($dataHandler, $version['workspace'])) {
-                    $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
-                } else {
-                    ++$hidden;
-                }
-            }
-
-            if ($hidden > 0) {
-                $emptied[] = $hidden . ' version(s) in workspaces you cannot access';
-            }
-
-            $this->pendingSecretPersister->addFlashMessage(
-                'The secret of field "' . $fieldName . '" was deleted. The field was also emptied in the workspace versions that still held it ('
-                . implode('; ', $emptied) . '); publishing such a version publishes an empty field.',
-                'Vault secret removed from workspace versions',
-                ContextualFeedbackSeverity::WARNING,
-            );
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
+
+            return;
         }
+
+        if ($versions === []) {
+            return;
+        }
+
+        // Every version is emptied before anything else runs: the notice is
+        // built afterwards, so a failed lookup in it cannot leave a later
+        // version holding the deleted identifier.
+        $connection = $this->connectionPool->getConnectionForTable($table);
+        $emptied    = [];
+        foreach ($versions as $version) {
+            try {
+                $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
+                $emptied[] = $version;
+            } catch (Throwable $e) {
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace version ' . $table . ':' . $version['uid'] . ' that held it could not be emptied.');
+            }
+        }
+
+        if ($emptied === []) {
+            return;
+        }
+
+        try {
+            $this->announceEmptiedVersions($table, $fieldName, $emptied, $dataHandler);
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', 'The secret was deleted and the workspace versions that held it were emptied; the notice naming them could not be shown.');
+        }
+    }
+
+    /**
+     * Tell the editor which workspace versions a live clear emptied. Workspaces
+     * the backend user cannot access are counted, not named.
+     *
+     * @param list<array{uid: int, workspace: int, live: int}> $emptied
+     */
+    private function announceEmptiedVersions(string $table, string $fieldName, array $emptied, DataHandler $dataHandler): void
+    {
+        $named  = [];
+        $hidden = 0;
+        foreach ($emptied as $version) {
+            if ($this->mayAccessWorkspace($dataHandler, $version['workspace'])) {
+                $named[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
+            } else {
+                ++$hidden;
+            }
+        }
+
+        if ($hidden > 0) {
+            $named[] = $hidden . ' version(s) in workspaces you cannot access';
+        }
+
+        $this->pendingSecretPersister->addFlashMessage(
+            'The secret of field "' . $fieldName . '" was deleted. The field was also emptied in the workspace versions that still held it ('
+            . implode('; ', $named) . '); publishing such a version publishes an empty field.',
+            'Vault secret removed from workspace versions',
+            ContextualFeedbackSeverity::WARNING,
+        );
     }
 
     private function mayAccessWorkspace(DataHandler $dataHandler, int $workspace): bool
