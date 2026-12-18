@@ -64,7 +64,11 @@ envelope to Vault.
     secret, and a row that exists without a value (the FormEngine creation
     path), goes to Vault. Nothing migrates existing secrets.
 *   **Order of writes.** On store, Vault is written first, then the row. A
-    failed first insert removes the Vault key it just wrote. On delete, Vault is
+    failed first insert removes the Vault key it just wrote. A create-only
+    write (:php:`VaultService::create()`, #599) inserts the row first and
+    writes Vault only after the insert succeeded, so a create that loses the
+    identifier never touches the key; in the stock wiring the insert and the
+    Vault write share one database transaction. On delete, Vault is
     emptied first, then the row, so a half-finished delete can be repeated. KV
     v2 keeps versions; delete removes the key through the metadata path, so no
     version survives.

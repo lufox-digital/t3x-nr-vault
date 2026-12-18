@@ -16,6 +16,7 @@ use Exception;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Security\VaultPermission;
@@ -804,26 +805,33 @@ final readonly class MigrationController
         }
 
         try {
-            // store() on an identifier that exists rotates that secret: its
-            // value and record link would be replaced by this row's. Leave
-            // the row and the secret alone.
-            $outcome = self::ROW_IDENTIFIER_TAKEN;
-            if (!$this->identifierIsTaken($identifier)) {
-                $this->vaultService->store($identifier, $value, [
-                    // A workspace version is linked through its live uid.
-                    'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
-                ]);
-
-                // The column now holds the vault identifier, not the original value.
-                $updateBuilder = $this->connectionPool->getQueryBuilderForTable($table);
-                $updateBuilder
-                    ->update($table)
-                    ->set($column, $identifier)
-                    ->where($updateBuilder->expr()->eq('uid', $uid))
-                    ->executeStatement();
-
-                $outcome = self::ROW_MIGRATED;
+            // A secret that holds the identifier already, for example from a
+            // run that stopped before rewriting the column, is a collision and
+            // not an access denial: report it without asking create().
+            if ($this->identifierIsTaken($identifier)) {
+                return ['outcome' => self::ROW_IDENTIFIER_TAKEN, 'label' => $label];
             }
+
+            // create(), not store(): store() on an identifier that exists
+            // rotates that secret, so its value and record link would be
+            // replaced by this row's. create() also refuses one created after
+            // the check above.
+            $this->vaultService->create($identifier, $value, [
+                // A workspace version is linked through its live uid.
+                'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
+            ]);
+
+            // The column now holds the vault identifier, not the original value.
+            $updateBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+            $updateBuilder
+                ->update($table)
+                ->set($column, $identifier)
+                ->where($updateBuilder->expr()->eq('uid', $uid))
+                ->executeStatement();
+
+            $outcome = self::ROW_MIGRATED;
+        } catch (SecretAlreadyExistsException) {
+            $outcome = self::ROW_IDENTIFIER_TAKEN;
         } catch (Exception) {
             $outcome = self::ROW_FAILED;
         }

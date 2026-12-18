@@ -18,6 +18,7 @@ use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\InstallationMarker;
@@ -39,6 +40,10 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
     private const NAME = 'registry_first';
 
     private const REFERENCE = 'eu-central-1:typo3/registry_first';
+
+    private const AWS_REFUSAL_REACHES_CALLER = 'AWS refusal must reach the caller.';
+
+    private const TAKEN_IDENTIFIER_REJECTED = 'The registry must reject the taken identifier.';
 
     protected ?string $backendUserFixture = __DIR__ . '/../../Service/Fixtures/be_users.csv';
 
@@ -106,7 +111,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->store($this->replacement($existing->getUid()));
-            self::fail('AWS refusal must reach the caller.');
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
         } catch (SimulatedFailureException) {
             $this->assertRegistryState('old', [1], [2]);
             self::assertNull($this->journal->take('aws', self::NAME));
@@ -193,6 +198,191 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
         $entry = $this->journal->take('aws', self::NAME);
         self::assertSame('new-version', $entry['version'] ?? null);
         self::assertSame(self::NAME, $entry['previous']['identifier'] ?? null);
+    }
+
+    #[Test]
+    public function aCreateOfATakenIdentifierNeverReachesAws(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
+        } catch (SecretAlreadyExistsException) {
+            $this->assertRegistryState('old', [1], [2]);
+            self::assertNull($this->journal->take('aws', self::NAME));
+        }
+    }
+
+    /**
+     * `store()` publishes to AWS before the row when the caller owns the
+     * transaction. A create must not: the name may carry the value of the
+     * secret that holds the identifier.
+     */
+    #[Test]
+    public function aCreateOfATakenIdentifierInACallersTransactionNeverReachesAws(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
+        } catch (SecretAlreadyExistsException) {
+            $connection->rollBack();
+            $this->assertRegistryState('old', [1], [2]);
+        }
+    }
+
+    #[Test]
+    public function aCreateWhoseAwsWriteFailsLeavesNoRow(): void
+    {
+        $this->logger->expects(self::never())->method('critical');
+        $this->aws->expects(self::once())->method('create')->willReturnCallback(function (): never {
+            $this->assertRegistryState('new', [3], [4]);
+
+            throw new SimulatedFailureException('AWS refused the create', 9864394462);
+        });
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
+        } catch (SimulatedFailureException) {
+            self::assertNull($this->registry->findByIdentifierIncludingDisabled(self::NAME));
+            self::assertNull($this->journal->take('aws', self::NAME));
+            self::assertNotNull($this->registry->standaloneWriteConnection());
+        }
+    }
+
+    #[Test]
+    public function aCreateWhoseCommitFailsIdentifiesThePublishedVersion(): void
+    {
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+        $this->aws->expects(self::never())->method('destroyIfCurrent');
+        $this->aws->expects(self::once())->method('create')->willReturnCallback(static function () use ($connection): string {
+            $connection->setRollbackOnly();
+
+            return 'published-version';
+        });
+        $this->logger->expects(self::once())->method('critical')->with(
+            self::stringContains('registry commit uncertain'),
+            ['secret' => self::NAME, 'publishedVersionId' => 'published-version'],
+        );
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail('The failed commit must reach the caller.');
+        } catch (DbalException) {
+            self::assertNull($this->journal->take('aws', self::NAME));
+            self::assertFalse($connection->isConnected());
+        }
+    }
+
+    #[Test]
+    public function aSuccessfulCreateCommitsThePointerAndRetainsTheAuditJournal(): void
+    {
+        $this->aws->expects(self::once())->method('create')->willReturn('first-version');
+
+        $saved = $this->adapter->create($this->replacement(null));
+
+        self::assertNotNull($saved->getUid());
+        self::assertSame('ciphertext', $saved->getEncryptedValue());
+        $this->assertRegistryState('new', [3], [4]);
+        self::assertSame(
+            ['previous' => null, 'version' => 'first-version'],
+            $this->journal->take('aws', self::NAME),
+        );
+    }
+
+    /**
+     * Without a transaction of its own the adapter removes the row again. A
+     * soft delete would collide with an earlier deleted row of the same
+     * identifier on the unique key over identifier and deleted.
+     */
+    #[Test]
+    public function aCreateWhoseAwsWriteFailsInACallersTransactionRemovesItsRowBesideADeletedOne(): void
+    {
+        $this->registry->delete($this->seedRow());
+        $this->logger->expects(self::never())->method('critical');
+        $this->aws->expects(self::once())->method('create')->willThrowException(
+            new SimulatedFailureException('AWS refused the create', 9864394463),
+        );
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
+        } catch (SimulatedFailureException) {
+            $connection->commit();
+        } finally {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+        }
+
+        self::assertNull($this->registry->findByIdentifierIncludingDisabled(self::NAME));
+        self::assertSame(1, $this->rowCount('tx_nrvault_secret', 'identifier', self::NAME));
+        self::assertSame(0, $this->rowCount('tx_nrvault_secret_begroups_mm', 'uid_foreign', 3));
+        self::assertSame(0, $this->rowCount('tx_nrvault_secret_writegroups_mm', 'uid_foreign', 4));
+        self::assertNull($this->journal->take('aws', self::NAME));
+    }
+
+    /**
+     * PostgreSQL aborts a transaction at the first failed statement. The
+     * refused insert must not take the caller's transaction with it.
+     */
+    #[Test]
+    public function aCreateOfATakenIdentifierLeavesTheCallersTransactionUsable(): void
+    {
+        $this->seedRow();
+        $this->expectNoAwsChange();
+        $connection = $this->registry->standaloneWriteConnection();
+        self::assertNotNull($connection);
+
+        $connection->beginTransaction();
+
+        try {
+            $this->adapter->create($this->replacement(null));
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
+        } catch (SecretAlreadyExistsException) {
+            self::assertSame(1, $this->rowCount('tx_nrvault_secret', 'identifier', self::NAME));
+            $connection->commit();
+        } finally {
+            if ($connection->isTransactionActive()) {
+                $connection->rollBack();
+            }
+        }
+
+        $this->assertRegistryState('old', [1], [2]);
+    }
+
+    /**
+     * Counts every row, soft-deleted ones included.
+     */
+    private function rowCount(string $table, string $column, int|string $value): int
+    {
+        $count = $this->getConnectionPool()->getConnectionForTable($table)
+            ->executeQuery('SELECT COUNT(*) FROM ' . $table . ' WHERE ' . $column . ' = ?', [$value])
+            ->fetchOne();
+
+        return is_numeric($count) ? (int) $count : -1;
+    }
+
+    private function expectNoAwsChange(): void
+    {
+        $this->logger->expects(self::never())->method('critical');
+        foreach (['create', 'write', 'restoreIfCurrent', 'destroyIfCurrent', 'destroy'] as $method) {
+            $this->aws->expects(self::never())->method($method);
+        }
     }
 
     /**

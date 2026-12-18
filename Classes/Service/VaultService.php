@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Service;
 
 use DateTimeInterface;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
+use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
@@ -34,6 +35,7 @@ use Netresearch\NrVault\Event\SecretUpdatedEvent;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\ValidationException;
@@ -85,6 +87,26 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $this->mutate(
                 function () use ($identifier, $secret, $options): void {
                     $this->doStore($identifier, $secret, $options);
+                },
+            );
+        } finally {
+            sodium_memzero($secret);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    public function create(
+        string $identifier,
+        #[SensitiveParameter]
+        string $secret,
+        array $options = [],
+    ): void {
+        try {
+            $this->mutate(
+                function () use ($identifier, $secret, $options): void {
+                    $this->doStore($identifier, $secret, $options, createOnly: true);
                 },
             );
         } finally {
@@ -769,7 +791,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             }
         }
 
-        return $groups;
+        // Each group is one relation row, and TYPO3 keys the relation tables
+        // on (uid_local, uid_foreign).
+        return array_values(array_unique($groups));
     }
 
     private function coerceToString(mixed $raw): string
@@ -897,6 +921,44 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
+     * An adapter that cannot decide a create in the write itself gets the
+     * lookup first. A secret created between the two is then up to its
+     * `store()`, which is asked for an INSERT (no UID).
+     */
+    private function createInAdapter(Secret $secret): Secret
+    {
+        try {
+            if ($this->adapter instanceof CreateOnlyAdapterInterface) {
+                return $this->adapter->create($secret);
+            }
+
+            if ($this->adapter->retrieveIncludingDisabled($secret->getIdentifier()) instanceof Secret) {
+                throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier());
+            }
+
+            return $this->adapter->store($secret);
+        } catch (SecretAlreadyExistsException $e) {
+            // The refusal tells the caller that the identifier exists, so it
+            // is audited like any other refusal. Inside the mutation
+            // transaction the denial is written after the rollback. If it
+            // cannot be written, the AuditWriteException replaces this
+            // exception: fail closed rather than pass on an unaudited denial.
+            $this->auditLogService->log(
+                $secret->getIdentifier(),
+                AuditAction::AccessDenied->value,
+                false,
+                'Create refused: identifier already exists',
+            );
+
+            throw $e;
+        }
+    }
+
+    /**
+     * With `$createOnly` no existing secret is looked up: the write is judged
+     * and built as a creation, and the adapter's insert refuses an identifier
+     * that is taken.
+     *
      * @param array<string, mixed> $options
      */
     private function doStore(
@@ -904,6 +966,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         #[SensitiveParameter]
         string $secret,
         array $options = [],
+        bool $createOnly = false,
     ): void {
         try {
             IdentifierValidator::validateForStorage($identifier);
@@ -917,7 +980,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // identifier (UNIQUE KEY identifier/deleted), so classifying this
             // write against the restricted read would call it a creation and
             // fail on the constraint instead of updating the record.
-            $existing = $this->adapter->retrieveIncludingDisabled($identifier);
+            $existing = $createOnly ? null : $this->adapter->retrieveIncludingDisabled($identifier);
 
             $this->assertWritePermission($identifier, $existing);
 
@@ -988,10 +1051,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // moments later, leaving a row that claims no groups and grants
             // some. A caller that submitted `groups` states the tiers itself
             // and keeps ownership of them.
-            $secretEntity = $this->adapter->store(
-                $secretEntity,
-                !$isCreation || !$existing instanceof Secret || isset($options['groups']),
-            );
+            $secretEntity = $createOnly
+                ? $this->createInAdapter($secretEntity)
+                : $this->adapter->store(
+                    $secretEntity,
+                    !$isCreation || !$existing instanceof Secret || isset($options['groups']),
+                );
 
             // The stock local path is transactional. Compensation below is
             // retained only for legacy constructions and custom backends.

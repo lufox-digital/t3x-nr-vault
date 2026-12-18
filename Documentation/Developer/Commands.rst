@@ -1096,7 +1096,8 @@ vault:migrate-field
 
 Migrate existing plaintext database field values to vault storage. Each value
 is stored as a new secret with a UUID v7 identifier, and the identifier
-replaces the value in the field. The write names the value that was read: a
+replaces the value in the field. The write only creates: it never replaces an
+existing secret. The write names the value that was read: a
 record edited in between keeps the edit. A field that holds a
 ``%vault(<identifier>)%`` reference is not migrated, also not with
 ``--force``: the reference is no plaintext.

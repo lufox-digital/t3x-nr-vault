@@ -12,9 +12,12 @@ namespace Netresearch\NrVault\Tests\Functional\Controller;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Types\Types;
 use GuzzleHttp\Psr7\ServerRequest;
+use Netresearch\NrVault\Audit\AuditLogEntry;
+use Netresearch\NrVault\Audit\AuditLogFilter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Controller\MigrationController;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
+use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use Netresearch\NrVault\Service\SecretDetectionServiceInterface;
@@ -445,6 +448,79 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * A secret that another request creates after the migration started this
+     * row and before it writes (#599). The record link is built in exactly
+     * that window, so the factory stands in for the other request. The row
+     * must lose against the insert: the other secret keeps its value and its
+     * version, and the column keeps its plaintext.
+     */
+    #[Test]
+    public function aSecretCreatedWhileTheRowIsMigratedIsNotRotated(): void
+    {
+        $this->createMigrationFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'row-plaintext']);
+
+        $uid          = (int) $connection->lastInsertId();
+        $identifier   = 'race_' . $uid;
+        $vaultService = $this->get(VaultServiceInterface::class);
+
+        $linkFactory = $this->createMock(RecordLinkFactoryInterface::class);
+        $linkFactory->expects(self::once())->method('forField')->willReturnCallback(
+            static function () use ($vaultService, $identifier): array {
+                $vaultService->store($identifier, 'other-request-secret');
+
+                return ['source' => 'migration'];
+            },
+        );
+
+        $result = $this->invokeMigrateColumn(
+            self::FIXTURE_TABLE,
+            self::FIXTURE_COLUMN,
+            'race_{uid}',
+            $this->controllerWithLinkFactory($linkFactory),
+        );
+
+        self::assertSame('other-request-secret', $vaultService->retrieve($identifier), 'The other secret keeps its value');
+        self::assertSame([], $vaultService->getMetadata($identifier)->metadata, 'The other secret gets no record link of this row');
+        self::assertSame([0, 1], [$result->migrated, $result->failed]);
+        self::assertStringContainsString('Identifier already in use, row left unchanged: ' . $identifier, (string) $result->error);
+        self::assertSame('row-plaintext', $this->fixtureValue($uid), 'The row keeps its plaintext');
+
+        $vaultService->delete($identifier, self::CLEANUP_REASON);
+    }
+
+    /**
+     * A rerun after a run that created the secret but did not rewrite the
+     * column. The collision is reported as before and is no access denial:
+     * the pre-check finds the identifier, so create() is not reached.
+     */
+    #[Test]
+    public function aRerunOverASecretAnEarlierRunCreatedWritesNoDenial(): void
+    {
+        $this->createMigrationFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'half-done-plaintext']);
+
+        $uid          = (int) $connection->lastInsertId();
+        $identifier   = 'half_' . $uid;
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $vaultService->store($identifier, 'half-done-plaintext');
+
+        $result = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'half_{uid}');
+
+        self::assertSame([0, 1], [$result->migrated, $result->failed]);
+        self::assertStringContainsString('Identifier already in use, row left unchanged: ' . $identifier, (string) $result->error);
+        $denials = array_filter(
+            $this->get(AuditLogServiceInterface::class)->query(AuditLogFilter::forSecret($identifier)),
+            static fn (AuditLogEntry $entry): bool => $entry->action === 'access_denied',
+        );
+        self::assertSame([], $denials, 'A migration collision is no access denial');
+
+        $vaultService->delete($identifier, self::CLEANUP_REASON);
+    }
+
+    /**
      * A row that already holds a vault identifier is skipped: nothing is
      * stored and the column stays as it is.
      */
@@ -624,14 +700,32 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
      * not provide (see {@see OverviewControllerTest}); the column-rewrite logic
      * we care about lives in `migrateColumn`, which renders nothing.
      */
-    private function invokeMigrateColumn(string $table, string $column, string $pattern): MigrationResult
+    private function invokeMigrateColumn(string $table, string $column, string $pattern, ?MigrationController $controller = null): MigrationResult
     {
-        $controller = $this->get(MigrationController::class);
-        $method     = (new ReflectionClass(MigrationController::class))->getMethod('migrateColumn');
-        $result     = $method->invoke($controller, $table, $column, $pattern);
+        $controller ??= $this->get(MigrationController::class);
+        $method = (new ReflectionClass(MigrationController::class))->getMethod('migrateColumn');
+        $result = $method->invoke($controller, $table, $column, $pattern);
         self::assertInstanceOf(MigrationResult::class, $result);
 
         return $result;
+    }
+
+    /**
+     * The container's controller with one collaborator replaced.
+     */
+    private function controllerWithLinkFactory(RecordLinkFactoryInterface $linkFactory): MigrationController
+    {
+        $reflection = new ReflectionClass(MigrationController::class);
+        $stock      = $this->get(MigrationController::class);
+        $arguments  = [];
+        foreach ($reflection->getConstructor()?->getParameters() ?? [] as $parameter) {
+            $name             = $parameter->getName();
+            $arguments[$name] = $name === 'recordLinkFactory'
+                ? $linkFactory
+                : $reflection->getProperty($name)->getValue($stock);
+        }
+
+        return $reflection->newInstanceArgs($arguments);
     }
 
     /**

@@ -785,17 +785,22 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     }
 
     #[Test]
-    public function aRowWhoseSecretIsNotAJsonObjectCanStillBeDeleted(): void
+    public function aRowWhoseSecretIsNotAJsonObjectIsDeletedWithoutTheSecret(): void
     {
         $adapter = $this->adapter();
         $adapter->store($this->envelopeSecret('api_key'));
+        $theirs = $this->aws['api_key'];
 
+        // nr-vault writes JSON objects only: a value that is none is somebody
+        // else's, and deleting the row must not destroy it.
         $this->readScript = [static fn (): never => throw AwsSecretsManagerException::malformedResponse('read', 'secret value is not valid JSON')];
 
         $adapter->delete('api_key');
 
-        self::assertArrayNotHasKey('api_key', $this->aws);
+        self::assertSame($theirs, $this->aws['api_key']);
+        self::assertNotContains('destroy:api_key', $this->callsAfterLastStore('api_key'));
         self::assertArrayNotHasKey('api_key', $this->rows);
+        self::assertCount(1, array_filter($this->warnings, static fn (string $w): bool => str_contains($w, 'was kept')));
     }
 
     #[Test]

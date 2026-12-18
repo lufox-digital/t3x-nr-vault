@@ -23,6 +23,8 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
  */
 final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
 {
+    private const NOT_JSON = 'not json at all';
+
     #[Test]
     public function aSecretRoundTripsThroughAwsAndTheRowKeepsNoEnvelope(): void
     {
@@ -161,18 +163,69 @@ final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
     }
 
     #[Test]
-    public function aRowWhoseSecretIsNotAJsonObjectCanStillBeDeleted(): void
+    public function aRowWhoseSecretIsNotAJsonObjectIsDeletedWithoutTheAwsSecret(): void
     {
         $identifier = $this->newIdentifier();
         $service    = $this->get(VaultServiceInterface::class);
         $service->store($identifier, 'value');
 
-        $this->server->overwriteBehindTheAdapter($identifier, 'not json at all');
+        // nr-vault writes JSON objects only: this value is somebody else's.
+        $this->server->overwriteBehindTheAdapter($identifier, self::NOT_JSON);
 
         $service->delete($identifier);
 
         self::assertFalse($service->exists($identifier));
-        self::assertNull($this->server->rawValue($identifier));
+        self::assertSame(self::NOT_JSON, $this->server->rawValue($identifier));
+    }
+
+    /**
+     * A JSON array is valid JSON and decodes like an object, so it is refused
+     * as somebody else's document, as a foreign object is: the row and the
+     * value both stay.
+     */
+    #[Test]
+    public function aRowWhoseSecretIsAJsonArrayIsNotDeleted(): void
+    {
+        $identifier = $this->newIdentifier();
+        $service    = $this->get(VaultServiceInterface::class);
+        $service->store($identifier, 'value');
+        $this->server->overwriteBehindTheAdapter($identifier, '["first","second"]');
+
+        $failure = $this->thrownBy(static fn () => $service->delete($identifier));
+
+        self::assertInstanceOf(AwsSecretsManagerException::class, $failure);
+        self::assertSame(1794500011, $failure->getCode());
+        self::assertTrue($service->exists($identifier), 'the row stays');
+        self::assertSame('["first","second"]', $this->server->rawValue($identifier));
+    }
+
+    /**
+     * The delete above kept the foreign value and removed only the row. When
+     * that delete cannot be audited, the row comes back and the value stays.
+     */
+    #[Test]
+    public function anUnauditedDeleteOfARowWhoseSecretIsNotAJsonObjectRestoresTheRow(): void
+    {
+        $identifier = $this->newIdentifier();
+        $service    = $this->get(VaultServiceInterface::class);
+        $service->store($identifier, 'value');
+        $this->server->overwriteBehindTheAdapter($identifier, self::NOT_JSON);
+
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $schema     = $connection->createSchemaManager();
+        $table      = $schema->introspectSchema()->getTable('tx_nrvault_audit_log');
+        $schema->dropTable('tx_nrvault_audit_log');
+
+        try {
+            $failure = $this->thrownBy(static fn () => $service->delete($identifier));
+        } finally {
+            $schema->createTable($table);
+        }
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertTrue($service->exists($identifier), 'the row is back');
+        self::assertSame('aws', $this->row($identifier)['adapter']);
+        self::assertSame(self::NOT_JSON, $this->server->rawValue($identifier));
     }
 
     #[Test]

@@ -69,6 +69,18 @@ Implement :php:`VaultAdapterInterface` to add new storage backends.
    triggers an ``E_USER_DEPRECATED`` once per process. Version 2.0 will require
    the atomic interface.
 
+An adapter that can refuse an identifier in the write itself also implements
+:php:`CreateOnlyAdapterInterface`.
+Its ``create()`` stores a new secret and throws
+:php:`SecretAlreadyExistsException` when the identifier is taken, without
+changing anything of the secret that holds it.
+:php:`VaultService::create()` uses it.
+For an adapter without it, the service looks the identifier up first and then
+calls ``store()``; a secret created after that lookup is then up to the
+adapter's ``store()``.
+The local adapter decides in the insert only with the stock repository; with a
+custom :php:`SecretRepositoryInterface` implementation it looks up first too.
+
 
 .. code-block:: php
    :caption: EXT:my_extension/Classes/Adapter/CustomAdapter.php

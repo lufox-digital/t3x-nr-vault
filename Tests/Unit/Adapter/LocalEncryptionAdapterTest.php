@@ -14,6 +14,7 @@ use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -63,6 +64,47 @@ final class LocalEncryptionAdapterTest extends TestCase
 
         $adapter = new LocalEncryptionAdapter($repository);
         $adapter->store($secret);
+    }
+
+    /**
+     * A UID would turn the INSERT into an UPDATE of that row.
+     */
+    #[Test]
+    public function createRefusesASecretThatIsAlreadyStored(): void
+    {
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->expects(self::never())->method('save');
+
+        $this->expectException(SecretAlreadyExistsException::class);
+
+        (new LocalEncryptionAdapter($repository))->create(new Secret(identifier: 'test', uid: 5));
+    }
+
+    /**
+     * A custom repository's save() does not promise to refuse a duplicate, so
+     * its create looks the identifier up before the write.
+     */
+    #[Test]
+    public function createThroughACustomRepositoryRefusesAnIdentifierItFinds(): void
+    {
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->expects(self::once())->method('findByIdentifierIncludingDisabled')->with('taken')->willReturn(new Secret(identifier: 'taken', uid: 7));
+        $repository->expects(self::never())->method('save');
+
+        $this->expectException(SecretAlreadyExistsException::class);
+
+        (new LocalEncryptionAdapter($repository))->create(new Secret(identifier: 'taken'));
+    }
+
+    #[Test]
+    public function createThroughACustomRepositorySavesAFreeIdentifier(): void
+    {
+        $saved      = new Secret(identifier: 'free', uid: 8);
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->expects(self::once())->method('findByIdentifierIncludingDisabled')->with('free')->willReturn(null);
+        $repository->expects(self::once())->method('save')->willReturn($saved);
+
+        self::assertSame($saved, (new LocalEncryptionAdapter($repository))->create(new Secret(identifier: 'free')));
     }
 
     #[Test]

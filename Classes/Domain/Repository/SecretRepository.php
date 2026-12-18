@@ -9,8 +9,10 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Domain\Repository;
 
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
@@ -202,35 +204,51 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function save(Secret $secret, bool $persistGroupRelations = true): Secret
     {
-        $connection = $this->getConnection();
-        $data       = $secret->toDatabaseRow();
+        return $this->write($secret, $persistGroupRelations, false);
+    }
 
-        if (!$persistGroupRelations) {
-            unset($data['allowed_groups'], $data['write_groups']);
+    /**
+     * Insert a new secret and its group rows in one transaction, so a failure
+     * after the row insert does not leave the row behind holding the
+     * identifier. Inside an enclosing transaction this is a savepoint, which
+     * also keeps that transaction usable after a refused insert: PostgreSQL
+     * aborts a transaction at its first failed statement.
+     *
+     * Only a violation of the row insert means the identifier is taken (the
+     * secret table has no other unique key); one from the group relation rows
+     * is passed on as it is.
+     *
+     * @internal
+     *
+     * @throws SecretAlreadyExistsException
+     */
+    public function saveNew(Secret $secret): Secret
+    {
+        return $this->getConnection()->transactional(fn (): Secret => $this->write($secret, true, true));
+    }
+
+    /**
+     * Remove a secret that {@see saveNew()} inserted and nobody has read, with
+     * both group tiers. A soft delete would collide with an earlier deleted
+     * row of the same identifier on the unique key over identifier and
+     * deleted. The group rows go first: a row left behind is named by the
+     * caller, group rows left behind would grant access to a later secret
+     * that reuses the UID.
+     *
+     * @internal
+     */
+    public function discardNew(Secret $secret): void
+    {
+        $uid = $secret->getUid();
+        if ($uid === null) {
+            return;
         }
 
-        if ($secret->getUid() === null) {
-            // Insert new secret
-            $data['crdate'] = time();
-            $connection->insert(self::TABLE_NAME, $data);
-            $lastId = $connection->lastInsertId();
-            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0);
-        } else {
-            // Update existing secret
-            $connection->update(
-                self::TABLE_NAME,
-                $data,
-                ['uid' => $secret->getUid()],
-            );
+        foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
+            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
         }
 
-        // Update MM tables for the read-tier and write-tier groups.
-        if ($persistGroupRelations) {
-            $this->saveGroupsForSecret($secret, self::MM_TABLE_NAME, $secret->getAllowedGroups());
-            $this->saveGroupsForSecret($secret, self::MM_WRITE_TABLE_NAME, $secret->getWriteGroups());
-        }
-
-        return $secret;
+        $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $uid]);
     }
 
     /**
@@ -603,6 +621,49 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     public function sharesConnection(Connection $connection): bool
     {
         return $this->getConnection() === $connection && $this->getMmConnection(self::MM_TABLE_NAME) === $connection && $this->getMmConnection(self::MM_WRITE_TABLE_NAME) === $connection;
+    }
+
+    private function write(Secret $secret, bool $persistGroupRelations, bool $refuseTakenIdentifier): Secret
+    {
+        $connection = $this->getConnection();
+        $data       = $secret->toDatabaseRow();
+
+        if (!$persistGroupRelations) {
+            unset($data['allowed_groups'], $data['write_groups']);
+        }
+
+        if ($secret->getUid() === null) {
+            // Insert new secret
+            $data['crdate'] = time();
+
+            try {
+                $connection->insert(self::TABLE_NAME, $data);
+            } catch (UniqueConstraintViolationException $e) {
+                if ($refuseTakenIdentifier) {
+                    throw SecretAlreadyExistsException::forIdentifier($secret->getIdentifier(), $e);
+                }
+
+                throw $e;
+            }
+
+            $lastId = $connection->lastInsertId();
+            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0);
+        } else {
+            // Update existing secret
+            $connection->update(
+                self::TABLE_NAME,
+                $data,
+                ['uid' => $secret->getUid()],
+            );
+        }
+
+        // Update MM tables for the read-tier and write-tier groups.
+        if ($persistGroupRelations) {
+            $this->saveGroupsForSecret($secret, self::MM_TABLE_NAME, $secret->getAllowedGroups());
+            $this->saveGroupsForSecret($secret, self::MM_WRITE_TABLE_NAME, $secret->getWriteGroups());
+        }
+
+        return $secret;
     }
 
     /**

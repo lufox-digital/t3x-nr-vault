@@ -2,6 +2,9 @@ Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface (interface)
   method compensateCreate(string $identifier): void
   method releaseStore(string $identifier): void
 
+Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface (interface)
+  method create(Netresearch\NrVault\Domain\Model\Secret $secret): Netresearch\NrVault\Domain\Model\Secret
+
 Netresearch\NrVault\Adapter\VaultAdapterInterface (interface, extension point)
   method delete(string $identifier): void
   method exists(string $identifier): bool
@@ -857,6 +860,9 @@ Netresearch\NrVault\Exception\OAuthException (class)
 
 Netresearch\NrVault\Exception\RequestCancelledException (class)
 
+Netresearch\NrVault\Exception\SecretAlreadyExistsException (class)
+  method static forIdentifier(string $identifier, ?Throwable $previous = …): self
+
 Netresearch\NrVault\Exception\SecretExpiredException (class)
   method static forIdentifier(string $identifier, int $expiredAt): self
 
@@ -1170,6 +1176,7 @@ Netresearch\NrVault\Service\VaultHealthStatus (class)
 
 Netresearch\NrVault\Service\VaultServiceInterface (interface)
   method assertDeletable(string $identifier): void
+  method create(string $identifier, string $secret, array $options = …): void
   method delete(string $identifier, string $reason = …): void
   method exists(string $identifier): bool
   method getMetadata(string $identifier): Netresearch\NrVault\Domain\Dto\SecretDetails

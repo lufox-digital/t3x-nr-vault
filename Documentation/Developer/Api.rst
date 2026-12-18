@@ -106,6 +106,35 @@ The main service for interacting with the vault.
       equally; use the stored canonical spelling. See
       :ref:`Site secret namespaces <usage-site-secret-namespaces>`.
 
+   .. php:method:: create(string $identifier, string $secret, array $options = []): void
+
+      Store a new secret, never replace one. ``$secret`` is a
+      ``#[\SensitiveParameter]``.
+
+      Where ``store()`` writes a new value into a secret that exists, this
+      throws and leaves that secret as it is.
+      The database insert decides, not a lookup before it: of two requests
+      that create the same identifier at the same time, one succeeds and the
+      other gets the exception.
+      A disabled secret and one without a value occupy their identifier too.
+      The HashiCorp and AWS adapters write the row first, so a create that
+      loses never writes to the external store.
+      A storage adapter of another extension decides in the write only if it
+      implements :php:`Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface`
+      (:ref:`developer-custom-adapters`).
+      With a custom :php:`SecretRepositoryInterface` implementation the
+      identifier is looked up before the write, so two simultaneous creates
+      can both pass the lookup; the repository's ``save()`` decides then.
+      A refused create writes an ``access_denied`` audit entry.
+
+      :param string $identifier: As for ``store()``.
+      :param string $secret: The secret value to store (``#[\SensitiveParameter]``).
+      :param array $options: As for ``store()``.
+      :throws SecretAlreadyExistsException: If a secret already holds the identifier (code ``1797544801``).
+      :throws ValidationException: If the identifier is invalid.
+      :throws AccessDeniedException: If the per-secret ACL or the ``secret.create`` operation permission refuses the write.
+      :throws EncryptionException: If encryption fails.
+
    .. php:method:: retrieve(string $identifier)
 
       Retrieve a secret from the vault.

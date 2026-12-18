@@ -66,6 +66,10 @@ Same as ADR-053
     A lost database commit response after AWS accepted the write needs
     reconciliation. The adapter logs the published version at critical
     severity and leaves it in place because the commit may have succeeded.
+    A create-only write (:php:`VaultService::create()`, #599) inserts the row
+    first on every path, also where the adapter cannot own the commit, and
+    removes the row again when the AWS write fails. A create that loses the
+    identifier never reaches AWS.
 *   **Compensating writes.** A custom repository, database connections split
     across the registry tables or a caller-owned transaction prevents the
     adapter from owning that commit. It writes AWS first. A failed first
@@ -192,8 +196,11 @@ region and prefix resolve to, store, delete and read are refused (code
 the row's identifier and no other installation's marker before it is overwritten
 or destroyed. A document without a marker (an earlier write) is accepted for a
 row bound to it, because such a row holds no envelope to compare, and the next
-write stamps the marker. A document that is not a JSON object does not make the
-row undeletable.
+write stamps the marker. A value that is not valid JSON, or is a JSON scalar,
+does not make the row undeletable: nr-vault never writes one, so delete keeps
+that AWS secret, removes only the row and logs a warning, and the compensation
+of an unaudited delete puts back only the row. A JSON array decodes like an
+object and is refused as a foreign document.
 
 Taking a write back does not compare payloads. ``CreateSecret`` and
 ``PutSecretValue`` return the ``VersionId`` they created, and a rollback applies
