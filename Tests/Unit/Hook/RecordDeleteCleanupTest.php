@@ -137,6 +137,7 @@ final class RecordDeleteCleanupTest extends TestCase
         $this->counts = [0, 0];
         $this->vaultService->expects(self::never())->method('delete');
         $factory = new ReflectionClass(DataHandler::class);
+        gc_collect_cycles();
 
         $dropped = $factory->newInstanceWithoutConstructor();
         $this->subject->beginCommand($dropped);
