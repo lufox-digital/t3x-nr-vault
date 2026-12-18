@@ -11,6 +11,7 @@ use Rector\Config\RectorConfig;
 use Rector\DeadCode\Rector\ClassMethod\RemoveUnusedPublicMethodParameterRector;
 use Rector\Privatization\Rector\Property\PrivatizeFinalClassPropertyRector;
 use Ssch\TYPO3Rector\CodeQuality\General\GeneralUtilityMakeInstanceToConstructorPropertyRector;
+use Ssch\TYPO3Rector\Notifications\Christmas2026;
 use Ssch\TYPO3Rector\Set\Typo3SetList;
 
 $configure = require_once __DIR__ . '/.Build/vendor/netresearch/typo3-ci-workflows/config/rector/rector.php';
@@ -69,5 +70,8 @@ return static function (RectorConfig $rectorConfig) use ($configure): void {
         RemoveUnusedPublicMethodParameterRector::class => [
             __DIR__ . '/Classes/Hook/DataHandlerHook.php',
         ],
+        // ssch/typo3-rector 3.19.0 registers a donation notice as a rule; it
+        // changes no code but makes every dry run exit 1.
+        Christmas2026::class,
     ]);
 };

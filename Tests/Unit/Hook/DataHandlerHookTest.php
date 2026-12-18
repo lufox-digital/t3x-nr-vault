@@ -20,6 +20,8 @@ use Netresearch\NrVault\Hook\PendingSecretPersister;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
+use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
@@ -56,6 +58,8 @@ use function count;
 use function sprintf;
 
 #[CoversClass(DataHandlerHook::class)]
+#[CoversClass(WorkspaceDiscardCleanup::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 #[AllowMockObjectsWithoutExpectations]
 final class DataHandlerHookTest extends TestCase
 {
@@ -3105,12 +3109,14 @@ final class DataHandlerHookTest extends TestCase
             $this->tcaSchemaFactory,
             $this->createMock(LoggerInterface::class),
         );
+        $translationSharedSecretResolver = new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver);
+        $workspaceVersionLookup          = new WorkspaceVersionLookup($this->connectionPool);
 
         return new DataHandlerHook(
             $this->connectionPool,
             $this->vaultService,
             $vaultFieldResolver,
-            new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
+            $translationSharedSecretResolver,
             new PendingSecretExtractor(),
             new PendingSecretPersister($this->vaultService, $this->flashMessageService),
             new VaultFailureReporter($this->failureLogger),
@@ -3126,6 +3132,13 @@ final class DataHandlerHookTest extends TestCase
                 $recordLinkFactory,
             ),
             $recordLinkFactory,
+            $workspaceVersionLookup,
+            new WorkspaceDiscardCleanup(
+                $this->vaultService,
+                $translationSharedSecretResolver,
+                $workspaceVersionLookup,
+                new VaultFailureReporter($this->failureLogger),
+            ),
         );
     }
 

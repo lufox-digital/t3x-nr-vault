@@ -24,11 +24,12 @@ use function is_string;
  * same identifier, because a clone would fork the credential and rotating one
  * side would silently leave the other on the old secret.
  *
- * Both DataHandler hooks need the same three answers to act on that: is this
- * column shared, is this record a translation, and does another live record
- * still reference this secret. They are resolved here once, so the rule cannot
- * drift between the TCA path ({@see \Netresearch\NrVault\Hook\DataHandlerHook})
- * and the FlexForm path ({@see \Netresearch\NrVault\Hook\FlexFormVaultHook}).
+ * Both DataHandler hooks need the same answers to act on that: is this column
+ * shared, is this record a translation, does another live record still
+ * reference this secret, and does any row at all hold it. They are resolved
+ * here once, so the rule cannot drift between the TCA path
+ * ({@see \Netresearch\NrVault\Hook\DataHandlerHook}) and the FlexForm path
+ * ({@see \Netresearch\NrVault\Hook\FlexFormVaultHook}).
  */
 final readonly class TranslationSharedSecretResolver
 {
@@ -125,6 +126,33 @@ final readonly class TranslationSharedSecretResolver
         );
 
         return $this->hasRow($queryBuilder);
+    }
+
+    /**
+     * Does any row of the table, soft-deleted rows and workspace versions
+     * included, hold this identifier as the whole value of $column — the shape
+     * a TCA vault field stores it in?
+     *
+     * A soft-deleted row counts: a cascade (a page, inline children,
+     * translations) and the publish of a delete placeholder discard the
+     * versions of a record they only soft-delete, and that record can come
+     * back from the recycler. A record deleted by its own delete command has
+     * lost its secret in DataHandlerHook::processCmdmap_preProcess() already,
+     * unless another row that is not soft-deleted, such as one of its
+     * versions, holds it (#596).
+     */
+    public function isValueHeldByAnyRow(string $table, string $column, string $identifier): bool
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder
+            ->count('uid')
+            ->from($table)
+            ->where($queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)));
+
+        $count = $queryBuilder->executeQuery()->fetchOne();
+
+        return !is_numeric($count) || (int) $count > 0;
     }
 
     /**
