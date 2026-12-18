@@ -1203,7 +1203,7 @@ final class SecretTcaHook
                 . ($note === '' ? '' : '; ' . $note),
             );
         } catch (Throwable $e) {
-            if ($onlyAtRevision !== null && !$this->revertRowAtRevision($uid, $originalMetadata, $onlyAtRevision)) {
+            if ($onlyAtRevision !== null && !$this->rowStillAtRevision($uid, $onlyAtRevision)) {
                 // A later writer got in: the snapshots would overwrite its
                 // change, so neither the row nor the relations are touched.
                 /** @phpstan-ignore method.internal */
@@ -1221,7 +1221,7 @@ final class SecretTcaHook
             }
 
             $reverted = $onlyAtRevision !== null
-                ? true
+                ? $this->revertRowAtRevision($uid, $originalMetadata, $onlyAtRevision)
                 : ($originalMetadata !== null
                     && $originalMetadata !== []
                     && $this->revertRow($uid, $originalMetadata));
@@ -1445,23 +1445,53 @@ final class SecretTcaHook
     }
 
     /**
-     * Write the captured column values back only while the row still carries
-     * $revision; one affected row means no later writer got in.
+     * Whether the row still carries the revision this hook recorded, read with
+     * a statement of its own. The affected-row count of an UPDATE cannot say:
+     * MySQL and MariaDB report 0 when the values are equal.
+     */
+    private function rowStillAtRevision(int $uid, int $revision): bool
+    {
+        if ($uid <= 0 || $revision <= 0 || !$this->connectionPool instanceof ConnectionPool) {
+            return false;
+        }
+
+        try {
+            $current = $this->connectionPool->getConnectionForTable(self::TABLE)
+                ->fetchOne('SELECT revision FROM ' . self::TABLE . ' WHERE uid = ?', [$uid], [Connection::PARAM_INT]);
+        } catch (Throwable) {
+            return false;
+        }
+
+        return is_numeric($current) && (int) $current === $revision;
+    }
+
+    /**
+     * Write the captured column values back once {@see rowStillAtRevision()}
+     * has said no later writer got in. The UPDATE still matches on the
+     * revision, so one that slips in afterwards is not overwritten; its
+     * affected-row count is not read. No snapshot (a groups-only edit) means
+     * nothing to revert.
      *
      * @param array<string, mixed>|null $originalValues
      */
     private function revertRowAtRevision(int $uid, ?array $originalValues, int $revision): bool
     {
-        if ($uid <= 0 || $revision <= 0 || $originalValues === null || $originalValues === [] || !$this->connectionPool instanceof ConnectionPool) {
+        if ($originalValues === null || $originalValues === []) {
+            return true;
+        }
+
+        if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
             return false;
         }
 
         try {
-            return $this->connectionPool->getConnectionForTable(self::TABLE)
-                ->update(self::TABLE, $originalValues, ['uid' => $uid, 'revision' => $revision]) === 1;
+            $this->connectionPool->getConnectionForTable(self::TABLE)
+                ->update(self::TABLE, $originalValues, ['uid' => $uid, 'revision' => $revision]);
         } catch (Throwable) {
             return false;
         }
+
+        return true;
     }
 
     /**

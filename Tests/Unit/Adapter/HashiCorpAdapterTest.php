@@ -16,6 +16,7 @@ use Netresearch\NrVault\Configuration\Dto\VaultServerConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
@@ -35,6 +36,8 @@ use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\AbstractLogger;
 use RuntimeException;
 use Stringable;
+use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 
 #[CoversClass(HashiCorpAdapter::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -113,6 +116,17 @@ final class HashiCorpAdapterTest extends TestCase
         $this->journal                     = new ExternalStoreJournal();
 
         LegacyKvStoreNotice::reset();
+    }
+
+    /**
+     * VaultService does not repeat an overtaken write inside a transaction the
+     * caller opened; the adapter reports it through its registry.
+     */
+    #[Test]
+    public function itReportsATransactionOfTheCallerOnTheRegistryConnection(): void
+    {
+        self::assertTrue($this->adapter(repository: $this->repositoryInTransaction(true))->isRegistryTransactionActive());
+        self::assertFalse($this->adapter(repository: $this->repositoryInTransaction(false))->isRegistryTransactionActive());
     }
 
     #[Test]
@@ -1333,9 +1347,19 @@ final class HashiCorpAdapterTest extends TestCase
         );
     }
 
-    private function adapter(string $address = 'https://vault.example.com:8200', bool $atomic = true): HashiCorpAdapter
+    private function repositoryInTransaction(bool $active): SecretRepository
     {
-        $repository = $this->repository();
+        $connection = $this->createMock(Connection::class);
+        $connection->method('isTransactionActive')->willReturn($active);
+        $pool = $this->createMock(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+
+        return new SecretRepository($pool);
+    }
+
+    private function adapter(string $address = 'https://vault.example.com:8200', bool $atomic = true, ?SecretRepositoryInterface $repository = null): HashiCorpAdapter
+    {
+        $repository ??= $this->repository();
 
         $configuration = $this->createMock(ExtensionConfigurationInterface::class);
         $configuration->method('getHashiCorpConfig')->willReturn(new VaultServerConfig(

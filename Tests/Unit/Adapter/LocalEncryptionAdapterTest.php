@@ -13,12 +13,15 @@ use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 
 #[CoversClass(LocalEncryptionAdapter::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -31,6 +34,21 @@ final class LocalEncryptionAdapterTest extends TestCase
         $adapter    = new LocalEncryptionAdapter($repository);
 
         self::assertInstanceOf(VaultAdapterInterface::class, $adapter);
+    }
+
+    #[Test]
+    public function itReportsATransactionOfTheCallerOnTheStockRepositoryOnly(): void
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->method('isTransactionActive')->willReturn(true);
+        $pool = $this->createMock(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+
+        self::assertTrue((new LocalEncryptionAdapter(new SecretRepository($pool)))->isRegistryTransactionActive());
+        self::assertFalse(
+            (new LocalEncryptionAdapter($this->createMock(SecretRepositoryInterface::class)))->isRegistryTransactionActive(),
+            'a custom repository cannot say and is taken to own its transaction',
+        );
     }
 
     #[Test]

@@ -20,6 +20,7 @@ use Netresearch\NrVault\Crypto\EncryptedData;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
@@ -44,6 +45,8 @@ use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Stringable;
 use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 
 #[CoversClass(AwsSecretsManagerAdapter::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -141,6 +144,17 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->awsWritesAllowed               = null;
         $this->masterKey                      = sodium_crypto_secretbox_keygen();
         $this->journal                        = new ExternalStoreJournal();
+    }
+
+    /**
+     * VaultService does not repeat an overtaken write inside a transaction the
+     * caller opened; the adapter reports it through its registry.
+     */
+    #[Test]
+    public function itReportsATransactionOfTheCallerOnTheRegistryConnection(): void
+    {
+        self::assertTrue($this->adapter(repository: $this->repositoryInTransaction(true))->isRegistryTransactionActive());
+        self::assertFalse($this->adapter(repository: $this->repositoryInTransaction(false))->isRegistryTransactionActive());
     }
 
     #[Test]
@@ -1523,9 +1537,19 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         );
     }
 
-    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true, ?LoggerInterface $logger = null): AwsSecretsManagerAdapter
+    private function repositoryInTransaction(bool $active): SecretRepository
     {
-        $repository = $this->repository();
+        $connection = $this->createMock(Connection::class);
+        $connection->method('isTransactionActive')->willReturn($active);
+        $pool = $this->createMock(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+
+        return new SecretRepository($pool);
+    }
+
+    private function adapter(string $endpoint = '', string $region = 'eu-central-1', bool $sdkInstalled = true, bool $versionedStore = true, ?LoggerInterface $logger = null, ?SecretRepositoryInterface $repository = null): AwsSecretsManagerAdapter
+    {
+        $repository ??= $this->repository();
 
         $configuration = $this->createMock(ExtensionConfigurationInterface::class);
         $configuration->method('getAwsConfig')->willReturn(new AwsSecretsConfig(

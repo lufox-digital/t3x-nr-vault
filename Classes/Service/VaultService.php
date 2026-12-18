@@ -13,6 +13,7 @@ use DateTimeInterface;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Adapter\TransactionAwareAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogService;
@@ -76,6 +77,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     ) {}
 
     /**
+     * An overtaken write is repeated once with a fresh read, but only when no
+     * transaction was open on the registry connection before the call; inside
+     * a caller-owned transaction the ConcurrentModificationException is thrown
+     * at once (see {@see repeatOnceIfOvertaken()}).
+     *
      * @param array<string, mixed> $options
      */
     public function store(
@@ -1394,11 +1400,6 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
-     * A write that sets a value and depends on nothing it read (store(),
-     * rotate()) is repeated once in a new mutation, with a fresh read, when
-     * another write changed the row in between. A second loss is thrown.
-     */
-    /**
      * The revision a store left the row at. An adapter that does not report it
      * returns the entity it was given: the contract is then one step.
      */
@@ -1408,13 +1409,31 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
+     * A write that sets a value and depends on nothing it read (store(),
+     * rotate()) is repeated once in a new mutation, with a fresh read, when
+     * another write changed the row in between. A second loss is thrown.
+     *
+     * The repeat needs a fresh read. Inside a transaction the caller opened
+     * (REPEATABLE READ on MySQL, MariaDB, PostgreSQL) that read would come from
+     * the same snapshot and the repeat would be overtaken again, so nothing is
+     * repeated there and the refusal is thrown at once. An adapter that does
+     * not say (not a TransactionAwareAdapterInterface) is taken to own its
+     * transaction.
+     *
      * @param callable():void $write
      */
     private function repeatOnceIfOvertaken(callable $write): void
     {
+        $callerOwnsTransaction = $this->adapter instanceof TransactionAwareAdapterInterface
+            && $this->adapter->isRegistryTransactionActive();
+
         try {
             $write();
-        } catch (ConcurrentModificationException) {
+        } catch (ConcurrentModificationException $e) {
+            if ($callerOwnsTransaction) {
+                throw $e;
+            }
+
             $write();
         }
     }

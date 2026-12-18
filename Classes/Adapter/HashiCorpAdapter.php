@@ -57,7 +57,7 @@ use function is_int;
  * Vault write back. Delete order is the reverse of what would be convenient:
  * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, TransactionAwareAdapterInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -73,6 +73,11 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         private ExternalStoreJournal $journal,
         private LoggerInterface $logger,
     ) {}
+
+    public function isRegistryTransactionActive(): bool
+    {
+        return $this->registry->isRegistryTransactionActive();
+    }
 
     public function getIdentifier(): string
     {

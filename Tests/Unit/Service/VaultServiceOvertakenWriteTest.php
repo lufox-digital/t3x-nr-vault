@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Unit\Service;
 
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
+use Netresearch\NrVault\Adapter\TransactionAwareAdapterInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
@@ -233,6 +234,64 @@ final class VaultServiceOvertakenWriteTest extends TestCase
         }
 
         self::assertSame([4, 5], $stored);
+    }
+
+    /**
+     * Inside a caller-owned transaction a repeat reads the same snapshot and
+     * would be overtaken again, so the refusal is thrown at once.
+     */
+    #[Test]
+    public function aStoreInsideACallerOwnedTransactionIsNotRepeated(): void
+    {
+        $adapter = $this->transactionAwareAdapter(true);
+        $adapter->expects(self::once())->method('store')
+            ->willThrowException(new ConcurrentModificationException('overtaken', 1797544803));
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->service($adapter)->store('key', 'plaintext');
+    }
+
+    #[Test]
+    public function aRotationInsideACallerOwnedTransactionIsNotRepeated(): void
+    {
+        $adapter = $this->transactionAwareAdapter(true, $this->existing());
+        $adapter->expects(self::once())->method('store')
+            ->willThrowException(new ConcurrentModificationException('overtaken', 1797544803));
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->service($adapter)->rotate('key', 'plaintext');
+    }
+
+    #[Test]
+    public function aStoreThatOwnsItsTransactionIsRepeatedOnce(): void
+    {
+        $adapter  = $this->transactionAwareAdapter(false);
+        $attempts = 0;
+        $adapter->expects(self::exactly(2))->method('store')->willReturnCallback(
+            static function (Secret $secret) use (&$attempts): Secret {
+                if (++$attempts === 1) {
+                    throw new ConcurrentModificationException('overtaken', 1797544803);
+                }
+
+                return $secret;
+            },
+        );
+
+        $this->service($adapter)->store('key', 'plaintext');
+
+        self::assertSame(2, $attempts);
+    }
+
+    private function transactionAwareAdapter(bool $callerTransactionActive, ?Secret $existing = null): VaultAdapterInterface&TransactionAwareAdapterInterface&MockObject
+    {
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, TransactionAwareAdapterInterface::class]);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($existing);
+        $adapter->method('retrieve')->willReturn($existing);
+        $adapter->method('isRegistryTransactionActive')->willReturn($callerTransactionActive);
+
+        return $adapter;
     }
 
     private function adapter(?Secret $existing = null): VaultAdapterInterface&MockObject

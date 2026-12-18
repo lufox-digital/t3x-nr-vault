@@ -91,6 +91,29 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
+    public function aStoreThatIsOvertakenInsideACallerOwnedTransactionIsRefusedWithoutARepeat(): void
+    {
+        $identifier = 'concurrent_store_caller_transaction';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser = $this->service('L4', afterFirstRead: static function () use ($other, $identifier): void {
+            $other->store($identifier, 'b-value', ['description' => 'written by B']);
+        });
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $connection->beginTransaction();
+
+        try {
+            $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+        } finally {
+            $connection->rollBack();
+        }
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'the refusal is thrown at once');
+        self::assertSame([], $this->changesBy('L4'), 'nothing was repeated or written externally');
+    }
+
+    #[Test]
     public function aRotationThatReadItsSecretBeforeAnotherRotationCommittedIsRepeatedOnce(): void
     {
         $identifier = 'concurrent_rotate';

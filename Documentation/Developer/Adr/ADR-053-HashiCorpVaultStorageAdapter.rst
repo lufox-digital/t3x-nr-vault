@@ -82,7 +82,10 @@ envelope to Vault.
     put back from the snapshots taken before the edit only while the row still
     carries the revision the hook set (read c, then one UPDATE to c + 1 matching c,
     at most three tries; a revision the hook did not set itself is never
-    recorded), with one conditional UPDATE; after a later
+    recorded). A separate ``SELECT revision`` decides this, not the affected-row
+    count of an UPDATE (MySQL and MariaDB report 0 for equal values). The
+    relation rows are restored whenever the revision matches, also when the
+    edit changed only the groups and no column snapshot exists; after a later
     write the snapshots would overwrite it, so nothing is restored and the
     failure is logged as not revertible, manual reconciliation required) and
     shown to the editor, and the revision is advanced anyway, so
@@ -105,7 +108,16 @@ envelope to Vault.
     or delete is refused with a :php:`ConcurrentModificationException` before it
     reaches Vault. :php:`VaultService::store()` and ``rotate()`` set a value and
     depend on nothing they read, so they read the secret again and repeat the
-    write once; a second refusal is thrown to the caller. A compensation restores
+    write once, but only when no transaction was open on the registry
+    connection before the call: inside a caller-owned transaction a repeat
+    would read the same REPEATABLE READ snapshot, so the refusal is thrown at
+    once (an adapter reports this through :php:`TransactionAwareAdapterInterface`;
+    one that does not is taken to own its transaction); a second refusal is
+    thrown to the caller. The revision checks of the fallback paths read with
+    ``FOR UPDATE`` on MySQL, MariaDB and PostgreSQL, so they see the latest
+    row; SQLite has no row locks and a transaction holding an older snapshot
+    cannot upgrade to a write there. The repository delete matches the revision
+    it read and is refused before it writes when the row changed. A compensation restores
     the row at the revision the write returned, never at a fresh read of the
     row, which would accept a concurrent writer's revision. A delete returns
     nothing; its compensation assumes one step, and so does the compensation of

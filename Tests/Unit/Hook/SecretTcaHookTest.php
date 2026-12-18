@@ -1427,7 +1427,8 @@ final class SecretTcaHookTest extends TestCase
 
         $writes     = [];
         $connection = $this->recordingConnection($writes);
-        $hook       = $this->hookWith($this->poolWith([
+        $connection->method('fetchOne')->willReturn(8);
+        $hook = $this->hookWith($this->poolWith([
             self::TABLE          => $connection,
             self::READ_GROUPS_MM => $connection,
         ]));
@@ -1455,15 +1456,10 @@ final class SecretTcaHookTest extends TestCase
     {
         $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
 
-        $calls      = [];
         $connection = $this->createMock(Connection::class);
-        $connection->method('update')->willReturnCallback(
-            static function (string $table, array $data, array $identifier) use (&$calls): int {
-                $calls[] = ['update', $table, $data, $identifier];
-
-                return 0;
-            },
-        );
+        // A later writer: the row carries another revision than the one recorded.
+        $connection->method('fetchOne')->willReturn(9);
+        $connection->expects(self::never())->method('update');
         $connection->expects(self::never())->method('delete');
         $connection->expects(self::never())->method('insert');
         $hook = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
@@ -1474,12 +1470,72 @@ final class SecretTcaHookTest extends TestCase
         $messages = [];
         $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
 
-        self::assertSame([['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5, 'revision' => 8]]], $calls, 'one conditional attempt, nothing else');
         $text = implode(' | ', $messages);
         self::assertStringContainsString('not revertible: manual reconciliation required', $text);
         self::assertStringContainsString(self::SECRET_IDENTIFIER, $text);
         self::assertStringNotContainsString('was reverted', $text);
         self::assertSame([], $this->readPrivate($hook, 'originalMetadata'));
+    }
+
+    #[Test]
+    public function aConflictRestoresTheRelationsAlthoughTheRowUpdateAffectsNothing(): void
+    {
+        // MySQL and MariaDB report 0 affected rows when the values are equal;
+        // that says nothing about a later writer.
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $writes     = [];
+        $connection = $this->createMock(Connection::class);
+        $connection->method('fetchOne')->willReturn(8);
+        $connection->method('update')->willReturn(0);
+        $connection->method('transactional')->willReturnCallback(static fn (Closure $callback): mixed => $callback());
+        $connection->method('delete')->willReturnCallback(static function (string $table, array $identifier) use (&$writes): int {
+            $writes[] = ['delete', $table, $identifier];
+
+            return 1;
+        });
+        $connection->method('insert')->willReturnCallback(static function (string $table, array $data) use (&$writes): int {
+            $writes[] = ['insert', $table, $data];
+
+            return 1;
+        });
+        $hook = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
+        $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
+        $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]]]);
+        $this->setPrivate($hook, 'conflictRevisions', ['5' => 8]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([
+            ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
+            ['insert', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $writes, 'the relation rows are restored: the revision matches');
+        self::assertStringContainsString('was reverted', implode(' | ', $messages));
+    }
+
+    #[Test]
+    public function aConflictOfAGroupsOnlyEditStillRestoresTheRelations(): void
+    {
+        // No metadata snapshot: only the group relations changed.
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $writes     = [];
+        $connection = $this->recordingConnection($writes);
+        $connection->method('fetchOne')->willReturn(8);
+        $hook = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
+        $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]]]);
+        $this->setPrivate($hook, 'conflictRevisions', ['5' => 8]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, [], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([
+            ['transactional'],
+            ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
+            ['insert', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $writes, 'no row update, the relation rows are put back');
+        self::assertStringContainsString('was reverted', implode(' | ', $messages));
     }
 
     #[Test]

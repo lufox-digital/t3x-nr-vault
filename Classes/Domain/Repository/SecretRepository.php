@@ -10,6 +10,8 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Domain\Repository;
 
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
@@ -177,14 +179,24 @@ final readonly class SecretRepository implements SecretRepositoryInterface
 
     public function findRevisionByUid(int $uid): ?int
     {
-        $queryBuilder = $this->getConnection()->createQueryBuilder();
-        $queryBuilder->getRestrictions()->removeAll();
-        $revision = $queryBuilder
-            ->select('revision')
-            ->from(self::TABLE_NAME)
-            ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)))
-            ->executeQuery()
-            ->fetchOne();
+        $connection = $this->getConnection();
+        $platform   = $connection->getDatabasePlatform();
+
+        // A locking read. Inside a caller-owned REPEATABLE READ transaction a
+        // plain SELECT answers from the snapshot taken at the first read, so
+        // a row changed since then would pass the check that guards an
+        // external write. FOR UPDATE reads the latest committed row and holds
+        // it until the transaction ends. SQLite has no row locks and no FOR
+        // UPDATE; a transaction that read an older snapshot cannot upgrade to
+        // a write there (SQLITE_BUSY_SNAPSHOT in WAL mode, a blocked writer
+        // behind the reader's shared lock otherwise, as documented by SQLite),
+        // so a plain read is safe.
+        $lock     = $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform ? ' FOR UPDATE' : '';
+        $revision = $connection->fetchOne(
+            'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
+            [$uid],
+            [Connection::PARAM_INT],
+        );
 
         return is_numeric($revision) ? (int) $revision : null;
     }
@@ -309,9 +321,19 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             return;
         }
 
-        // Soft delete. It advances the revision, so a write that read the
+        // Soft delete, but only of the revision this entity was read at: a
+        // delete that was overtaken matches no row and is refused before it
+        // writes. It advances the revision by one, so a write that read the
         // secret before this delete is refused instead of undoing it.
-        $this->advance($uid, ['deleted' => 1]);
+        $expected = $secret->getRevision();
+        $affected = $this->getConnection()->executeStatement(
+            'UPDATE ' . self::TABLE_NAME . ' SET deleted = ?, tstamp = ?, revision = ? WHERE uid = ? AND revision = ?',
+            [1, time(), $expected + 1, $uid, $expected],
+            [Connection::PARAM_INT, Connection::PARAM_INT, Connection::PARAM_INT, Connection::PARAM_INT, Connection::PARAM_INT],
+        );
+        if ($affected === 0) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
     }
 
     /**
@@ -620,6 +642,16 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         $connection = $this->getConnection();
 
         return !$connection->isTransactionActive() && $this->sharesConnection($connection) ? $connection : null;
+    }
+
+    /**
+     * Whether a transaction is open on the connection of the secret table.
+     *
+     * @internal
+     */
+    public function isTransactionActive(): bool
+    {
+        return $this->getConnection()->isTransactionActive();
     }
 
     /**

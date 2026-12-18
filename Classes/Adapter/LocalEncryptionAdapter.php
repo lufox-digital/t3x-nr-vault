@@ -23,7 +23,7 @@ use function sprintf;
 /**
  * Local database adapter with envelope encryption.
  */
-final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, TransactionAwareAdapterInterface, VaultAdapterInterface
 {
     public function __construct(
         private SecretRepositoryInterface $secretRepository,
@@ -243,6 +243,14 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
     public function usesLocalRepository(): bool
     {
         return $this->secretRepository instanceof SecretRepository;
+    }
+
+    /**
+     * A custom repository cannot say, and is taken to own its transaction.
+     */
+    public function isRegistryTransactionActive(): bool
+    {
+        return $this->secretRepository instanceof SecretRepository && $this->secretRepository->isTransactionActive();
     }
 
     /**

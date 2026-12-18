@@ -9,6 +9,11 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Domain\Repository;
 
+use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\MySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
@@ -536,17 +541,71 @@ final class SecretRepositoryTest extends TestCase
     {
         $connection = $this->useStrictConnectionMock();
 
-        $secret = new Secret(identifier: 'to-delete', uid: 42);
+        $secret = new Secret(identifier: 'to-delete', uid: 42, revision: 6);
 
         $connection
             ->expects(self::once())
             ->method('executeStatement')
             ->with(
-                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
-                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42),
-            );
+                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = ? WHERE uid = ? AND revision = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 7 && $values[3] === 42 && $values[4] === 6),
+            )
+            ->willReturn(1);
 
         $this->subject->delete($secret);
+    }
+
+    #[Test]
+    public function deleteOfAnEntityThatWasReadBeforeAnotherWriteIsRefused(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->expects(self::once())->method('executeStatement')->willReturn(0);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->delete(new Secret(identifier: 'stale-delete', uid: 42, revision: 6));
+    }
+
+    /**
+     * @return array<string, array{AbstractPlatform, string}>
+     */
+    public static function revisionReadPlatforms(): array
+    {
+        $plain = 'SELECT revision FROM tx_nrvault_secret WHERE uid = ?';
+
+        return [
+            'MariaDB'    => [new MariaDBPlatform(), $plain . ' FOR UPDATE'],
+            'MySQL'      => [new MySQLPlatform(), $plain . ' FOR UPDATE'],
+            'PostgreSQL' => [new PostgreSQLPlatform(), $plain . ' FOR UPDATE'],
+            'SQLite'     => [new SQLitePlatform(), $plain],
+        ];
+    }
+
+    /**
+     * Inside a caller-owned REPEATABLE READ transaction a plain SELECT returns
+     * the snapshot revision, so the check that guards an external write would
+     * pass for a row that was changed after the snapshot. SQLite has no row
+     * locks and no FOR UPDATE.
+     */
+    #[Test]
+    #[DataProvider('revisionReadPlatforms')]
+    public function theRevisionIsReadWithALockingReadWhereThePlatformHasOne(AbstractPlatform $platform, string $expectedSql): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->expects(self::once())->method('fetchOne')->with($expectedSql, [42])->willReturn('7');
+
+        self::assertSame(7, $this->subject->findRevisionByUid(42));
+    }
+
+    #[Test]
+    public function aMissingRowHasNoRevision(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new MariaDBPlatform());
+        $connection->method('fetchOne')->willReturn(false);
+
+        self::assertNull($this->subject->findRevisionByUid(42));
     }
 
     /**

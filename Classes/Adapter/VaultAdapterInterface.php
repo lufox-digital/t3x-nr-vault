@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Adapter;
 use Netresearch\NrVault\Attribute\ExtensionPoint;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 
 /**
  * Interface for vault storage adapters.
@@ -20,9 +21,11 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * of an existing secret writes only if the row still has the revision of the
  * entity handed in, advances it by one, returns the entity at the advanced
  * revision and throws
- * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
- * the row has another revision. {@see delete()} and {@see setHidden()} advance
- * it by one without comparing. The compensation of a failed audit entry restores
+ * {@see ConcurrentModificationException} when
+ * the row has another revision. {@see delete()} compares the revision of the row
+ * it read, advances it by one and throws the same exception before it writes
+ * when the row changed since; {@see setHidden()} advances it by one without
+ * comparing. The compensation of a failed audit entry restores
  * a row at the revision {@see store()} returned; {@see delete()} returns nothing,
  * so for it the service assumes one step. An adapter that cannot report the
  * revision of its own write may return the entity it was given: when the
@@ -97,6 +100,13 @@ interface VaultAdapterInterface
 
     /**
      * Delete a secret.
+     *
+     * The row is deleted only at the revision this call read, and its revision
+     * advances by exactly one: another write that got in between is refused
+     * with a ConcurrentModificationException before anything is written, so
+     * the service can take a failed audit entry back at the revision plus one.
+     *
+     * @throws ConcurrentModificationException
      */
     public function delete(string $identifier): void;
 

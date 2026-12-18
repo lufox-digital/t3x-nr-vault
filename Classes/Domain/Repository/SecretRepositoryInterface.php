@@ -20,7 +20,9 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * revision of the entity handed in, advances it by exactly one, returns the
  * entity with the advanced revision, and throws
  * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
- * the row has another revision. {@see delete()}, {@see setHidden()} and
+ * the row has another revision. {@see delete()} does the same: it soft-deletes
+ * only the revision of the entity handed in, advances it by one and throws the
+ * same exception when the row has another one. {@see setHidden()} and
  * {@see setMetadata()} advance it by one without comparing. Reading the
  * counters does not touch it. {@see findRevisionByUid()} reports it, also for a
  * soft-deleted row. The entity {@see save()} returns carries the revision the
@@ -73,6 +75,11 @@ interface SecretRepositoryInterface
      * revision before it touches an external store must be able to tell "the
      * row was deleted and is being restored" from "somebody else changed it".
      * Never use this to read a secret.
+     *
+     * It is a locking read where the platform has one (FOR UPDATE on MySQL,
+     * MariaDB and PostgreSQL): inside a caller-owned REPEATABLE READ
+     * transaction a plain SELECT would answer from the snapshot, and the check
+     * would pass for a row changed since.
      */
     public function findRevisionByUid(int $uid): ?int;
 
