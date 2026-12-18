@@ -92,6 +92,7 @@ The main service for interacting with the vault.
       :throws ValidationException: If the identifier is invalid.
       :throws AccessDeniedException: If the per-secret ACL or the operation permission refuses the write — ``secret.create`` on a new secret, ``secret.rotate`` on an existing one, and additionally ``secret.manage_policy`` when the options change the owner or the group tiers.
       :throws EncryptionException: If encryption fails.
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). Nothing was written; read the secret again and repeat the write.
 
       Operation permissions and the per-secret ACL are two independent gates.
       Holding one never implies the other, and both are asserted before the
@@ -215,6 +216,7 @@ The main service for interacting with the vault.
       :throws SecretNotFoundException: If the secret does not exist.
       :throws AccessDeniedException: If the per-secret ACL or the ``secret.rotate`` operation permission refuses it.
       :throws EncryptionException: If encryption fails.
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). Nothing was written.
 
    .. php:method:: setEnabled(string $identifier, bool $enabled, string $reason = ''): void
 

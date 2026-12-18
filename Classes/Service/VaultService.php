@@ -634,6 +634,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // consults.
             readCount: $existing?->getReadCount() ?? 0,
             lastReadAt: $existing?->getLastReadAt() ?? 0,
+            // The row is written only if it still has the revision it was
+            // read at (#576): a store that was overtaken is refused.
+            revision: $existing?->getRevision() ?? 0,
         );
     }
 
@@ -1073,10 +1076,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($existing, $identifier): void {
+                    function () use ($existing, $identifier, $secretEntity): void {
                         if ($existing instanceof Secret) {
                             // Update: restore the prior encrypted envelope/version.
-                            $this->adapter->store($existing);
+                            // The row is at the revision this store wrote; a
+                            // write that came after it is not overwritten.
+                            $this->adapter->store($existing->withRevision($secretEntity->getRevision()));
                             if ($this->adapter instanceof CreateCompensatingAdapterInterface) {
                                 $this->adapter->releaseStore($identifier);
                             }
@@ -1136,7 +1141,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $this->compensateAuditFailure(
                 $identifier,
                 function () use ($secret): void {
-                    $this->adapter->store($secret);
+                    // The delete advanced the revision once. If somebody
+                    // wrote since, the row refuses the restore.
+                    $this->adapter->store($secret->withRevision($secret->getRevision() + 1));
                 },
                 $auditException,
             );
@@ -1204,9 +1211,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // Rotate value envelope, bump version, stamp rotation time
             $secret = $secret->withValueRotation($encrypted, time());
 
-            // Store; capture the returned instance for the rotated event
-            // (UPDATE returns the same instance unchanged, but use the
-            // result to stay consistent with the create path).
+            // Store; capture the returned instance: an UPDATE returns the
+            // entity at the revision it wrote, which the compensation below
+            // and the rotated event need.
             $secret = $this->adapter->store($secret);
 
             // The coordinated stock path rolls back its transaction on failure.
@@ -1224,8 +1231,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($previousSecret): void {
-                        $this->adapter->store($previousSecret);
+                    function () use ($previousSecret, $secret): void {
+                        // The row is at the revision the rotation wrote.
+                        $this->adapter->store($previousSecret->withRevision($secret->getRevision()));
                     },
                     $auditException,
                 );

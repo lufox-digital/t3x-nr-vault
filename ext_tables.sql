@@ -36,6 +36,8 @@ CREATE TABLE tx_nrvault_secret (
 
     -- Versioning and lifecycle
     version int(11) unsigned DEFAULT 1 NOT NULL,
+    -- Counts writes to the row; a write is applied only to the revision it read (#576)
+    revision int(11) unsigned DEFAULT 0 NOT NULL,
     expires_at int(11) unsigned DEFAULT 0 NOT NULL,
     last_rotated_at int(11) unsigned DEFAULT 0 NOT NULL,
     read_count int(11) unsigned DEFAULT 0 NOT NULL,

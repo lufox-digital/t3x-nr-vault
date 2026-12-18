@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Service;
 use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
@@ -49,8 +50,9 @@ interface VaultServiceInterface
      *                                         - description: string - Human-readable description
      *                                         - scopePid: int - Page ID for multi-site scoping
      *
-     * @throws ValidationException If identifier is invalid or a new namespace lacks its exact configured site
-     * @throws EncryptionException If encryption fails
+     * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws EncryptionException             If encryption fails
+     * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it (nothing was written)
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -168,9 +170,10 @@ interface VaultServiceInterface
     /**
      * Rotate a secret.
      *
-     * @throws SecretNotFoundException If secret doesn't exist
-     * @throws AccessDeniedException   If current user lacks permission
-     * @throws EncryptionException     If encryption fails
+     * @throws SecretNotFoundException         If secret doesn't exist
+     * @throws AccessDeniedException           If current user lacks permission
+     * @throws EncryptionException             If encryption fails
+     * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it (nothing was written)
      */
     public function rotate(string $identifier, #[SensitiveParameter] string $newSecret, string $reason = ''): void;
 

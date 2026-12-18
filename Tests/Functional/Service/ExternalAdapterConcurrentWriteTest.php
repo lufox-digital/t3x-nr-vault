@@ -1,0 +1,285 @@
+<?php
+
+/*
+ * Copyright (c) 2025-2026 Lufox Digital GmbH
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+declare(strict_types=1);
+
+namespace Netresearch\NrVault\Tests\Functional\Service;
+
+use Closure;
+use Netresearch\NrVault\Adapter\HashiCorpAdapter;
+use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Service\VaultService;
+use Netresearch\NrVault\Storage\ExternalStoreJournal;
+use Netresearch\NrVault\Storage\InstallationMarker;
+use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
+use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\Test;
+use Psr\Log\NullLogger;
+use Throwable;
+use TYPO3\CMS\Core\Database\ConnectionPool;
+
+/**
+ * #576: on an external storage adapter a write runs without the vault mutation
+ * lock, so two writers of one secret can both read state S and both write a
+ * state derived from S. The registry row carries a revision that every write
+ * checks, and the loser must fail before it touches the external store.
+ *
+ * Each case is one process. The writer under test is held after its first read
+ * of the secret (a hook in the KV double), and the other writer completes a
+ * whole operation at that moment, through a second service on the same
+ * database and the same KV file. The KV file logs the writer of every change,
+ * so a case can assert that the loser changed nothing there.
+ */
+#[CoversClass(VaultService::class)]
+#[CoversClass(HashiCorpAdapter::class)]
+final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTestCase
+{
+    protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
+
+    /** @var array<string, mixed> */
+    protected array $extensionConfiguration = ['auditHmacEpoch' => 1];
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeAnotherStoreCommittedIsRefusedAndWritesNothingExternal(): void
+    {
+        $identifier = 'concurrent_store';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser   = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value', ['description' => 'written by B']));
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertNotNull($failure, 'A store that was overtaken must be refused, not silently applied');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertSame('written by B', $this->row($identifier)->getDescription(), 'the description of the winner is kept');
+        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
+        self::assertSame([], $this->changesBy('A'), 'the loser changed nothing in the external store');
+    }
+
+    #[Test]
+    public function aRotationThatReadItsSecretBeforeAnotherRotationCommittedIsRefused(): void
+    {
+        $identifier = 'concurrent_rotate';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser   = $this->service('A', afterFirstRead: static fn () => $other->rotate($identifier, 'b-value'));
+        $failure = $this->thrownBy(static fn () => $loser->rotate($identifier, 'a-value'));
+
+        self::assertNotNull($failure, 'A rotation that was overtaken must be refused');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertSame(2, $this->row($identifier)->getVersion(), 'one rotation took the version, the other did not repeat it');
+        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeItWasDeletedDoesNotBringTheSecretBack(): void
+    {
+        $identifier = 'concurrent_delete';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser   = $this->service('A', afterFirstRead: static fn () => $other->delete($identifier));
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertNotNull($failure, 'A store that was overtaken by a delete must be refused');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertFalse($this->service('C')->exists($identifier), 'the delete holds');
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeItWasDisabledIsRefused(): void
+    {
+        $identifier = 'concurrent_disable';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser   = $this->service('A', afterFirstRead: static fn () => $other->setEnabled($identifier, false));
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertNotNull($failure, 'A store that was overtaken by an availability change must be refused');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
+    public function aRefusedWriteCanBeRepeatedOnTheCurrentState(): void
+    {
+        $identifier = 'concurrent_retry';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value'));
+        $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        $this->service('A')->store($identifier, 'a-value');
+
+        self::assertSame('a-value', $this->service('C')->retrieve($identifier));
+        self::assertSame(1, $this->row($identifier)->getVersion());
+    }
+
+    #[Test]
+    public function aStoreWhoseAuditEntryFailsIsTakenBackAndTheSecretCanBeWrittenAgain(): void
+    {
+        $identifier = 'compensated_store';
+        $this->seed($identifier, 'seed value');
+        $service = $this->service('A');
+
+        $failure = $this->withoutAuditTable(static fn () => $service->store($identifier, 'new-value', ['description' => 'new description']));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame('seed value', $this->row($identifier)->getDescription());
+        self::assertSame('v0', $this->service('C')->retrieve($identifier), 'the value is back');
+
+        $this->service('A')->store($identifier, 'v1');
+        self::assertSame('v1', $this->service('C')->retrieve($identifier), 'the compensated secret accepts the next write');
+    }
+
+    #[Test]
+    public function aRotationWhoseAuditEntryFailsIsTakenBack(): void
+    {
+        $identifier = 'compensated_rotate';
+        $this->seed($identifier);
+        $service = $this->service('A');
+
+        $failure = $this->withoutAuditTable(static fn () => $service->rotate($identifier, 'rotated'));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame(1, $this->row($identifier)->getVersion());
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    #[Test]
+    public function aDeleteWhoseAuditEntryFailsIsTakenBack(): void
+    {
+        $identifier = 'compensated_delete';
+        $this->seed($identifier);
+        $service = $this->service('A');
+
+        $failure = $this->withoutAuditTable(static fn () => $service->delete($identifier));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertTrue($this->service('C')->exists($identifier), 'the secret is back');
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    private function seed(string $identifier, string $description = ''): void
+    {
+        $this->service('seed')->store($identifier, 'v0', ['description' => $description]);
+    }
+
+    /**
+     * A vault service on the external adapter, as another PHP process would
+     * have it: the same database, the same KV file, a journal of its own.
+     *
+     * @param (Closure():void)|null $afterFirstRead runs once, after the first read of the KV store
+     */
+    private function service(string $writer, ?Closure $afterFirstRead = null): VaultService
+    {
+        $hook = null;
+        if ($afterFirstRead instanceof Closure) {
+            $hook = static function () use (&$afterFirstRead): void {
+                $run = $afterFirstRead;
+                // Once: the writer under test reads again, and the other writer reads inside its own operation.
+                $afterFirstRead = null;
+                if ($run instanceof Closure) {
+                    $run();
+                }
+            };
+        }
+
+        $adapter = new HashiCorpAdapter(
+            $this->get(LocalEncryptionAdapter::class),
+            new FileKvStore($this->kvFile(), $writer, afterRead: $hook),
+            $this->get(ExtensionConfigurationInterface::class),
+            $this->get(InstallationMarker::class),
+            /** @phpstan-ignore new.internalClass */
+            new ExternalStoreJournal(),
+            new NullLogger(),
+        );
+
+        return new VaultService(
+            $adapter,
+            $this->get(EncryptionServiceInterface::class),
+            $this->get(AccessControlServiceInterface::class),
+            $this->get(AuditLogServiceInterface::class),
+            $this->get(ExtensionConfigurationInterface::class),
+            $this->get(VaultHttpClientFactoryInterface::class),
+        );
+    }
+
+    private function kvFile(): string
+    {
+        return $this->instancePath . '/kv-store.json';
+    }
+
+    /**
+     * @return list<string> the changes one writer made in the KV file
+     */
+    private function changesBy(string $writer): array
+    {
+        return array_values(array_filter(
+            (new FileKvStore($this->kvFile(), 'test'))->changes(),
+            static fn (string $change): bool => str_starts_with($change, $writer . ':'),
+        ));
+    }
+
+    private function row(string $identifier): Secret
+    {
+        $row = $this->get(SecretRepositoryInterface::class)->findByIdentifierIncludingDisabled($identifier);
+        self::assertNotNull($row, 'the registry row exists');
+
+        return $row;
+    }
+
+    /**
+     * @param callable():mixed $action
+     */
+    private function thrownBy(callable $action): ?Throwable
+    {
+        try {
+            $action();
+        } catch (Throwable $e) {
+            return $e;
+        }
+
+        return null;
+    }
+
+    /**
+     * Every audit write fails while the table is gone, as in the AWS tests.
+     */
+    /**
+     * @param callable():mixed $action
+     */
+    private function withoutAuditTable(callable $action): ?Throwable
+    {
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $schema     = $connection->createSchemaManager();
+        $table      = $schema->introspectSchema()->getTable('tx_nrvault_audit_log');
+        $schema->dropTable('tx_nrvault_audit_log');
+
+        try {
+            return $this->thrownBy($action);
+        } finally {
+            $schema->createTable($table);
+        }
+    }
+}

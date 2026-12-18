@@ -69,6 +69,7 @@ final readonly class Secret
         public bool $hidden = false,
         public int $readCount = 0,
         public int $lastReadAt = 0,
+        public int $revision = 0,
     ) {
         // Envelope-encryption fields must be consistently set or unset — a
         // partial set indicates a programming error that would produce an
@@ -232,6 +233,16 @@ final readonly class Secret
             'encryptionVersion'   => $encryptionVersion,
             'encryptionAlgorithm' => $encryptionAlgorithm,
         ]);
+    }
+
+    /**
+     * The same state at another revision of the registry row. For a write that
+     * takes back an earlier write of this process: it must name the revision
+     * that write produced, or the row refuses it as stale.
+     */
+    public function withRevision(int $revision): self
+    {
+        return $this->cloneWith(['revision' => $revision]);
     }
 
     /**
@@ -429,6 +440,16 @@ final readonly class Secret
         return $this->lastReadAt;
     }
 
+    /**
+     * The revision of the registry row this entity was read from, or last
+     * written to. A write of the entity is applied only if the row still has
+     * this revision.
+     */
+    public function getRevision(): int
+    {
+        return $this->revision;
+    }
+
     // ------------------------------------------------------------------
     // Persistence boundary.
     // ------------------------------------------------------------------
@@ -491,6 +512,7 @@ final readonly class Secret
             hidden: (bool) ($row['hidden'] ?? false),
             readCount: (int) ($row['read_count'] ?? 0),
             lastReadAt: (int) ($row['last_read_at'] ?? 0),
+            revision: (int) ($row['revision'] ?? 0),
         );
     }
 
@@ -501,7 +523,8 @@ final readonly class Secret
      * assigns/owns them — `uid` is auto-increment, `crdate` is set by
      * `SecretRepository::save()` on INSERT only), and `tstamp` is set to
      * the current time on every write rather than echoing `$this->tstamp`.
-     * These three columns are therefore DB-managed; a `fromDatabaseRow()`
+     * These three columns are therefore DB-managed, and so is `revision`,
+     * which `SecretRepository` checks and advances on every update; a `fromDatabaseRow()`
      * → `toDatabaseRow()` round-trip is not an identity for them.
      *
      * The `allowed_groups`/`write_groups` columns are MM-backed TCA group
