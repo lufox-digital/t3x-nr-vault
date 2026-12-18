@@ -161,18 +161,19 @@ final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
     }
 
     #[Test]
-    public function aRowWhoseSecretIsNotAJsonObjectCanStillBeDeleted(): void
+    public function aRowWhoseSecretIsNotAJsonObjectIsDeletedWithoutTheAwsSecret(): void
     {
         $identifier = $this->newIdentifier();
         $service    = $this->get(VaultServiceInterface::class);
         $service->store($identifier, 'value');
 
+        // nr-vault writes JSON objects only: this value is somebody else's.
         $this->server->overwriteBehindTheAdapter($identifier, 'not json at all');
 
         $service->delete($identifier);
 
         self::assertFalse($service->exists($identifier));
-        self::assertNull($this->server->rawValue($identifier));
+        self::assertSame('not json at all', $this->server->rawValue($identifier));
     }
 
     #[Test]
