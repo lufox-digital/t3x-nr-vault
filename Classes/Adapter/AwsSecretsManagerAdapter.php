@@ -13,6 +13,7 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Storage\Aws\AwsRestoreOutcome;
 use Netresearch\NrVault\Storage\Aws\AwsSecretsEndpoint;
@@ -317,6 +318,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         // Custom repositories, split connections and caller-owned transactions
         // have no commit boundary we can control.
+        $this->assertRowNotOvertaken($secret);
         [$read, $version] = $this->publish($identifier, $payload, $read);
         $previous         = $read['data'] ?? null;
         $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
@@ -328,6 +330,29 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             $this->undoRegistryWrite($identifier, $previous, $version, $read['versionId'] ?? null);
 
             throw $e;
+        }
+    }
+
+    /**
+     * The fallback writes AWS before the row, so a writer that was overtaken
+     * would overwrite the winner's value there and only learn of it when the
+     * row write is refused; the take-back that follows cannot tell what the
+     * winner wrote. The row is therefore compared again immediately before the
+     * external write, and a stale one is refused before anything is changed.
+     * The window between this check and the write remains, and the take-back
+     * stays conditional on the version this call wrote (ADR-054).
+     *
+     * @throws ConcurrentModificationException
+     */
+    private function assertRowNotOvertaken(Secret $secret): void
+    {
+        if ($secret->getUid() === null) {
+            return;
+        }
+
+        $current = $this->registry->retrieveIncludingDisabled($secret->getIdentifier());
+        if (!$current instanceof Secret || $current->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
         }
     }
 

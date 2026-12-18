@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Adapter;
 
+use Closure;
 use LogicException;
 use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
@@ -22,6 +23,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
@@ -80,6 +82,9 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $readKeysSorted = false;
 
+    /** @var (Closure(): void)|null Runs once, after a read of the secret has taken its answer: another writer commits at that moment */
+    private ?Closure $afterAwsRead = null;
+
     private ?int $awsWritesAllowed = null;
 
     /** @var list<callable(): mixed> */
@@ -118,6 +123,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->rowAppearsBeforeFailure        = false;
         $this->versions                       = [];
         $this->concurrentWriterReplacesSecret = null;
+        $this->afterAwsRead                   = null;
         $this->readKeysSorted                 = false;
         $this->createScript                   = [];
         $this->readScript                     = [];
@@ -1143,6 +1149,32 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aStoreOvertakenAfterItsReadIsRefusedBeforeItWritesOverTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $winner = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+
+        // The writer reads the secret, then another writer stores a new value
+        // and commits its row before this one writes. This store is
+        // custom-repository (mock), so AWS is written first and the row second.
+        $this->afterAwsRead = function () use ($winner): void {
+            $this->awsWrite('api_key', $winner);
+            $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+        };
+
+        try {
+            $adapter->store($this->envelopeSecret('api_key', 'stale')->withUid(1));
+            self::fail('A store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->aws['api_key'], "the winner's value is still in AWS");
+        self::assertSame(1, array_count_values($this->awsCalls)['write:api_key'], 'only the winner wrote; the seed was a create');
+    }
+
+    #[Test]
     public function aRollbackNeverOverwritesAConcurrentWritersVersion(): void
     {
         $adapter = $this->adapter();
@@ -1311,6 +1343,12 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         if ($data !== null && $this->readKeysSorted) {
             // The service does not promise to return keys in the order sent.
             ksort($data);
+        }
+
+        if ($this->afterAwsRead instanceof Closure) {
+            $run                = $this->afterAwsRead;
+            $this->afterAwsRead = null;
+            $run();
         }
 
         return $data;

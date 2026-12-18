@@ -477,6 +477,10 @@ final class SecretTcaHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
+        if ($status === 'update' && $fieldArray !== []) {
+            $this->advanceRevision($uid);
+        }
+
         // Get the secret identifier for operations
         $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
         if ($record === null) {
@@ -1072,6 +1076,26 @@ final class SecretTcaHook
             ->fetchAssociative();
 
         return $row === false ? null : $row;
+    }
+
+    /**
+     * A form edit changes the row without VaultService, so it has to advance the
+     * revision itself: a store, rotation or availability change that read the row
+     * before this edit is then refused instead of overwriting the edit (#576).
+     * Done before the value of the same save is rotated, so that rotation reads
+     * the row as the edit left it.
+     */
+    private function advanceRevision(int $uid): void
+    {
+        if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
+            return;
+        }
+
+        $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
+            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
+            [$uid],
+            [Connection::PARAM_INT],
+        );
     }
 
     /**

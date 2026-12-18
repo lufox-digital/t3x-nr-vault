@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Adapter;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
 use Netresearch\NrVault\Storage\ExternalEnvelopeCodec;
@@ -158,6 +159,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // have no commit boundary this adapter controls: Vault is written first
         // and taken back if the row write fails, which includes a row write
         // that was overtaken (#576).
+        $this->assertRowNotOvertaken($secret);
         if ($bound) {
             $previous = $read;
             $version  = $this->put($identifier, $payload);
@@ -384,6 +386,29 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         }
 
         return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+    }
+
+    /**
+     * The fallback writes Vault before the row, so a writer that was overtaken
+     * would overwrite the winner's value there and only learn of it when the
+     * row write is refused; the take-back that follows cannot tell what the
+     * winner wrote. The row is therefore compared again immediately before the
+     * external write, and a stale one is refused before anything is changed.
+     * The window between this check and the write remains, and the take-back
+     * stays conditional on the version this call wrote (ADR-054).
+     *
+     * @throws ConcurrentModificationException
+     */
+    private function assertRowNotOvertaken(Secret $secret): void
+    {
+        if ($secret->getUid() === null) {
+            return;
+        }
+
+        $current = $this->registry->retrieveIncludingDisabled($secret->getIdentifier());
+        if (!$current instanceof Secret || $current->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
     }
 
     /**

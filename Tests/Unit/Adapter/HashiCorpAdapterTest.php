@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Adapter;
 
+use Closure;
 use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Configuration\Dto\VaultServerConfig;
@@ -16,6 +17,7 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
 use Netresearch\NrVault\Exception\VaultException;
@@ -67,6 +69,9 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $readKeysSorted = false;
 
+    /** @var (Closure(): void)|null Runs once, after a read of the key has taken its answer: another writer commits at that moment */
+    private ?Closure $afterVaultRead = null;
+
     private ?int $vaultWritesAllowed = null;
 
     /** @var list<string> */
@@ -94,6 +99,7 @@ final class HashiCorpAdapterTest extends TestCase
         $this->rowAppearsBeforeFailure     = false;
         $this->versions                    = [];
         $this->concurrentWriterReplacesKey = null;
+        $this->afterVaultRead              = null;
         $this->readKeysSorted              = false;
         $this->createScript                = [];
         $this->readScript                  = [];
@@ -918,6 +924,32 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aStoreOvertakenAfterItsReadIsRefusedBeforeItWritesOverTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $winner = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+
+        // The writer reads the key, then another writer stores a new value and
+        // commits its row before this one writes. This store is custom-repository
+        // (mock), so Vault is written first and the row second.
+        $this->afterVaultRead = function () use ($winner): void {
+            $this->vaultWrite('api_key', $winner);
+            $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+        };
+
+        try {
+            $adapter->store($this->envelopeSecret('api_key', 'stale')->withUid(1));
+            self::fail('A store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->vault['api_key'], "the winner's value is still in Vault");
+        self::assertSame(1, array_count_values($this->vaultCalls)['write:api_key'], 'only the winner wrote; the seed was a create');
+    }
+
+    #[Test]
     public function aRollbackNeverOverwritesAConcurrentWritersVersion(): void
     {
         $adapter = $this->adapter();
@@ -1160,6 +1192,12 @@ final class HashiCorpAdapterTest extends TestCase
         if ($data !== null && $this->readKeysSorted) {
             // Vault returns keys in its own order, not the one that was sent.
             ksort($data);
+        }
+
+        if ($this->afterVaultRead instanceof Closure) {
+            $run                  = $this->afterVaultRead;
+            $this->afterVaultRead = null;
+            $run();
         }
 
         return $data;
