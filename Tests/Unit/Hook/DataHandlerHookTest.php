@@ -26,6 +26,7 @@ use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Tests\Unit\TestCase;
+use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
@@ -63,6 +64,8 @@ use function sprintf;
 #[AllowMockObjectsWithoutExpectations]
 final class DataHandlerHookTest extends TestCase
 {
+    use DeletedRecordCleanupTrait;
+
     private const CREATOR_COLUMN = 'nr_vault_creator_uid';
 
     private const UUID_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i';
@@ -971,6 +974,7 @@ final class DataHandlerHookTest extends TestCase
         $this->vaultService->expects(self::once())->method('delete')->with(self::EXISTING_UUID, 'Record deleted');
 
         $this->subject->processCmdmap_preProcess('delete', 'tx_test', 44, null, $this->dataHandler, false);
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 44, null, $this->dataHandler, false);
     }
 
     /**
@@ -1756,6 +1760,33 @@ final class DataHandlerHookTest extends TestCase
             $this->dataHandler,
             false,
         );
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+    }
+
+    /**
+     * A command that threw before processCmdmap_postProcess() leaves its
+     * collected secrets behind; the next command map of the DataHandler drops
+     * them, so they are kept.
+     */
+    #[Test]
+    public function aDeleteLeftOverFromACommandThatThrewIsDroppedAtTheNextStart(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+
+        $connection = $this->createMock(Connection::class);
+        $result     = $this->createMock(Result::class);
+        $result->method('fetchAssociative')->willReturn(['api_key' => self::EXISTING_UUID]);
+        $connection->method('select')->willReturn($result);
+        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+
+        $this->vaultService->expects(self::once())->method('assertDeletable')->with(self::EXISTING_UUID);
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+        $this->subject->processCmdmap_beforeStart($this->dataHandler);
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
     }
 
     #[Test]
@@ -1803,6 +1834,7 @@ final class DataHandlerHookTest extends TestCase
             $this->dataHandler,
             false,
         );
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
     }
 
     #[Test]
@@ -2576,6 +2608,7 @@ final class DataHandlerHookTest extends TestCase
             $this->dataHandler,
             false,
         );
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
 
         // A dangling reference must not stop the loop, and must not make the
         // record undeletable forever.
@@ -2596,7 +2629,7 @@ final class DataHandlerHookTest extends TestCase
     }
 
     #[Test]
-    public function cmdmapPreProcessStopsDeletingAfterAMidSequenceFailure(): void
+    public function aFailedDeleteAfterCoreDeletedTheRecordIsLoggedAndTheOthersStillGo(): void
     {
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key'    => ['type' => 'input', 'renderType' => 'vaultSecret'],
@@ -2641,23 +2674,11 @@ final class DataHandlerHookTest extends TestCase
             $this->dataHandler,
             false,
         );
+        $this->subject->processCmdmap_postProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
 
-        // The record survives either way, so deleting the third secret would
-        // only enlarge the unrecoverable damage.
-        self::assertSame([self::EXISTING_UUID], $deleted);
-
-        $commandIsProcessed = false;
-        $this->subject->processCmdmap(
-            'delete',
-            'tx_test',
-            42,
-            null,
-            $commandIsProcessed,
-            $this->dataHandler,
-            false,
-        );
-
-        self::assertTrue($commandIsProcessed, 'The record delete must be cancelled.');
+        // Core has deleted the record by now, so a failure cannot keep it:
+        // stopping would only leave the third secret behind as well.
+        self::assertSame([self::EXISTING_UUID, self::THIRD_UUID], $deleted);
     }
 
     /**
@@ -3112,6 +3133,18 @@ final class DataHandlerHookTest extends TestCase
         $translationSharedSecretResolver = new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver);
         $workspaceVersionLookup          = new WorkspaceVersionLookup($this->connectionPool);
 
+        $flexFormVaultHook = new FlexFormVaultHook(
+            $this->connectionPool,
+            $this->tcaSchemaFactory,
+            $this->vaultService,
+            $this->createMock(FlexFormTools::class),
+            $this->flashMessageService,
+            new VaultFailureReporter($this->failureLogger),
+            new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
+            $recordLinkFactory,
+            $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
+        );
+
         return new DataHandlerHook(
             $this->connectionPool,
             $this->vaultService,
@@ -3121,16 +3154,7 @@ final class DataHandlerHookTest extends TestCase
             new PendingSecretPersister($this->vaultService, $this->flashMessageService),
             new VaultFailureReporter($this->failureLogger),
             new VaultFieldPermissionService(),
-            new FlexFormVaultHook(
-                $this->connectionPool,
-                $this->tcaSchemaFactory,
-                $this->vaultService,
-                $this->createMock(FlexFormTools::class),
-                $this->flashMessageService,
-                new VaultFailureReporter($this->failureLogger),
-                new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
-                $recordLinkFactory,
-            ),
+            $flexFormVaultHook,
             $recordLinkFactory,
             $workspaceVersionLookup,
             new WorkspaceDiscardCleanup(
@@ -3139,6 +3163,7 @@ final class DataHandlerHookTest extends TestCase
                 $workspaceVersionLookup,
                 new VaultFailureReporter($this->failureLogger),
             ),
+            $recordDeleteCleanup,
         );
     }
 

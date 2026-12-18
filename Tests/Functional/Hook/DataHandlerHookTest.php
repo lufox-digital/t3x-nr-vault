@@ -16,6 +16,7 @@ use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
+use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
@@ -343,18 +344,27 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $dataHandler = $this->createDataHandler();
         $hook->processCmdmap_preProcess('delete', 'tx_nrvault_hooktest2', $recordUid, null, $dataHandler, false);
 
-        // Secret must be deleted
-        $retrieved = $vaultService->retrieve($vaultIdentifier);
-        self::assertNull($retrieved, 'Vault secret must be deleted when its record is deleted');
-
-        // The successful cleanup must NOT cancel the record delete.
+        // A passed preflight must NOT cancel the record delete.
         $commandIsProcessed = false;
         $hook->processCmdmap('delete', 'tx_nrvault_hooktest2', $recordUid, null, $commandIsProcessed, $dataHandler, false);
-        self::assertFalse($commandIsProcessed, 'A successful vault cleanup must let core delete the record.');
+        self::assertFalse($commandIsProcessed, 'A passed vault preflight must let core delete the record.');
+        self::assertTrue($vaultService->exists($vaultIdentifier), 'No secret is deleted before core has deleted the record.');
+
+        // Core deletes the record; the secret goes after the command.
+        $connection->delete('tx_nrvault_hooktest2', ['uid' => $recordUid]);
+        $hook->processCmdmap_postProcess('delete', 'tx_nrvault_hooktest2', $recordUid, null, $dataHandler, false);
+
+        $retrieved = $vaultService->retrieve($vaultIdentifier);
+        self::assertNull($retrieved, 'Vault secret must be deleted when its record is deleted');
     }
 
+    /**
+     * A vault delete that fails after core deleted the record cannot keep the
+     * record any more (#596): the failure is logged, and the secret, which
+     * VaultService compensates, stays without its record.
+     */
     #[Test]
-    public function recordDeleteIsCancelledWhenVaultDeleteFails(): void
+    public function aVaultDeleteFailingAfterCoreDeletedTheRecordIsLogged(): void
     {
         $this->skipIfNotSqlite();
 
@@ -380,27 +390,31 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         ]);
         $recordUid = (int) $connection->lastInsertId();
 
-        // Break the audit chain for real: the vault delete's audit write
-        // fails, VaultService compensates (the secret survives), and the
-        // hook must cancel the record delete — deleting the record while its
-        // secret survives would orphan the secret and mask the failure.
-        $connectionPool
-            ->getConnectionForTable('tx_nrvault_audit_log')
-            ->executeStatement('DROP TABLE tx_nrvault_audit_log');
-
         $dataHandler = $this->createDataHandler();
         $hook->processCmdmap_preProcess('delete', 'tx_nrvault_hooktest3', $recordUid, null, $dataHandler, false);
 
         $commandIsProcessed = false;
         $hook->processCmdmap('delete', 'tx_nrvault_hooktest3', $recordUid, null, $commandIsProcessed, $dataHandler, false);
+        self::assertFalse($commandIsProcessed, 'A passed vault preflight must let core delete the record.');
 
-        self::assertTrue(
-            $commandIsProcessed,
-            'A failed vault delete must cancel the record delete (fail closed).',
-        );
+        // Core deletes the record. Then break the audit chain for real: the
+        // vault delete's audit write fails and VaultService compensates.
+        $connection->delete('tx_nrvault_hooktest3', ['uid' => $recordUid]);
+        $connectionPool
+            ->getConnectionForTable('tx_nrvault_audit_log')
+            ->executeStatement('DROP TABLE tx_nrvault_audit_log');
+
+        $hook->processCmdmap_postProcess('delete', 'tx_nrvault_hooktest3', $recordUid, null, $dataHandler, false);
+
         self::assertTrue(
             $vaultService->exists($vaultIdentifier),
             'The secret must survive its failed (compensated) delete.',
+        );
+        self::assertStringContainsString(
+            'could not be deleted',
+            /** @phpstan-ignore property.internal */
+            (string) json_encode($dataHandler->errorLog),
+            'The failed delete must be logged on the DataHandler.',
         );
     }
 
@@ -498,6 +512,10 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             $commandIsProcessed,
             'An absent secret already satisfies the goal state and must not make the record undeletable.',
         );
+
+        $connection->delete('tx_nrvault_hooktest5', ['uid' => $recordUid]);
+        $hook->processCmdmap_postProcess('delete', 'tx_nrvault_hooktest5', $recordUid, null, $dataHandler, false);
+
         self::assertFalse(
             $vaultService->exists($existingIdentifier),
             'The remaining fields must still be cleaned up after a missing one.',
@@ -550,6 +568,7 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
                 $this->get(WorkspaceVersionLookup::class),
                 $this->get(VaultFailureReporter::class),
             ),
+            $this->get(RecordDeleteCleanup::class),
         );
 
         // Pre-seed the field cache via reflection (setAccessible is a no-op since PHP 8.1)

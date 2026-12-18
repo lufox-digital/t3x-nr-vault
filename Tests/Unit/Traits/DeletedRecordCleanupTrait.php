@@ -1,0 +1,54 @@
+<?php
+
+/*
+ * Copyright (c) 2025-2026 Lufox Digital GmbH
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+declare(strict_types=1);
+
+namespace Netresearch\NrVault\Tests\Unit\Traits;
+
+use Doctrine\DBAL\Result;
+use Netresearch\NrVault\Hook\RecordDeleteCleanup;
+use Netresearch\NrVault\Hook\VaultFailureReporter;
+use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
+use Netresearch\NrVault\Utility\VaultFieldResolver;
+use Psr\Log\LoggerInterface;
+use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Database\Query\QueryBuilder;
+use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
+
+/**
+ * A {@see RecordDeleteCleanup} that sees every collected record as deleted by
+ * core and no other record holding its secrets, for the hook tests that drive
+ * a record delete through to the vault deletes.
+ */
+trait DeletedRecordCleanupTrait
+{
+    protected function cleanupAfterCoreDeleted(VaultServiceInterface $vault, LoggerInterface $logger): RecordDeleteCleanup
+    {
+        $count = self::createStub(Result::class);
+        $count->method('fetchOne')->willReturn(0);
+
+        $queryBuilder = self::createStub(QueryBuilder::class);
+        $queryBuilder->method('count')->willReturnSelf();
+        $queryBuilder->method('from')->willReturnSelf();
+        $queryBuilder->method('where')->willReturnSelf();
+        $queryBuilder->method('andWhere')->willReturnSelf();
+        $queryBuilder->method('executeQuery')->willReturn($count);
+
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
+
+        return new RecordDeleteCleanup(
+            $vault,
+            new TranslationSharedSecretResolver(
+                $pool,
+                new VaultFieldResolver($vault, self::createStub(TcaSchemaFactory::class), $logger),
+            ),
+            new VaultFailureReporter($logger),
+        );
+    }
+}

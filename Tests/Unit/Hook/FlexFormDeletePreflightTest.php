@@ -17,10 +17,12 @@ use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
+use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -40,13 +42,14 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 
-use function array_slice;
 use function count;
 
 #[CoversClass(FlexFormVaultHook::class)]
 #[AllowMockObjectsWithoutExpectations]
 final class FlexFormDeletePreflightTest extends TestCase
 {
+    use DeletedRecordCleanupTrait;
+
     private const TABLE = 'tx_flex_delete_probe';
 
     private const FIRST = '01937b6e-4b6c-7abc-8def-0123456789ab';
@@ -54,8 +57,6 @@ final class FlexFormDeletePreflightTest extends TestCase
     private const SECOND = '01234567-89ab-7cde-8f01-23456789abcd';
 
     private const THIRD = '01234567-89ab-7cde-8f01-23456789abce';
-
-    private const ALREADY_DELETED_HINT = 'may already have been deleted';
 
     protected TcaSchemaFactory&MockObject $tcaSchemaFactory;
 
@@ -66,6 +67,8 @@ final class FlexFormDeletePreflightTest extends TestCase
     private DataHandler&MockObject $dataHandler;
 
     private FlexFormVaultHook $subject;
+
+    private RecordDeleteCleanup $recordDeleteCleanup;
 
     protected function setUp(): void
     {
@@ -176,13 +179,9 @@ final class FlexFormDeletePreflightTest extends TestCase
             ->willReturnCallback(
                 static function (
                     string $id,
-                ) use ($stage, $failureIndex, $failure, &$calls, &$remaining): void {
+                ) use (&$calls, &$remaining): void {
                     $calls['delete'][] = $id;
-                    if ($stage === 'delete' && count($calls['delete']) === $failureIndex) {
-                        throw $failure;
-                    }
-
-                    $remaining = array_values(array_diff($remaining, [$id]));
+                    $remaining         = array_values(array_diff($remaining, [$id]));
                 },
             );
         $this->dataHandler
@@ -209,38 +208,14 @@ final class FlexFormDeletePreflightTest extends TestCase
         );
         self::assertNull($caught);
         self::assertTrue($cancelled);
-        self::assertSame(
-            $stage === 'delete' ? array_slice(
-                [self::FIRST, self::SECOND, self::THIRD],
-                0,
-                $failureIndex,
-            ) : [],
-            $calls['delete'],
-        );
-        self::assertSame(
-            $stage === 'delete' ? array_slice(
-                [self::FIRST, self::SECOND, self::THIRD],
-                $failureIndex - 1,
-            ) : [self::FIRST, self::SECOND, self::THIRD],
-            $remaining,
-        );
+        self::assertSame([], $calls['delete']);
+        self::assertSame([self::FIRST, self::SECOND, self::THIRD], $remaining);
         self::assertCount(1, $messages);
         self::assertMatchesRegularExpression('/\b[0-9a-f]{16}\b/', $messages[0]);
         self::assertStringNotContainsString(
             'synthetic private failure cause',
             $messages[0],
         );
-        if ($stage === 'delete') {
-            self::assertStringContainsString(
-                self::ALREADY_DELETED_HINT,
-                $messages[0],
-            );
-        } else {
-            self::assertStringNotContainsString(
-                self::ALREADY_DELETED_HINT,
-                $messages[0],
-            );
-        }
     }
 
     /**
@@ -248,7 +223,7 @@ final class FlexFormDeletePreflightTest extends TestCase
      */
     public static function failingStages(): iterable
     {
-        foreach (['exists', 'preflight', 'delete'] as $stage) {
+        foreach (['exists', 'preflight'] as $stage) {
             foreach ([RuntimeException::class, Error::class] as $throwableClass) {
                 foreach ([1, 2] as $index) {
                     yield $stage . '-' . $throwableClass . '-' . $index => [$stage, $throwableClass, $index];
@@ -257,8 +232,13 @@ final class FlexFormDeletePreflightTest extends TestCase
         }
     }
 
+    /**
+     * Core has already deleted the record when the secrets go, so a failed
+     * delete cannot keep it any more: it is logged, and the next secret is
+     * still deleted.
+     */
     #[Test]
-    public function postPersistenceFailureIncludesTheCurrentDeleteInTheResidual(): void
+    public function aFailedDeleteAfterCoreDeletedTheRecordIsLoggedAndTheNextSecretStillGoes(): void
     {
         $remaining = [self::FIRST, self::SECOND];
         $deletes   = [];
@@ -269,11 +249,13 @@ final class FlexFormDeletePreflightTest extends TestCase
             ->willReturnCallback(
                 static function (
                     string $id,
-                ) use (&$remaining, &$deletes): never {
+                ) use (&$remaining, &$deletes): void {
                     $deletes[] = $id;
-                    $remaining = array_values(array_diff($remaining, [$id]));
+                    if ($id === self::FIRST) {
+                        throw new Error('synthetic observer failure', 755733769);
+                    }
 
-                    throw new Error('synthetic observer after successful persistence', 755733769);
+                    $remaining = array_values(array_diff($remaining, [$id]));
                 },
             );
         $this->dataHandler
@@ -296,14 +278,12 @@ final class FlexFormDeletePreflightTest extends TestCase
             $cancelled,
         );
         self::assertNull($caught);
-        self::assertTrue($cancelled);
-        self::assertSame([self::FIRST], $deletes);
-        self::assertSame([self::SECOND], $remaining);
+        self::assertFalse($cancelled);
+        self::assertSame([self::FIRST, self::SECOND], $deletes);
+        self::assertSame([self::FIRST], $remaining);
         self::assertCount(1, $messages);
-        self::assertStringContainsString(
-            self::ALREADY_DELETED_HINT,
-            $messages[0],
-        );
+        self::assertStringContainsString('could not be deleted', $messages[0]);
+        self::assertMatchesRegularExpression('/\b[0-9a-f]{16}\b/', $messages[0]);
         self::assertStringNotContainsString('synthetic observer', $messages[0]);
     }
 
@@ -969,6 +949,8 @@ final class FlexFormDeletePreflightTest extends TestCase
     private function runDeleteRow(array $row, bool &$cancelled): ?Throwable
     {
         try {
+            // A command of a command map, as the backend's delete runs it.
+            $this->recordDeleteCleanup->beginCommand($this->dataHandler);
             $this->subject->processCmdmap_deleteAction(
                 self::TABLE,
                 42,
@@ -976,6 +958,10 @@ final class FlexFormDeletePreflightTest extends TestCase
                 $cancelled,
                 $this->dataHandler,
             );
+            if (!$cancelled) {
+                // Core deletes the record; the secrets go after it.
+                $this->recordDeleteCleanup->settle($this->dataHandler);
+            }
         } catch (Throwable $failure) {
             return $failure;
         }
@@ -1017,6 +1003,16 @@ final class FlexFormDeletePreflightTest extends TestCase
 
     private function createSubject(LoggerInterface $logger, ?FlexFormTools $flexFormTools = null): FlexFormVaultHook
     {
+        $resolver = new TranslationSharedSecretResolver(
+            $this->connectionPool,
+            new VaultFieldResolver(
+                $this->vault,
+                $this->tcaSchemaFactory,
+                self::createStub(LoggerInterface::class),
+            ),
+        );
+        $this->recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vault, $logger);
+
         return new FlexFormVaultHook(
             $this->connectionPool,
             $this->tcaSchemaFactory,
@@ -1024,15 +1020,9 @@ final class FlexFormDeletePreflightTest extends TestCase
             $flexFormTools ?? $this->vaultSecretFlexTools(),
             self::createStub(FlashMessageService::class),
             new VaultFailureReporter($logger),
-            new TranslationSharedSecretResolver(
-                $this->connectionPool,
-                new VaultFieldResolver(
-                    $this->vault,
-                    $this->tcaSchemaFactory,
-                    self::createStub(LoggerInterface::class),
-                ),
-            ),
+            $resolver,
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
+            $this->recordDeleteCleanup,
         );
     }
 }

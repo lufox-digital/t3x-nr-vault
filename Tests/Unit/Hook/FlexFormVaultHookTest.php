@@ -14,10 +14,12 @@ use InvalidArgumentException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
+use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -47,6 +49,8 @@ use function sprintf;
 #[AllowMockObjectsWithoutExpectations]
 final class FlexFormVaultHookTest extends TestCase
 {
+    use DeletedRecordCleanupTrait;
+
     private const UUID_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i';
 
     private const VAULT_UUID = '01937b6e-4b6c-7abc-8def-0123456789ab';
@@ -73,6 +77,8 @@ final class FlexFormVaultHookTest extends TestCase
 
     private FlexFormVaultHook $subject;
 
+    private RecordDeleteCleanup $recordDeleteCleanup;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -84,6 +90,19 @@ final class FlexFormVaultHookTest extends TestCase
         $this->dataHandler      = $this->createMock(DataHandler::class);
         $flashMessageService    = $this->createStub(FlashMessageService::class);
 
+        $resolver = new TranslationSharedSecretResolver(
+            $this->connectionPool,
+            new VaultFieldResolver(
+                $this->vaultService,
+                $this->tcaSchemaFactory,
+                self::createStub(LoggerInterface::class),
+            ),
+        );
+        $this->recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, self::createStub(LoggerInterface::class));
+        // The delete tests run inside a command of a command map, as the
+        // backend's delete does; the direct-call tests use another DataHandler.
+        $this->recordDeleteCleanup->beginCommand($this->dataHandler);
+
         $this->subject = new FlexFormVaultHook(
             $this->connectionPool,
             $this->tcaSchemaFactory,
@@ -91,15 +110,9 @@ final class FlexFormVaultHookTest extends TestCase
             $this->flexFormTools,
             $flashMessageService,
             new VaultFailureReporter(self::createStub(LoggerInterface::class)),
-            new TranslationSharedSecretResolver(
-                $this->connectionPool,
-                new VaultFieldResolver(
-                    $this->vaultService,
-                    $this->tcaSchemaFactory,
-                    self::createStub(LoggerInterface::class),
-                ),
-            ),
+            $resolver,
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
+            $this->recordDeleteCleanup,
         );
     }
 
@@ -740,6 +753,7 @@ final class FlexFormVaultHookTest extends TestCase
             $recordWasDeleted,
             $this->dataHandler,
         );
+        $this->recordDeleteCleanup->settle($this->dataHandler);
 
         unset($GLOBALS['TCA']['tx_test']);
     }
@@ -808,7 +822,7 @@ final class FlexFormVaultHookTest extends TestCase
         $xml  = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="key"><value index="vDEF">' . $uuid . '</value></field></language></sheet></data></T3FlexForms>';
 
         $this->vaultService->method('exists')->willReturn(true);
-        $this->vaultService->method('delete')->willThrowException(new VaultException('Delete failed'));
+        $this->vaultService->method('assertDeletable')->willThrowException(new VaultException('Delete failed'));
 
         $this->dataHandler
             ->expects(self::once())
@@ -1462,7 +1476,7 @@ final class FlexFormVaultHookTest extends TestCase
         $xml  = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="key"><value index="vDEF">' . $uuid . '</value></field></language></sheet></data></T3FlexForms>';
 
         $this->vaultService->method('exists')->willReturn(true);
-        $this->vaultService->method('delete')->willThrowException(new VaultException('Boom'));
+        $this->vaultService->method('assertDeletable')->willThrowException(new VaultException('Boom'));
 
         // Kills ConcatOperandRemoval: prefix and message must both appear in exact order.
         $this->dataHandler
@@ -1953,6 +1967,7 @@ final class FlexFormVaultHookTest extends TestCase
             $recordWasDeleted,
             $this->dataHandler,
         );
+        $this->recordDeleteCleanup->settle($this->dataHandler);
 
         unset($GLOBALS['TCA']['tx_single']);
     }
@@ -1990,6 +2005,7 @@ final class FlexFormVaultHookTest extends TestCase
             $recordWasDeleted,
             $this->dataHandler,
         );
+        $this->recordDeleteCleanup->settle($this->dataHandler);
 
         unset($GLOBALS['TCA']['tx_test']);
     }
@@ -2074,7 +2090,7 @@ final class FlexFormVaultHookTest extends TestCase
     }
 
     #[Test]
-    public function failedFlexSecretDeleteCancelsCoreRecordDeletion(): void
+    public function deniedFlexSecretDeleteCancelsCoreRecordDeletion(): void
     {
         $this->stubDeleteDataStructure(['key']);
         $this->mockFlexFieldSchema('tx_test', ['pi_flexform']);
@@ -2082,8 +2098,9 @@ final class FlexFormVaultHookTest extends TestCase
         $xml                               = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="key"><value index="vDEF">' . self::VAULT_UUID . '</value></field></language></sheet></data></T3FlexForms>';
         $this->vaultService->method('exists')->willReturn(true);
         $this->vaultService
-            ->method('delete')
+            ->method('assertDeletable')
             ->willThrowException(new VaultException('synthetic denied delete'));
+        $this->vaultService->expects(self::never())->method('delete');
         $recordWasDeleted = false;
         $caught           = null;
 
@@ -2106,6 +2123,68 @@ final class FlexFormVaultHookTest extends TestCase
             $recordWasDeleted,
             'Core must stop before deleting a record whose FlexForm secret survives.',
         );
+    }
+
+    /**
+     * No processCmdmap_postProcess() follows a deleteAction() call outside a
+     * command map (core's cleanup:versions), so the secret goes at once and
+     * nothing is left collected.
+     */
+    #[Test]
+    public function aDirectDeleteActionDeletesTheSecretAtOnceAndCollectsNothing(): void
+    {
+        $this->stubDeleteDataStructure(['key']);
+        $this->mockFlexFieldSchema('tx_test', ['pi_flexform']);
+        $GLOBALS['TCA']['tx_test']['ctrl'] = [];
+        $xml                               = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="key"><value index="vDEF">' . self::VAULT_UUID . '</value></field></language></sheet></data></T3FlexForms>';
+        $this->vaultService->method('exists')->willReturn(true);
+        $deleted = [];
+        $this->vaultService
+            ->method('delete')
+            ->willReturnCallback(static function (string $identifier, string $reason) use (&$deleted): void {
+                $deleted[] = $identifier . ' ' . $reason;
+            });
+        $direct           = self::createStub(DataHandler::class);
+        $recordWasDeleted = false;
+
+        try {
+            $this->subject->processCmdmap_deleteAction('tx_test', 42, ['pi_flexform' => $xml], $recordWasDeleted, $direct);
+            $atOnce = $deleted;
+            // A later settle of either DataHandler finds nothing to delete again.
+            $this->recordDeleteCleanup->settle($direct);
+            $this->recordDeleteCleanup->settle($this->dataHandler);
+        } finally {
+            unset($GLOBALS['TCA']['tx_test']);
+        }
+
+        $expected = [self::VAULT_UUID . ' ' . self::RECORD_DELETED];
+        self::assertSame(['at once' => $expected, 'in total' => $expected], ['at once' => $atOnce, 'in total' => $deleted]);
+        self::assertFalse($recordWasDeleted, 'A deleted secret must let core delete the record.');
+    }
+
+    #[Test]
+    public function aFailedDirectDeleteKeepsTheRecordAndNamesTheResidual(): void
+    {
+        $this->stubDeleteDataStructure(['key']);
+        $this->mockFlexFieldSchema('tx_test', ['pi_flexform']);
+        $GLOBALS['TCA']['tx_test']['ctrl'] = [];
+        $xml                               = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="key"><value index="vDEF">' . self::VAULT_UUID . '</value></field></language></sheet></data></T3FlexForms>';
+        $this->vaultService->method('exists')->willReturn(true);
+        $this->vaultService->method('delete')->willThrowException(new VaultException('synthetic delete failure', 6709299717));
+        $direct = $this->createMock(DataHandler::class);
+        $direct
+            ->expects(self::once())
+            ->method('log')
+            ->with('tx_test', 42, 3, null, 1, self::stringContains('may already have been deleted'));
+        $recordWasDeleted = false;
+
+        try {
+            $this->subject->processCmdmap_deleteAction('tx_test', 42, ['pi_flexform' => $xml], $recordWasDeleted, $direct);
+        } finally {
+            unset($GLOBALS['TCA']['tx_test']);
+        }
+
+        self::assertTrue($recordWasDeleted, 'A failed direct delete must keep the record.');
     }
 
     // ---- Helper methods ----

@@ -499,17 +499,21 @@ whole: the plain-field hook runs the FlexForm preflight after its own and
 before it deletes the first plain secret, so a refused or unlocatable FlexForm
 reference cancels the delete with no secret of either kind removed.
 
+No secret is deleted while the delete command starts. TYPO3 runs its own
+delete checks (the record's and the page's permissions) only after the vault
+hooks, so the secrets are deleted after the command, and only when TYPO3 has
+removed or soft-deleted the record. A delete TYPO3 refuses keeps the record
+and its secrets.
+
 The preflight cannot cover a failure it is unable to predict — an audit write
 that fails, a vault outage, a permission revoked between the check and the
-delete. If one of those hits partway through, the loop stops rather than
-enlarging the damage, the record is preserved, and the error names how many
-secrets of preceding fields were already deleted and cannot be restored. That
-count is the signal to re-enter those values; the record still exists, so
-nothing else is lost. The FlexForm diagnostic instead warns that secrets
-may already have been deleted: even the failing current delete may have
-persisted before a ``SecretDeletedEvent`` observer throws. It preserves the
-owning record and stops further deletes, but cannot restore already-applied
-secret deletions. The cancellation flag is set before diagnostics run.
+delete. Such a failure now happens after the record is gone, so it can no
+longer keep the record: it is logged on the DataHandler under a correlation
+reference, the remaining secrets are still deleted, and the failed secret
+stays in the vault without its record. A direct ``deleteAction()`` call
+outside a DataHandler command map, as core's ``cleanup:versions`` command
+makes, is never followed by that step; there the FlexForm secrets are deleted
+at once, before TYPO3's checks, as before, and a failure keeps the record.
 See :ref:`adr-045-flexform-delete-refusal`.
 
 
