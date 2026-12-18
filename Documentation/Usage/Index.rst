@@ -86,8 +86,8 @@ Creating secrets
     checks every vault field's delete permission first and cancels the
     record delete outright if any is refused — the vault will not give a
     deleted secret back, so the record is kept rather than orphaning a
-    secret. The secrets are deleted only after TYPO3 has deleted the record,
-    so a delete TYPO3 refuses keeps both.
+    secret. For a delete in the backend, the secrets are deleted only after
+    TYPO3 has deleted the record, so a delete TYPO3 refuses keeps both.
 
 .. _usage-record-operations-refused:
 

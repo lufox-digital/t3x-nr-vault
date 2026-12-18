@@ -95,8 +95,9 @@ own them.
     :ref:`adr-045-flexform-delete-refusal`. Multi-secret deletion has the
     preflight and best-effort residual described by
     :ref:`adr-036-mutation-audit-atomicity`. For a record with both plain TCA
-    and FlexForm vault fields, the preflight covers both kinds, and no secret
-    is deleted before core has deleted the record.
+    and FlexForm vault fields, the preflight covers both kinds, and within a
+    DataHandler command map no secret is deleted before core has deleted the
+    record; a direct ``deleteAction()`` call still deletes at once (ADR-045).
 
 Consequences
 ============
@@ -124,9 +125,10 @@ Negative
    the failure surfaces to the editor. Deleting the record while its secret
    survived would orphan the secret and hide the failed delete behind an
    apparently successful record removal. The cost is that a record cannot be
-   removed while its secret delete is refused. A delete failure the preflight
-   cannot predict happens after core has deleted the record, so it is logged
-   and leaves that secret without its record; see ADR-045.
+   removed while its secret delete is refused. Within a command map, a delete
+   failure the preflight cannot predict happens after core has deleted the
+   record, so it is logged and leaves that secret without its record; see
+   ADR-045.
 
 Related decisions
 =================

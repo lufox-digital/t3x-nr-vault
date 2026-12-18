@@ -201,8 +201,10 @@ OWASP ASVS v4: chapter 2 (Authentication), chapter 4 (Access Control).*
     *   -   Record copy and delete fail closed across vault fields
         -   :php:`DataHandlerHook` — a record delete asserts every vault
             field's delete gate before removing the first secret and is
-            cancelled outright if any fails, and the secrets are deleted only
-            once core has deleted the record; a copy that cannot clone every
+            cancelled outright if any fails, and within a command map the
+            secrets are deleted only once core has deleted the record (a
+            direct ``deleteAction()`` call deletes FlexForm secrets at
+            once, as before); a copy that cannot clone every
             secret deletes the ones it made and blanks every vault field. The
             control is a preflight plus best-effort compensation, not
             atomicity: a delete failure the preflight cannot predict comes
