@@ -474,7 +474,44 @@ final class DataHandlerHookTest extends TestCase
 
         $this->clearAndPersist();
 
-        self::assertSame([['tx_test', ['api_key' => ''], ['uid' => 8]], ['tx_test', ['api_key' => ''], ['uid' => 9]]], $updated);
+        self::assertSame([['tx_test', ['api_key' => ''], ['uid' => 8, 'api_key' => self::EXISTING_UUID]], ['tx_test', ['api_key' => ''], ['uid' => 9, 'api_key' => self::EXISTING_UUID]]], $updated);
+    }
+
+    /**
+     * A version whose field changed after the lookup no longer matches the
+     * deleted identifier: its UPDATE changes no row, so the version keeps its
+     * new value and the notice does not name it.
+     */
+    #[Test]
+    public function aVersionWhoseFieldChangedAfterTheLookupKeepsItsValueAndIsNotNamed(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 42], ['uid' => 9, 't3ver_wsid' => 1, 't3ver_oid' => 43]]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->dataHandler->BE_USER->method('checkWorkspace')->willReturn(['uid' => 1]);
+        $criteria = [];
+        $this->connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$criteria): int {
+                $criteria[] = $identifier;
+
+                // Version 9 was rewritten meanwhile and no longer holds the identifier.
+                return $identifier['uid'] === 9 ? 0 : 1;
+            },
+        );
+        $queue = $this->createMock(FlashMessageQueue::class);
+        $queue->expects(self::once())->method('addMessage')->with(self::callback(
+            static fn (FlashMessage $message): bool => substr_count($message->getMessage(), 'workspace "') === 1
+                && str_contains($message->getMessage(), 'record tx_test:42')
+                && !str_contains($message->getMessage(), 'tx_test:43'),
+        ));
+        $this->flashMessageService->method('getMessageQueueByIdentifier')->willReturn($queue);
+
+        $this->clearAndPersist();
+
+        self::assertSame(
+            [['uid' => 8, 'api_key' => self::EXISTING_UUID], ['uid' => 9, 'api_key' => self::EXISTING_UUID]],
+            $criteria,
+            'The UPDATE of each version also matches the deleted identifier',
+        );
     }
 
     /**
@@ -669,7 +706,7 @@ final class DataHandlerHookTest extends TestCase
 
         $this->clearAndPersist();
 
-        self::assertSame([['uid' => 8], ['uid' => 9]], $updated, 'Both versions are emptied');
+        self::assertSame([['uid' => 8, 'api_key' => self::EXISTING_UUID], ['uid' => 9, 'api_key' => self::EXISTING_UUID]], $updated, 'Both versions are emptied');
     }
 
     #[Test]

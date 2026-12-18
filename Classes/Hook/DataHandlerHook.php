@@ -781,8 +781,12 @@ final class DataHandlerHook
         $emptied    = [];
         foreach ($versions as $version) {
             try {
-                $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
-                $emptied[] = $version;
+                // Matches the identifier too: a version whose field changed since
+                // it was looked up keeps its new value, and only rows the UPDATE
+                // changed are named in the notice.
+                if ($connection->update($table, [$fieldName => ''], ['uid' => $version['uid'], $fieldName => $identifier]) > 0) {
+                    $emptied[] = $version;
+                }
             } catch (Throwable $e) {
                 $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace version ' . $table . ':' . $version['uid'] . ' that held it could not be emptied.');
             }

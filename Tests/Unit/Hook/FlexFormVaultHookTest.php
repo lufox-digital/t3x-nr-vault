@@ -570,6 +570,82 @@ final class FlexFormVaultHookTest extends TestCase
         self::assertSame(self::EXISTING_UUID, $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['k']['vDEF'], 'The record keeps the identifier it stores');
     }
 
+    /**
+     * A stored XML that cannot be parsed gives no identifier to compare with:
+     * the refusal leaves the whole FlexForm column out of the write, so the
+     * stored XML keeps its identifiers, and a secret queued by an earlier
+     * position of the same column is not stored.
+     */
+    #[Test]
+    public function anUnreadableStoredXmlLeavesTheColumnOutOfTheWrite(): void
+    {
+        $this->mockFlexFieldSchema('tt_content', ['pi_flexform']);
+        $this->flexFormTools->method('getDataStructureIdentifier')->willReturn('ds');
+        $this->flexFormTools->method('parseDataStructureByIdentifier')->willReturn([
+            'sheets' => ['sDEF' => ['ROOT' => ['el' => [
+                'k' => ['config' => ['type' => 'input', 'renderType' => 'vaultSecret']],
+                'j' => ['config' => ['type' => 'input', 'renderType' => 'vaultSecret']],
+            ]]]],
+        ]);
+        $this->storeFlexXml('<T3FlexForms><data><sheet');
+        $this->vaultService->expects(self::never())->method('store');
+        $this->vaultService->expects(self::never())->method('create');
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('delete');
+        $this->dataHandler->expects(self::once())->method('log')->with('tt_content', 33, 2, null, 1, self::stringContains('does not belong to this record'));
+        $this->dataHandler->substNEWwithIDs = [];
+
+        $fieldArray = ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => [
+            'k' => ['vDEF' => ['value' => 'new-secret', '_vault_identifier' => '']],
+            'j' => ['vDEF' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'cs']],
+        ]]]], 'header' => 'kept'];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 33, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 33, [], $this->dataHandler);
+
+        self::assertSame(['header' => 'kept'], $fieldArray, 'The FlexForm column is not written, the other fields are');
+    }
+
+    /**
+     * Plaintext the data-structure walk did not visit, and every value when
+     * the record has no data structure, is replaced by the identifier it
+     * carried only where the stored XML holds that same identifier there.
+     *
+     * @return iterable<string, array{bool, string, string}>
+     */
+    public static function plaintextWithoutAVisitedPosition(): iterable
+    {
+        yield 'unvisited path, foreign identifier' => [false, self::SECOND_UUID, ''];
+        yield 'unvisited path, stored identifier' => [false, self::EXISTING_UUID, self::EXISTING_UUID];
+        yield 'no data structure, foreign identifier' => [true, self::SECOND_UUID, ''];
+        yield 'no data structure, stored identifier' => [true, self::EXISTING_UUID, self::EXISTING_UUID];
+    }
+
+    #[Test]
+    #[DataProvider('plaintextWithoutAVisitedPosition')]
+    public function plaintextAtAnUnvisitedPositionKeepsOnlyTheStoredIdentifier(bool $withoutDataStructure, string $stored, string $expected): void
+    {
+        $this->mockFlexFieldSchema('tt_content', ['pi_flexform']);
+        if ($withoutDataStructure) {
+            $this->flexFormTools->method('getDataStructureIdentifier')->willThrowException(new InvalidArgumentException('No data structure', 1797600001));
+        } else {
+            $this->flexFormTools->method('getDataStructureIdentifier')->willReturn('ds');
+            $this->flexFormTools->method('parseDataStructureByIdentifier')->willReturn([
+                'sheets' => ['sDEF' => ['ROOT' => ['el' => ['someOtherField' => ['config' => ['type' => 'input']]]]]],
+            ]);
+        }
+
+        $this->storeFlexIdentifier('apiKey', $stored);
+        $this->vaultService->expects(self::never())->method('store');
+        $fieldArray = ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'smuggled-plaintext', '_vault_identifier' => self::EXISTING_UUID,
+        ]]]]]]];
+
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 33, $this->dataHandler);
+
+        self::assertSame($expected, $this->flexValueOf($fieldArray));
+        self::assertStringNotContainsString('smuggled-plaintext', (string) json_encode($fieldArray));
+    }
+
     #[Test]
     public function processDatamapPreProcessFieldArrayHandlesExistingVaultIdentifier(): void
     {
@@ -2239,7 +2315,14 @@ final class FlexFormVaultHookTest extends TestCase
      */
     private function storeFlexIdentifier(string $field, string $identifier, string $column = 'pi_flexform'): void
     {
-        $xml    = '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="' . $field . '"><value index="vDEF">' . $identifier . '</value></field></language></sheet></data></T3FlexForms>';
+        $this->storeFlexXml('<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="' . $field . '"><value index="vDEF">' . $identifier . '</value></field></language></sheet></data></T3FlexForms>', $column);
+    }
+
+    /**
+     * The raw XML the record stores in its FlexForm column.
+     */
+    private function storeFlexXml(string $xml, string $column = 'pi_flexform'): void
+    {
         $result = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn([$column => $xml, 't3ver_wsid' => 0]);
         $connection = $this->createMock(Connection::class);

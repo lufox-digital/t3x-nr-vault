@@ -34,11 +34,15 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function array_key_exists;
 use function array_keys;
+use function array_map;
+use function array_splice;
+use function count;
 use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
 use function sprintf;
+use function strval;
 
 /**
  * DataHandler hook for vault secrets in FlexForm fields.
@@ -516,7 +520,7 @@ final class FlexFormVaultHook
             // field is actually part of the current save.
             $recordRow ??= $this->resolveRecordRow($table, $id, $fieldArray);
             // Process the FlexForm data array
-            $this->processFlexFormData(
+            $unreadable = $this->processFlexFormData(
                 $flexData,
                 $table,
                 $id,
@@ -526,6 +530,14 @@ final class FlexFormVaultHook
                 $recordRow,
                 $dataHandler,
             );
+            if ($unreadable) {
+                // The stored XML could not be read, so no submitted identifier can
+                // be checked: leave the column out of the write and keep what is stored.
+                unset($fieldArray[$fieldName]);
+
+                continue;
+            }
+
             $fieldArray[$fieldName] = $flexData;
         }
     }
@@ -1021,6 +1033,8 @@ final class FlexFormVaultHook
      * @param array<string, mixed> $data
      * @param array<string, mixed> $flexFieldConfig
      * @param array<string, mixed> $recordRow
+     *
+     * @return bool True when the stored XML could not be read and the column must stay out of the write
      */
     private function processFlexFormData(
         array &$data,
@@ -1031,7 +1045,24 @@ final class FlexFormVaultHook
         TcaSchema $schema,
         array $recordRow,
         ?DataHandler $dataHandler = null,
-    ): void {
+    ): bool {
+        // The XML the record itself stores, read once and only when a position
+        // submits an identifier to compare with it. `$unreadable` records that
+        // the read failed.
+        $stored     = false;
+        $unreadable = false;
+        $storedAt   = function (array $path) use (&$stored, &$unreadable, $table, $id, $flexFieldName, $dataHandler): ?string {
+            $stored = $stored === false ? $this->storedFlexArray($table, $id, $flexFieldName, $dataHandler) : $stored;
+            if ($stored === null) {
+                $unreadable = true;
+
+                return null;
+            }
+
+            return $this->valueAtPath($stored, array_map(strval(...), $path));
+        };
+        $pendingBefore = count($this->pendingFlexSecrets[$table][$id] ?? []);
+
         $dataStructure = $this->getFlexFormDataStructure(
             $flexFieldConfig,
             $table,
@@ -1040,22 +1071,19 @@ final class FlexFormVaultHook
             $schema,
         );
         if ($dataStructure === null) {
-            $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName);
+            $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
 
-            return;
+            return $unreadable;
         }
 
         if (!is_array($data['data'] ?? null)) {
-            return;
+            return false;
         }
 
-        // The XML the record itself stores, read once and only when a position
-        // submits an identifier to compare with it.
-        $stored = false;
         $this->walkVaultSecretElements(
             $data,
             $dataStructure,
-            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, &$stored): void {
+            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt): void {
                 $this->processVaultSecretValue(
                     $fieldData,
                     $table,
@@ -1063,17 +1091,21 @@ final class FlexFormVaultHook
                     $flexFieldName,
                     $sheetName,
                     $fieldPath,
-                    function () use (&$stored, $table, $id, $flexFieldName, $dataHandler, $keyPath): ?string {
-                        $stored = $stored === false ? $this->storedFlexArray($table, $id, $flexFieldName, $dataHandler) : $stored;
-
-                        return $stored === null ? null : $this->valueAtPath($stored, [...$keyPath, 'vDEF']);
-                    },
+                    static fn (): ?string => $storedAt([...$keyPath, 'vDEF']),
                     $dataHandler,
                 );
             },
         );
 
-        $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName);
+        $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
+
+        if ($unreadable && isset($this->pendingFlexSecrets[$table][$id])) {
+            // Secrets queued by this pass would be stored with identifiers the
+            // XML never receives.
+            array_splice($this->pendingFlexSecrets[$table][$id], $pendingBefore);
+        }
+
+        return $unreadable;
     }
 
     /**
@@ -1584,15 +1616,17 @@ final class FlexFormVaultHook
      * stored FlexForm XML — the secret would end up unencrypted in the record,
      * with no vault entry, no access control and no audit trail.
      *
-     * @param array<string, mixed> $data
+     * @param array<string, mixed>              $data
+     * @param Closure(list<array-key>): ?string $storedAt the identifier the record stores at a path of keys
      */
     private function discardUnprocessedVaultPlaintext(
         array &$data,
         string $table,
         string|int $id,
         string $flexFieldName,
+        Closure $storedAt,
     ): void {
-        if (!$this->stripVaultPlaintext($data)) {
+        if (!$this->stripVaultPlaintext($data, $storedAt)) {
             return;
         }
 
@@ -1617,17 +1651,19 @@ final class FlexFormVaultHook
      *
      * @template TKey of array-key
      *
-     * @param array<TKey, mixed> $node
+     * @param array<TKey, mixed>                $node
+     * @param Closure(list<array-key>): ?string $storedAt the identifier the record stores at a path of keys
+     * @param list<array-key>                   $path     the keys from the FlexForm value to $node
      *
      * @param-out array<TKey, mixed> $node
      *
      * @return bool True if at least one plaintext value was removed
      */
-    private function stripVaultPlaintext(array &$node): bool
+    private function stripVaultPlaintext(array &$node, Closure $storedAt, array $path = []): bool
     {
         $stripped = false;
 
-        foreach ($node as &$value) {
+        foreach ($node as $key => &$value) {
             if (!is_array($value)) {
                 continue;
             }
@@ -1635,7 +1671,10 @@ final class FlexFormVaultHook
             if ($this->carriesVaultPlaintext($value)) {
                 /** @var mixed $rawIdentifier */
                 $rawIdentifier = $value['_vault_identifier'] ?? '';
-                $value         = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier)
+                // The submitted identifier is written only where the stored XML
+                // holds the same one: any other would put a foreign identifier
+                // into this record.
+                $value = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier) && $storedAt([...$path, $key]) === $rawIdentifier
                     ? $rawIdentifier
                     : '';
                 $stripped = true;
@@ -1643,7 +1682,7 @@ final class FlexFormVaultHook
                 continue;
             }
 
-            if ($this->stripVaultPlaintext($value)) {
+            if ($this->stripVaultPlaintext($value, $storedAt, [...$path, $key])) {
                 $stripped = true;
             }
         }
