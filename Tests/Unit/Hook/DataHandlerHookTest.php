@@ -449,8 +449,9 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function aLiveClearEmptiesTheVersionsHoldingTheIdentifierAndTellsTheEditor(): void
     {
-        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 7], ['uid' => 9, 't3ver_wsid' => 1, 't3ver_oid' => 0]]);
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 42], ['uid' => 9, 't3ver_wsid' => 3, 't3ver_oid' => 42]]);
         $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->dataHandler->BE_USER->method('checkWorkspace')->willReturnCallback(static fn (int $workspace): array|false => $workspace === 1 ? ['uid' => 1] : false);
         $this->vaultService->expects(self::once())->method('delete')->with(self::EXISTING_UUID, 'TCA field cleared');
         $updated = [];
         $this->connection->method('update')->willReturnCallback(
@@ -462,14 +463,42 @@ final class DataHandlerHookTest extends TestCase
         );
         $queue = $this->createMock(FlashMessageQueue::class);
         $queue->expects(self::once())->method('addMessage')->with(self::callback(
-            static fn (FlashMessage $message): bool => str_contains($message->getMessage(), 'workspace "Draft workspace", record tx_test:7')
-                && str_contains($message->getMessage(), 'record tx_test:9'),
+            static fn (FlashMessage $message): bool => str_contains($message->getMessage(), 'workspace "Draft workspace", record tx_test:42')
+                && str_contains($message->getMessage(), '1 version(s) in workspaces you cannot access')
+                && !str_contains($message->getMessage(), '3'),
         ));
         $this->flashMessageService->method('getMessageQueueByIdentifier')->willReturn($queue);
 
         $this->clearAndPersist();
 
         self::assertSame([['tx_test', ['api_key' => ''], ['uid' => 8]], ['tx_test', ['api_key' => ''], ['uid' => 9]]], $updated);
+    }
+
+    /**
+     * A clear acts on the identifier the live row stores. A foreign
+     * identifier deletes nothing, empties no version and is reported.
+     */
+    #[Test]
+    public function aClearSubmittingAForeignIdentifierIsRefused(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 99]]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->vaultService->expects(self::never())->method('delete');
+        $this->connection->expects(self::never())->method('update');
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            42,
+            2,
+            null,
+            1,
+            self::stringContains('does not belong to this record'),
+        );
+
+        $fieldArray = ['api_key' => ['value' => '', '_vault_identifier' => self::SECOND_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $this->dataHandler);
+
+        self::assertArrayNotHasKey('api_key', $fieldArray, 'The field is not written');
     }
 
     /**
@@ -518,6 +547,7 @@ final class DataHandlerHookTest extends TestCase
     public function aLiveClearWhoseVersionLookupFailsIsLogged(): void
     {
         $this->mockVersionedTable();
+        $this->stubConnection();
         $this->dataHandler->BE_USER = $this->backendUserIn(0);
         $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('Database down', 1797571302));
         $this->dataHandler->expects(self::once())->method('log')->with(
@@ -535,6 +565,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function afterDatabaseOperationsDeletesSecretWhenExplicitlyCleared(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -1592,6 +1623,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function preProcessFieldArraySetsEmptyStringWhenClearing(): void
     {
+        $this->stubConnection();
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
@@ -3224,11 +3256,27 @@ final class DataHandlerHookTest extends TestCase
         $queryBuilder->method('executeQuery')->willReturn($queryResult);
         $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
 
-        $selectResult = $this->createMock(Result::class);
-        $selectResult->method('fetchOne')->willReturn('Draft workspace');
-        $selectResult->method('fetchAssociative')->willReturn($row ?? false);
-        $this->connection = $this->createMock(Connection::class);
-        $this->connection->method('select')->willReturn($selectResult);
+        $this->stubConnection($row);
+    }
+
+    /**
+     * `$this->connection` as the pool hands it out: workspace 1 is named
+     * "Draft workspace", every other select finds the row $row, whose field
+     * holds the identifier the live row stores.
+     *
+     * @param array<string, mixed>|null $row
+     */
+    private function stubConnection(?array $row = null): void
+    {
+        $workspace = $this->createMock(Result::class);
+        $workspace->method('fetchOne')->willReturn('Draft workspace');
+        $stored = $this->createMock(Result::class);
+        $stored->method('fetchOne')->willReturn(self::EXISTING_UUID);
+        $stored->method('fetchAssociative')->willReturn($row ?? false);
+        $stored->method('fetchFirstColumn')->willReturn([]);
+        $this->connection->method('select')->willReturnCallback(
+            static fn (array $columns, string $table): Result => $table === 'sys_workspace' ? $workspace : $stored,
+        );
         $this->connectionPool->method('getConnectionForTable')->willReturn($this->connection);
     }
 

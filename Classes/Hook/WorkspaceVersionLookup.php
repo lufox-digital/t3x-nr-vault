@@ -96,11 +96,16 @@ final readonly class WorkspaceVersionLookup
      * versions are included. A table without workspace support has none. A
      * failing lookup throws.
      *
-     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid (0 for a record created in the workspace)
+     * Only versions of the given live records count, never a version of
+     * another record that happens to hold the identifier.
+     *
+     * @param list<int> $liveUids the live records whose versions are meant
+     *
+     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid
      */
-    public function versionsHolding(string $table, string $column, string $identifier): array
+    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids): array
     {
-        if (!$this->isWorkspaceAware($table)) {
+        if (!$this->isWorkspaceAware($table) || $liveUids === []) {
             return [];
         }
 
@@ -113,6 +118,7 @@ final readonly class WorkspaceVersionLookup
             ->where(
                 $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
                 $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+                $queryBuilder->expr()->in('t3ver_oid', $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY)),
             )
             ->orderBy('uid')
             ->executeQuery()

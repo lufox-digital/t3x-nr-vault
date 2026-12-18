@@ -525,6 +525,50 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * A clear submits the identifier the form carries. Only the identifier the
+     * live row stores counts: a foreign one deletes nothing and empties no
+     * version of another record.
+     */
+    #[Test]
+    public function aClearSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService                             = new ActionService();
+        $foreignValue                              = 'foreign-' . bin2hex(random_bytes(8));
+        [$foreignUid, $foreignVersion, $foreignId] = $this->createSharingVersion($actionService, $foreignValue);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $ownUid = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $ownId  = $this->fieldOf($ownUid);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($foreignId)]);
+
+        self::assertSame($foreignId, $this->fieldOf($foreignVersion), "The other record's version keeps its identifier");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other live record keeps its identifier');
+        self::assertSame($foreignValue, $this->get(VaultServiceInterface::class)->retrieve($foreignId), "The other record's secret survives");
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The record keeps its own identifier');
+        self::assertTrue($this->get(VaultServiceInterface::class)->exists($ownId), 'Its own secret survives');
+    }
+
+    /**
+     * Only versions of the cleared record (and its translations) are emptied,
+     * even when a version of another record holds the same identifier.
+     */
+    #[Test]
+    public function aClearEmptiesNoVersionOfAnotherRecord(): void
+    {
+        $actionService      = new ActionService();
+        [, $foreignVersion] = $this->createSharingVersion($actionService, 'foreign-' . bin2hex(random_bytes(8)));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $ownUid = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $ownId  = $this->fieldOf($ownUid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => $ownId], ['uid' => $foreignVersion]);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($ownId)]);
+
+        self::assertSame('', $this->fieldOf($ownUid), 'The record is cleared');
+        self::assertSame($ownId, $this->fieldOf($foreignVersion), 'The version of another record is not emptied');
+    }
+
+    /**
      * Publishing an emptied version publishes an empty field: no dangling
      * identifier and not the old key.
      */

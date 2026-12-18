@@ -240,6 +240,14 @@ final class DataHandlerHook
                 continue;
             }
 
+            // A clear acts on the identifier the live row stores, never on the
+            // one the form submits: a foreign identifier would delete another
+            // record's secret and empty its versions.
+            if (!$this->clearMatchesStoredIdentifier($table, $fieldName, $pending, $id, $dataHandler)) {
+                unset($fieldArray[$fieldName]);
+                continue;
+            }
+
             // Store pending secret for post-processing
             $this->pendingSecrets[$table][$id][$fieldName] = $pending;
 
@@ -646,6 +654,85 @@ final class DataHandlerHook
     }
 
     /**
+     * Is this clear, outside a workspace, for the identifier the live row
+     * stores in the field? Anything else is refused and logged as an error the
+     * editor sees; a failing lookup refuses too. Other writes pass.
+     */
+    private function clearMatchesStoredIdentifier(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler): bool
+    {
+        if ($pending->value !== '' || $pending->identifier === ''
+            || ($dataHandler instanceof DataHandler && $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0)
+        ) {
+            return true;
+        }
+
+        try {
+            $stored = is_numeric($id) ? $this->storedValueOf($table, $fieldName, (int) $id) : '';
+        } catch (Throwable $e) {
+            if ($dataHandler instanceof DataHandler) {
+                $this->logVaultLookupFailure($dataHandler, $e, $table, is_numeric($id) ? (int) $id : 0, 'clear_stored_lookup', 'Field "' . $fieldName . '" was not cleared and its secret was left unchanged.');
+            }
+
+            return false;
+        }
+
+        if ($stored === $pending->identifier) {
+            return true;
+        }
+
+        if ($dataHandler instanceof DataHandler) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                $table,
+                is_numeric($id) ? (int) $id : 0,
+                2,
+                null,
+                1,
+                'Vault field "' . $fieldName . '" was not cleared: the identifier submitted does not belong to this record. Nothing was changed.',
+            );
+        }
+
+        return false;
+    }
+
+    /**
+     * What the row itself stores in the field; '' for a row that does not
+     * exist. A failing lookup throws.
+     */
+    private function storedValueOf(string $table, string $fieldName, int $uid): string
+    {
+        $value = $this->connectionPool
+            ->getConnectionForTable($table)
+            ->select([$fieldName], $table, ['uid' => $uid])
+            ->fetchOne();
+
+        return is_string($value) ? $value : '';
+    }
+
+    /**
+     * The live records whose versions a clear of $uid reaches: the record and
+     * its translations.
+     *
+     * @return list<int>
+     */
+    private function liveRecordsOf(string $table, int $uid): array
+    {
+        $uids = [$uid];
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        if (is_string($pointer) && $pointer !== '') {
+            foreach ($this->connectionPool->getConnectionForTable($table)->select(['uid'], $table, [$pointer => $uid, 't3ver_wsid' => 0])->fetchFirstColumn() as $translation) {
+                if (is_numeric($translation)) {
+                    $uids[] = (int) $translation;
+                }
+            }
+        }
+
+        return $uids;
+    }
+
+    /**
      * A clear on the live record revokes the secret everywhere (#609): once
      * its secret is deleted, the field is emptied in every workspace version
      * that still holds the identifier, so publishing such a version publishes
@@ -664,16 +751,25 @@ final class DataHandlerHook
                 return;
             }
 
-            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier);
+            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $this->liveRecordsOf($table, $uid));
             if ($versions === []) {
                 return;
             }
 
             $connection = $this->connectionPool->getConnectionForTable($table);
             $emptied    = [];
+            $hidden     = 0;
             foreach ($versions as $version) {
                 $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
-                $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
+                if ($this->mayAccessWorkspace($dataHandler, $version['workspace'])) {
+                    $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . $version['live'];
+                } else {
+                    ++$hidden;
+                }
+            }
+
+            if ($hidden > 0) {
+                $emptied[] = $hidden . ' version(s) in workspaces you cannot access';
             }
 
             $this->pendingSecretPersister->addFlashMessage(
@@ -685,6 +781,12 @@ final class DataHandlerHook
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
         }
+    }
+
+    private function mayAccessWorkspace(DataHandler $dataHandler, int $workspace): bool
+    {
+        /** @phpstan-ignore method.internal */
+        return $dataHandler->BE_USER->checkWorkspace($workspace) !== false;
     }
 
     private function workspaceTitle(int $workspace): string
