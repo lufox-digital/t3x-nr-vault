@@ -23,6 +23,8 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
  */
 final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
 {
+    private const NOT_JSON = 'not json at all';
+
     #[Test]
     public function aSecretRoundTripsThroughAwsAndTheRowKeepsNoEnvelope(): void
     {
@@ -168,12 +170,12 @@ final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
         $service->store($identifier, 'value');
 
         // nr-vault writes JSON objects only: this value is somebody else's.
-        $this->server->overwriteBehindTheAdapter($identifier, 'not json at all');
+        $this->server->overwriteBehindTheAdapter($identifier, self::NOT_JSON);
 
         $service->delete($identifier);
 
         self::assertFalse($service->exists($identifier));
-        self::assertSame('not json at all', $this->server->rawValue($identifier));
+        self::assertSame(self::NOT_JSON, $this->server->rawValue($identifier));
     }
 
     /**
@@ -207,7 +209,7 @@ final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
         $identifier = $this->newIdentifier();
         $service    = $this->get(VaultServiceInterface::class);
         $service->store($identifier, 'value');
-        $this->server->overwriteBehindTheAdapter($identifier, 'not json at all');
+        $this->server->overwriteBehindTheAdapter($identifier, self::NOT_JSON);
 
         $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
         $schema     = $connection->createSchemaManager();
@@ -223,7 +225,7 @@ final class AwsSecretsManagerAdapterTest extends AbstractAwsContainerTestCase
         self::assertInstanceOf(AuditWriteException::class, $failure);
         self::assertTrue($service->exists($identifier), 'the row is back');
         self::assertSame('aws', $this->row($identifier)['adapter']);
-        self::assertSame('not json at all', $this->server->rawValue($identifier));
+        self::assertSame(self::NOT_JSON, $this->server->rawValue($identifier));
     }
 
     #[Test]
