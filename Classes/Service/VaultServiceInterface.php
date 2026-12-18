@@ -69,7 +69,10 @@ interface VaultServiceInterface
      * up first, and a secret created after that lookup is handled by the
      * adapter's `store()` or the repository's `save()`.
      *
-     * A refused create is audited as `access_denied`.
+     * A refused create is audited as `access_denied`. If that entry cannot be
+     * written, the AuditWriteException is thrown instead of
+     * SecretAlreadyExistsException: a refusal that cannot be audited is not
+     * passed on as if it had been.
      *
      * @param string               $identifier As for `store()`
      * @param string               $secret     The secret value to store

@@ -208,10 +208,11 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     }
 
     /**
-     * Insert a new secret so that a refused insert leaves an enclosing
-     * transaction usable. PostgreSQL aborts a transaction at its first failed
-     * statement, so inside one the insert runs under a savepoint that the
-     * failure rolls back to.
+     * Insert a new secret and its group rows in one transaction, so a failure
+     * after the row insert does not leave the row behind holding the
+     * identifier. Inside an enclosing transaction this is a savepoint, which
+     * also keeps that transaction usable after a refused insert: PostgreSQL
+     * aborts a transaction at its first failed statement.
      *
      * Only a violation of the row insert means the identifier is taken (the
      * secret table has no other unique key); one from the group relation rows
@@ -223,12 +224,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function saveNew(Secret $secret): Secret
     {
-        $connection = $this->getConnection();
-        if (!$connection->isTransactionActive()) {
-            return $this->write($secret, true, true);
-        }
-
-        return $connection->transactional(fn (): Secret => $this->write($secret, true, true));
+        return $this->getConnection()->transactional(fn (): Secret => $this->write($secret, true, true));
     }
 
     /**

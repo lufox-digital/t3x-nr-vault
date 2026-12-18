@@ -15,6 +15,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use PHPUnit\Framework\Attributes\Test;
+use Throwable;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
@@ -61,5 +62,27 @@ final class LocalEncryptionAdapterCreateTest extends FunctionalTestCase
         $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret')->transactional(
             static fn (): Secret => $adapter->create(new Secret(identifier: 'group_conflict', allowedGroups: [3, 3])),
         );
+    }
+
+    /**
+     * Outside a transaction, as with the relation tables on another
+     * connection, a group row that fails after the row insert must not leave
+     * the row behind: it would hold the identifier with nothing behind it.
+     */
+    #[Test]
+    public function aCreateWhoseGroupRowsFailLeavesNoRow(): void
+    {
+        $adapter = new LocalEncryptionAdapter($this->get(SecretRepositoryInterface::class));
+
+        try {
+            $adapter->create(new Secret(identifier: 'group_failure', allowedGroups: [3, 3]));
+            self::fail('The group row failure must reach the caller.');
+        } catch (Throwable $e) {
+            self::assertInstanceOf(UniqueConstraintViolationException::class, $e);
+        }
+
+        self::assertSame(0, (int) $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret')
+            ->executeQuery('SELECT COUNT(*) FROM tx_nrvault_secret WHERE identifier = ?', ['group_failure'])
+            ->fetchOne());
     }
 }

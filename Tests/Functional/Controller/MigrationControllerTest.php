@@ -12,6 +12,8 @@ namespace Netresearch\NrVault\Tests\Functional\Controller;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Types\Types;
 use GuzzleHttp\Psr7\ServerRequest;
+use Netresearch\NrVault\Audit\AuditLogEntry;
+use Netresearch\NrVault\Audit\AuditLogFilter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Controller\MigrationController;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
@@ -484,6 +486,36 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         self::assertSame([0, 1], [$result->migrated, $result->failed]);
         self::assertStringContainsString('Identifier already in use, row left unchanged: ' . $identifier, (string) $result->error);
         self::assertSame('row-plaintext', $this->fixtureValue($uid), 'The row keeps its plaintext');
+
+        $vaultService->delete($identifier, self::CLEANUP_REASON);
+    }
+
+    /**
+     * A rerun after a run that created the secret but did not rewrite the
+     * column. The collision is reported as before and is no access denial:
+     * the pre-check finds the identifier, so create() is not reached.
+     */
+    #[Test]
+    public function aRerunOverASecretAnEarlierRunCreatedWritesNoDenial(): void
+    {
+        $this->createMigrationFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'half-done-plaintext']);
+
+        $uid          = (int) $connection->lastInsertId();
+        $identifier   = 'half_' . $uid;
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $vaultService->store($identifier, 'half-done-plaintext');
+
+        $result = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'half_{uid}');
+
+        self::assertSame([0, 1], [$result->migrated, $result->failed]);
+        self::assertStringContainsString('Identifier already in use, row left unchanged: ' . $identifier, (string) $result->error);
+        $denials = array_filter(
+            $this->get(AuditLogServiceInterface::class)->query(AuditLogFilter::forSecret($identifier)),
+            static fn (AuditLogEntry $entry): bool => $entry->action === 'access_denied',
+        );
+        self::assertSame([], $denials, 'A migration collision is no access denial');
 
         $vaultService->delete($identifier, self::CLEANUP_REASON);
     }

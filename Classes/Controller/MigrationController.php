@@ -15,7 +15,9 @@ use Doctrine\DBAL\Schema\Table;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
+use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
@@ -803,9 +805,17 @@ final readonly class MigrationController
         }
 
         try {
+            // A secret that holds the identifier already, for example from a
+            // run that stopped before rewriting the column, is a collision and
+            // not an access denial: report it without asking create().
+            if ($this->identifierIsTaken($identifier)) {
+                return ['outcome' => self::ROW_IDENTIFIER_TAKEN, 'label' => $label];
+            }
+
             // create(), not store(): store() on an identifier that exists
             // rotates that secret, so its value and record link would be
-            // replaced by this row's.
+            // replaced by this row's. create() also refuses one created after
+            // the check above.
             $this->vaultService->create($identifier, $value, [
                 // A workspace version is linked through its live uid.
                 'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
@@ -827,6 +837,24 @@ final readonly class MigrationController
         }
 
         return ['outcome' => $outcome, 'label' => $label];
+    }
+
+    /**
+     * Does a secret, a disabled one included, already hold this identifier?
+     * The lookup is the one store() classifies a write by. A secret the
+     * migrating user may not read exists too.
+     */
+    private function identifierIsTaken(string $identifier): bool
+    {
+        try {
+            $this->vaultService->getMetadata($identifier);
+
+            return true;
+        } catch (SecretNotFoundException) {
+            return false;
+        } catch (AccessDeniedException) {
+            return true;
+        }
     }
 
     /**

@@ -940,7 +940,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         } catch (SecretAlreadyExistsException $e) {
             // The refusal tells the caller that the identifier exists, so it
             // is audited like any other refusal. Inside the mutation
-            // transaction the denial is written after the rollback.
+            // transaction the denial is written after the rollback. If it
+            // cannot be written, the AuditWriteException replaces this
+            // exception: fail closed rather than pass on an unaudited denial.
             $this->auditLogService->log(
                 $secret->getIdentifier(),
                 AuditAction::AccessDenied->value,
