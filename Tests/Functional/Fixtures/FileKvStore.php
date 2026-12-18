@@ -32,12 +32,15 @@ final readonly class FileKvStore implements AtomicKvStoreInterface
      * @param Closure():void|null $beforeCreate runs before a create reaches the store
      * @param Closure():void|null $afterRead    runs after a read has taken its answer from the store, so a test can
      *                                          let another writer commit between this reader's read and its write
+     * @param Closure():void|null $beforeWrite  runs before an update of an existing key reaches the store, so a test can
+     *                                          hold the writer inside its transaction
      */
     public function __construct(
         private string $path,
         private string $writer,
         private ?Closure $beforeCreate = null,
         private ?Closure $afterRead = null,
+        private ?Closure $beforeWrite = null,
     ) {}
 
     /**
@@ -79,6 +82,10 @@ final readonly class FileKvStore implements AtomicKvStoreInterface
 
     public function writeVersioned(string $identifier, array $data): int
     {
+        if ($this->beforeWrite instanceof Closure) {
+            ($this->beforeWrite)();
+        }
+
         return $this->change($this->load(), 'write', $identifier, $data);
     }
 

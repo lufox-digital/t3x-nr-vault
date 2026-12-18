@@ -350,8 +350,9 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             return;
         }
 
-        $current = $this->registry->retrieveIncludingDisabled($secret->getIdentifier());
-        if (!$current instanceof Secret || $current->getRevision() !== $secret->getRevision()) {
+        // By uid, read with a lock where the platform has one, so a caller-owned
+        // REPEATABLE READ transaction does not answer from an older snapshot.
+        if ($this->registry->currentRevision($secret->getUid()) !== $secret->getRevision()) {
             throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
         }
     }

@@ -1514,6 +1514,15 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
+        $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
+            foreach ($this->rows as $row) {
+                if ($row->getUid() === $uid) {
+                    return $row->getRevision();
+                }
+            }
+
+            return null;
+        });
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );

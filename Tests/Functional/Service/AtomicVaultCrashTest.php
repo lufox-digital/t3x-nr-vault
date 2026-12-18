@@ -14,6 +14,7 @@ use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -242,6 +243,68 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Two processes store the same existing secret through an external adapter
+     * at once (#576). The first holds its row update open inside its
+     * transaction, before it writes the key. The second is proven to wait for
+     * that row lock, so both hold the revision they read. After the first
+     * commits, the second finds its revision replaced and is refused with the
+     * retryable ConcurrentModificationException. The log of the shared KV store
+     * shows that it never changed the key, and a repeated store then succeeds.
+     */
+    #[Test]
+    public function ofTwoProcessesThatStoreTheSameSecretOneWinsAndTheOtherIsRefusedRetryably(): void
+    {
+        $platform = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret')->getDatabasePlatform();
+        if ($platform instanceof SQLitePlatform) {
+            self::markTestSkipped('SQLite has no row lock to wait for: its worker retries the whole store with a fresh read.');
+        }
+
+        $identifier = 'store_race_external';
+        $kvFile     = $this->instancePath . '/kv-store-store-race.json';
+        $kv         = new FileKvStore($kvFile, 'test');
+
+        $seed = $this->startWorker($identifier, 'create', 'success', $kvFile);
+        self::assertSame(0, $this->waitForExit($seed)['exitcode'], $this->workerOutput($seed));
+        $revisionBefore = $this->secretRevision($identifier);
+
+        $first = $this->startWorker($identifier, 'store', 'pause', $kvFile);
+        $this->waitForSignal($first, '.publishing', 'store');
+        $second = $this->startWorker($identifier, 'store', 'success', $kvFile);
+        $this->waitUntilInsertBlocks($second, 'UPDATE', 'store');
+        file_put_contents($first['release'], 'release');
+
+        self::assertSame(0, $this->waitForExit($first)['exitcode'], $this->workerOutput($first));
+        self::assertSame(17, $this->waitForExit($second)['exitcode'], 'The second store must be refused');
+        self::assertStringContainsString(ConcurrentModificationException::class, $this->workerOutput($second));
+
+        self::assertSame(
+            ['success:create:' . $identifier, 'pause:write:' . $identifier],
+            $kv->changes(),
+            'The refused store never changed the key',
+        );
+        self::assertSame($revisionBefore + 1, $this->secretRevision($identifier), 'Only the first store advanced the revision');
+        self::assertSame(2, $this->successfulAuditCount($identifier), 'The create and the first store are audited, the refused store is not');
+        self::assertSame('synthetic-pause', $this->retrieveThroughWorker($identifier, $kvFile));
+
+        $retry = $this->startWorker($identifier, 'store', 'success', $kvFile);
+        self::assertSame(0, $this->waitForExit($retry)['exitcode'], $this->workerOutput($retry));
+        self::assertSame($revisionBefore + 2, $this->secretRevision($identifier));
+        self::assertSame('synthetic-success', $this->retrieveThroughWorker($identifier, $kvFile));
+    }
+
+    /**
+     * The test process has no external store, so a value kept there is read by
+     * a worker that has.
+     */
+    private function retrieveThroughWorker(string $identifier, string $kvFile): string
+    {
+        $reader = $this->startWorker($identifier, 'retrieve', 'success', $kvFile);
+        self::assertSame(0, $this->waitForExit($reader)['exitcode'], $this->workerOutput($reader));
+
+        return (string) file_get_contents($reader['signal'] . '.value');
+    }
+
+    /**
      * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $first
      * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $second
      */
@@ -266,19 +329,19 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
      *
      * @param array{process: resource, pipes: array<int, resource>, signal: string, release: string} $worker
      */
-    private function waitUntilInsertBlocks(array $worker): void
+    private function waitUntilInsertBlocks(array $worker, string $statement = 'INSERT INTO', string $operation = 'create'): void
     {
         $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
         $platform   = $connection->getDatabasePlatform();
         if ($platform instanceof SQLitePlatform) {
-            $this->waitForSignal($worker, '.busy', 'create');
+            $this->waitForSignal($worker, '.busy', $operation);
 
             return;
         }
 
         $query = $platform instanceof PostgreSQLPlatform
-            ? "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO%tx_nrvault_secret%'"
-            : "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'INSERT INTO%tx_nrvault_secret%'";
+            ? "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '" . $statement . "%tx_nrvault_secret%'"
+            : "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE '" . $statement . "%tx_nrvault_secret%'";
         $deadline = microtime(true) + 10;
         do {
             $waiting = $connection->executeQuery($query)->fetchOne();
@@ -289,7 +352,7 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
             usleep(10000);
         } while (microtime(true) < $deadline);
 
-        self::fail('The second INSERT never waited for the first: ' . $this->workerOutput($worker));
+        self::fail('The second ' . $statement . ' never waited for the first: ' . $this->workerOutput($worker));
     }
 
     /**
@@ -319,6 +382,15 @@ final class AtomicVaultCrashTest extends AbstractVaultFunctionalTestCase
             'exists'  => $row !== false,
             'version' => $row !== false && is_numeric($row['version'] ?? null) ? (int) $row['version'] : null,
         ];
+    }
+
+    private function secretRevision(string $identifier): int
+    {
+        $row = $this->secretRow($identifier);
+        self::assertIsArray($row);
+        self::assertIsNumeric($row['revision']);
+
+        return (int) $row['revision'];
     }
 
     private function successfulAuditCount(string $identifier): int

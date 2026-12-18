@@ -17,6 +17,7 @@ use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Tests\Functional\Traits\SecretRowTrait;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
 /**
@@ -316,6 +317,23 @@ final class SecretRepositoryTest extends FunctionalTestCase
         self::assertNotNull($failure, 'a stale revision must be refused');
         self::assertSame('original', $this->readSecretRow('revision_stale')['encrypted_value']);
         self::assertSame(1, (int) $this->readSecretRow('revision_stale')['revision'], 'the refused write did not advance the revision');
+    }
+
+    #[Test]
+    public function theRevisionCanBeReadWithTheLockingReadInsideATransaction(): void
+    {
+        $saved      = $this->subject->save($this->newSecret('revision_locking_read'));
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $connection->beginTransaction();
+
+        try {
+            $revision = $this->subject->findRevisionByUid($saved->getUid() ?? 0);
+        } finally {
+            $connection->rollBack();
+        }
+
+        self::assertSame(0, $revision);
+        self::assertNull($this->subject->findRevisionByUid(999999));
     }
 
     #[Test]

@@ -14,6 +14,13 @@ use Netresearch\NrVault\Domain\Model\Secret;
 
 /**
  * Interface for secret repository operations.
+ *
+ * Revision contract (#576): every row has a `revision` that counts its writes.
+ * {@see save()} of an existing row writes it only if the row still has the
+ * revision of the entity handed in, advances it by exactly one, returns the
+ * entity with the advanced revision, and throws
+ * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
+ * the row has another revision.
  */
 interface SecretRepositoryInterface
 {
@@ -52,9 +59,26 @@ interface SecretRepositoryInterface
     public function exists(string $identifier): bool;
 
     /**
+     * The revision a row currently has, by UID, INCLUDING a disabled row and a
+     * soft-deleted one; null when no such row exists at all.
+     *
+     * Soft-deleted rows are visible here because the compensation of a failed
+     * delete audit restores exactly such a row, and a write that checks the
+     * revision before it touches an external store must be able to tell "the
+     * row was deleted and is being restored" from "somebody else changed it".
+     * Never use this to read a secret.
+     *
+     * It is a locking read where the platform has one (FOR UPDATE on MySQL,
+     * MariaDB and PostgreSQL): inside a caller-owned REPEATABLE READ
+     * transaction a plain SELECT would answer from the snapshot, and the check
+     * would pass for a row changed since.
+     */
+    public function findRevisionByUid(int $uid): ?int;
+
+    /**
      * Persist the Secret. Returns the (possibly new) Secret instance.
      * On INSERT, the returned instance carries the freshly-assigned
-     * UID; on UPDATE, the original is returned unchanged. Callers must
+     * UID; on UPDATE, it is the entity at the advanced revision. Callers must
      * use the return value if they need the populated UID — the input
      * is readonly and cannot be mutated in place.
      *

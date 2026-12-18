@@ -10,6 +10,8 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Domain\Repository;
 
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
@@ -173,6 +175,30 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             $this->loadGroupsForSecret($uid),
             $this->loadGroupsForSecret($uid, self::MM_WRITE_TABLE_NAME),
         );
+    }
+
+    public function findRevisionByUid(int $uid): ?int
+    {
+        $connection = $this->getConnection();
+        $platform   = $connection->getDatabasePlatform();
+
+        // A locking read. Inside a caller-owned REPEATABLE READ transaction a
+        // plain SELECT answers from the snapshot taken at the first read, so
+        // a row changed since then would pass the check that guards an
+        // external write. FOR UPDATE reads the latest committed row and holds
+        // it until the transaction ends. SQLite has no row locks and no FOR
+        // UPDATE; a transaction that read an older snapshot cannot upgrade to
+        // a write there (SQLITE_BUSY_SNAPSHOT in WAL mode, a blocked writer
+        // behind the reader's shared lock otherwise, as documented by SQLite),
+        // so a plain read is safe.
+        $lock     = $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform ? ' FOR UPDATE' : '';
+        $revision = $connection->fetchOne(
+            'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
+            [$uid],
+            [Connection::PARAM_INT],
+        );
+
+        return is_numeric($revision) ? (int) $revision : null;
     }
 
     public function exists(string $identifier): bool

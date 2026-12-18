@@ -9,6 +9,11 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Domain\Repository;
 
+use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\MySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
@@ -1287,6 +1292,48 @@ final class SecretRepositoryTest extends TestCase
             $requestedTables,
             'MM-table groups lookup must route via tx_nrvault_secret_begroups_mm connection',
         );
+    }
+
+    /**
+     * @return array<string, array{AbstractPlatform, string}>
+     */
+    public static function revisionReadPlatforms(): array
+    {
+        $plain = 'SELECT revision FROM tx_nrvault_secret WHERE uid = ?';
+
+        return [
+            'MariaDB'    => [new MariaDBPlatform(), $plain . ' FOR UPDATE'],
+            'MySQL'      => [new MySQLPlatform(), $plain . ' FOR UPDATE'],
+            'PostgreSQL' => [new PostgreSQLPlatform(), $plain . ' FOR UPDATE'],
+            'SQLite'     => [new SQLitePlatform(), $plain],
+        ];
+    }
+
+    /**
+     * Inside a caller-owned REPEATABLE READ transaction a plain SELECT returns
+     * the snapshot revision, so the check that guards an external write would
+     * pass for a row that was changed after the snapshot. SQLite has no row
+     * locks and no FOR UPDATE.
+     */
+    #[Test]
+    #[DataProvider('revisionReadPlatforms')]
+    public function theRevisionIsReadWithALockingReadWhereThePlatformHasOne(AbstractPlatform $platform, string $expectedSql): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->expects(self::once())->method('fetchOne')->with($expectedSql, [42])->willReturn('7');
+
+        self::assertSame(7, $this->subject->findRevisionByUid(42));
+    }
+
+    #[Test]
+    public function aMissingRowHasNoRevision(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new MariaDBPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willReturn(false);
+
+        self::assertNull($this->subject->findRevisionByUid(42));
     }
 
     /**
