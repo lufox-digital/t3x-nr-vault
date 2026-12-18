@@ -31,6 +31,8 @@ use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\NullLogger;
 use Throwable;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\DataHandling\DataHandler;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 /**
  * #576: on an external storage adapter a write runs without the vault mutation
@@ -115,6 +117,29 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
 
         self::assertNotNull($failure, 'A store that was overtaken by an availability change must be refused');
         self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeABackendFormEditIsRefusedAndTheEditStays(): void
+    {
+        $identifier = 'concurrent_form_edit';
+        $this->seed($identifier);
+        $uid = (int) $this->row($identifier)->getUid();
+
+        // A backend form edit goes through DataHandler and SecretTcaHook, not
+        // through VaultService.
+        $edit = static function () use ($uid): void {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start(['tx_nrvault_secret' => [$uid => ['hidden' => 1]]], []);
+            $dataHandler->process_datamap();
+        };
+
+        $loser   = $this->service('A', afterFirstRead: $edit);
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A store that was overtaken by a form edit must be refused');
         self::assertTrue($this->row($identifier)->isHidden(), 'the secret stays disabled');
         self::assertSame([], $this->changesBy('A'));
     }
