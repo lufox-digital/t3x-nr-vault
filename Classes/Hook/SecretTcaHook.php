@@ -312,6 +312,14 @@ final class SecretTcaHook
             return;
         }
 
+        // A form edit of an existing row moves the revision before DataHandler
+        // writes it, so a store that read the row before the edit and writes
+        // while the edit is running is refused (#576). The advance after the
+        // write stays.
+        if ($fieldArray !== [] && is_numeric($id)) {
+            $this->advanceRevision((int) $id);
+        }
+
         // Refuse an identifier the vault cannot represent, before anything is
         // written and before DataHandler's own `checkValue()` gets to rewrite
         // it. The TCA column used to carry `eval => alphanum_x`, which silently

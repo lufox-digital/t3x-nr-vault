@@ -336,6 +336,22 @@ final class SecretRepositoryTest extends FunctionalTestCase
         self::assertNull($this->subject->findRevisionByUid(999999));
     }
 
+    /**
+     * The service restores a failed delete audit entry at the revision plus one,
+     * so delete() must advance by exactly one, as the contract says.
+     */
+    #[Test]
+    public function aDeleteAdvancesTheRevisionByExactlyOne(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_delete_step'));
+        $uid   = $saved->getUid() ?? 0;
+        $read  = $this->subject->findRevisionByUid($uid);
+
+        $this->subject->delete($saved);
+
+        self::assertSame(($read ?? -1) + 1, $this->subject->findRevisionByUid($uid));
+    }
+
     #[Test]
     public function aSaveOfAnEntityThatWasReadBeforeADeleteIsRefused(): void
     {

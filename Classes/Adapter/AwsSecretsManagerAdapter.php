@@ -392,6 +392,8 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         $previous = null;
         $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+        // Before the journal is taken and the secret is destroyed.
+        $this->assertRowNotOvertaken($secret);
         // This is also the compensation of a failed audit write on the
         // FormEngine completion path. A store recorded in this request is
         // taken back exactly: a secret it created is destroyed, one it

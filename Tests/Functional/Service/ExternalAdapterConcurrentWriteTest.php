@@ -26,6 +26,7 @@ use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\InstallationMarker;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
+use Netresearch\NrVault\Tests\Functional\Fixtures\RevisionProbeDataHandlerHook;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\NullLogger;
@@ -144,6 +145,70 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         self::assertSame([], $this->changesBy('A'));
     }
 
+    /**
+     * DataHandler writes the row between its pre-process and its after-database
+     * hooks. A store that read before the edit and writes inside that gap would
+     * pass a revision that only the after-hook advances, so the hook advances
+     * it before the write too (#576). The remaining window, a store that reads
+     * between the two advances, is tracked in #670.
+     */
+    #[Test]
+    public function aFormEditAdvancesTheRevisionBeforeItWritesTheRow(): void
+    {
+        $identifier = 'form_edit_order';
+        $this->seed($identifier);
+        $before = $this->row($identifier)->getRevision();
+        $uid    = (int) $this->row($identifier)->getUid();
+
+        $original = $GLOBALS['TYPO3_CONF_VARS'];
+        self::assertIsArray($original);
+        $options = $original['SC_OPTIONS'];
+        self::assertIsArray($options);
+        $dataHandling = $options['t3lib/class.t3lib_tcemain.php'];
+        self::assertIsArray($dataHandling);
+        $handlers = $dataHandling['processDatamapClass'];
+        self::assertIsArray($handlers);
+        $handlers[]                               = RevisionProbeDataHandlerHook::class;
+        $dataHandling['processDatamapClass']      = $handlers;
+        $options['t3lib/class.t3lib_tcemain.php'] = $dataHandling;
+        $original['SC_OPTIONS']                   = $options;
+        $GLOBALS['TYPO3_CONF_VARS']               = $original;
+        GeneralUtility::addInstance(RevisionProbeDataHandlerHook::class, new RevisionProbeDataHandlerHook($this->get(ConnectionPool::class)));
+        RevisionProbeDataHandlerHook::$revisionAtWrite = null;
+
+        try {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start(['tx_nrvault_secret' => [$uid => ['hidden' => 1]]], []);
+            $dataHandler->process_datamap();
+        } finally {
+            $GLOBALS['TYPO3_CONF_VARS'] = $original;
+        }
+
+        self::assertSame($before + 1, RevisionProbeDataHandlerHook::$revisionAtWrite, 'the revision moved before the row was written');
+        self::assertSame($before + 2, $this->row($identifier)->getRevision(), 'and again after it');
+    }
+
+    /**
+     * The valueless path reads and destroys the external value before the row
+     * is written, so it must compare the revision first like every other write.
+     */
+    #[Test]
+    public function aValuelessStoreThatReadItsSecretBeforeAnotherStoreIsRefusedAndKeepsTheNewerValue(): void
+    {
+        $identifier = 'concurrent_valueless';
+        $this->seed($identifier);
+        $stale = $this->row($identifier);
+        $this->service('B')->store($identifier, 'b-value');
+
+        $valueless = new Secret(identifier: $identifier, uid: $stale->getUid(), adapter: 'hashicorp', revision: $stale->getRevision());
+        $adapter   = $this->adapter('A');
+        $failure   = $this->thrownBy(static fn (): Secret => $adapter->store($valueless));
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A valueless store that was overtaken must be refused');
+        self::assertSame([], $this->changesBy('A'));
+        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
+    }
+
     #[Test]
     public function aRefusedWriteCanBeRepeatedOnTheCurrentState(): void
     {
@@ -230,23 +295,29 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
             };
         }
 
-        $adapter = new HashiCorpAdapter(
-            $this->get(LocalEncryptionAdapter::class),
-            new FileKvStore($this->kvFile(), $writer, afterRead: $hook),
-            $this->get(ExtensionConfigurationInterface::class),
-            $this->get(InstallationMarker::class),
-            /** @phpstan-ignore new.internalClass */
-            new ExternalStoreJournal(),
-            new NullLogger(),
-        );
-
         return new VaultService(
-            $adapter,
+            $this->adapter($writer, $hook),
             $this->get(EncryptionServiceInterface::class),
             $this->get(AccessControlServiceInterface::class),
             $this->get(AuditLogServiceInterface::class),
             $this->get(ExtensionConfigurationInterface::class),
             $this->get(VaultHttpClientFactoryInterface::class),
+        );
+    }
+
+    /**
+     * @param (Closure():void)|null $afterRead
+     */
+    private function adapter(string $writer, ?Closure $afterRead = null): HashiCorpAdapter
+    {
+        return new HashiCorpAdapter(
+            $this->get(LocalEncryptionAdapter::class),
+            new FileKvStore($this->kvFile(), $writer, afterRead: $afterRead),
+            $this->get(ExtensionConfigurationInterface::class),
+            $this->get(InstallationMarker::class),
+            /** @phpstan-ignore new.internalClass */
+            new ExternalStoreJournal(),
+            new NullLogger(),
         );
     }
 

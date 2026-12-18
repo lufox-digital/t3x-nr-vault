@@ -70,9 +70,11 @@ envelope to Vault.
     update checks the row's ``revision`` column (#576): the row is updated only
     if it still has the revision the writer read, and every write to the row
     advances it, a backend form edit (DataHandler, :php:`SecretTcaHook`)
-    included: the hook advances the revision unconditionally, so a store that
-    read the row before the edit is refused. The hook does not compare, so a
-    form edit can still overwrite a concurrent store. A store that was overtaken by another store, rotation, disable
+    included: the hook advances the revision unconditionally, before DataHandler
+    writes the row and again after it, so a store that read the row before the
+    edit is refused. The hook does not compare, so a form edit can still
+    overwrite a concurrent store, and a store that reads between the two
+    advances can still overwrite the edit. A store that was overtaken by another store, rotation, disable
     or delete is refused with a :php:`ConcurrentModificationException` before it
     reaches Vault, and the caller reads the secret again. Without a transaction
     this adapter controls (a custom repository, split connections, a transaction

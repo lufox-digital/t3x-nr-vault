@@ -461,7 +461,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $valueless = $dangling->withExternalStorage('aws', 'eu-central-1:typo3/api_key');
         $adapter->store($this->envelopeSecret('api_key', 'written-since')->withUid(1));
 
-        $adapter->store($valueless);
+        $adapter->store($valueless->withRevision(1));
 
         self::assertArrayNotHasKey('api_key', $this->aws);
     }
@@ -474,7 +474,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $adapter->store($this->envelopeSecret('form_field')->withUid(5));
         self::assertArrayHasKey('form_field', $this->aws);
 
-        $adapter->store(new Secret(identifier: 'form_field', uid: 5));
+        $adapter->store(new Secret(identifier: 'form_field', uid: 5, revision: 1));
 
         self::assertArrayNotHasKey('form_field', $this->aws);
         self::assertSame('local', $this->rows['form_field']->getAdapter());
@@ -1041,7 +1041,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         $adapter->store($this->envelopeSecret('api_key', 'adopted')->withUid(1));
         // VaultService compensates a failed audit write with the prior row.
-        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+        $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
 
         self::assertEquals($orphan, $this->aws['api_key'], 'the adopted secret is back, not destroyed');
         self::assertSame([], $this->restoredToVersions, 'an audit-failure compensation is not conditional (#567 covers only the row-write rollback)');
@@ -1057,7 +1057,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->awsWrite('api_key', ['somebody' => 'else']);
 
         try {
-            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
             self::fail('An unconfirmed completion rollback must be reported.');
         } catch (AwsSecretsManagerException $e) {
             self::assertSame(1794500015, $e->getCode());
@@ -1074,7 +1074,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
 
         $adapter->store($this->envelopeSecret('api_key')->withUid(1));
-        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+        $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
 
         self::assertArrayNotHasKey('api_key', $this->aws);
     }
@@ -1172,6 +1172,24 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertSame($winner, $this->aws['api_key'], "the winner's value is still in AWS");
         self::assertSame(1, array_count_values($this->awsCalls)['write:api_key'], 'only the winner wrote; the seed was a create');
+    }
+
+    #[Test]
+    public function aValuelessStoreThatWasOvertakenIsRefusedBeforeItDestroysTheValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $kept                  = $this->aws['api_key'];
+        $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1, adapter: 'aws'));
+            self::fail('A valueless store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($kept, $this->aws['api_key'] ?? null, 'the value in AWS stays');
     }
 
     #[Test]
@@ -1542,7 +1560,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
                 throw new SimulatedFailureException('row write failed', 4778462882);
             }
 
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
+            // An update advances the revision by one and returns it, as the contract says.
+            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret->withRevision($secret->getRevision() + 1);
             $this->rows[$saved->getIdentifier()] = $saved;
 
             return $saved;

@@ -20,7 +20,8 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * revision of the entity handed in, advances it by exactly one, returns the
  * entity with the advanced revision, and throws
  * {@see \Netresearch\NrVault\Exception\ConcurrentModificationException} when
- * the row has another revision.
+ * the row has another revision. {@see delete()} advances the revision by exactly
+ * one; the service restores a failed delete audit entry at the revision plus one.
  */
 interface SecretRepositoryInterface
 {

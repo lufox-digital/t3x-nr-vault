@@ -25,7 +25,9 @@ use Netresearch\NrVault\Exception\ConcurrentModificationException;
  * the external store, so a write that was overtaken changes nothing there. An
  * adapter that cannot report the revision of its own write may return the
  * entity it was given: the service then takes it that the write advanced by
- * exactly one, and the adapter must have done so.
+ * exactly one, and the adapter must have done so. {@see delete()} advances the
+ * revision by exactly one as well, so the service takes a failed delete audit
+ * entry back at the revision plus one.
  */
 #[ExtensionPoint]
 interface VaultAdapterInterface
