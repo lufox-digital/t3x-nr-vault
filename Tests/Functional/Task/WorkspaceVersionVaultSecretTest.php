@@ -25,6 +25,7 @@ use ReflectionProperty;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
+use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
 
@@ -57,6 +58,8 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
 
     private const WORKSPACE = 1;
+
+    private const OTHER_WORKSPACE = 2;
 
     private const LIVE_KEEPS_SECRET = 'The live record keeps its secret';
 
@@ -433,6 +436,135 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Clear revokes everywhere (#609): a clear on the live record empties the
+     * field in the workspace version that still holds the identifier, deletes
+     * the secret, and tells the editor which version was emptied.
+     */
+    #[Test]
+    public function aLiveClearEmptiesTheVersionThatHoldsTheSecretAndDeletesIt(): void
+    {
+        $actionService                   = new ActionService();
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->fieldOf($liveUid), 'The live record is cleared');
+        self::assertSame('', $this->fieldOf($versionUid), 'The version is emptied, not left with a dangling identifier');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+        $notice = implode("\n", $this->flashMessages());
+        self::assertStringContainsString('Orphan cleanup workspace', $notice, 'The editor is told which workspace was emptied');
+        self::assertStringContainsString(self::TABLE . ':' . $liveUid, $notice, 'The editor is told which record was emptied');
+    }
+
+    #[Test]
+    public function aLiveClearEmptiesTheVersionsOfTwoWorkspaces(): void
+    {
+        $actionService                   = new ActionService();
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+        $otherUid                        = $this->createVersionIn($actionService, $liveUid, self::OTHER_WORKSPACE);
+        self::assertSame($liveId, $this->fieldOf($otherUid), 'The second version shares the live identifier');
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->fieldOf($versionUid), 'The first version is emptied');
+        self::assertSame('', $this->fieldOf($otherUid), 'The second version is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+    }
+
+    /**
+     * A version that holds a secret of its own is not touched.
+     */
+    #[Test]
+    public function aLiveClearLeavesTheVersionWithItsOwnSecret(): void
+    {
+        $actionService = new ActionService();
+        $ownValue      = 'own-' . bin2hex(random_bytes(8));
+        $liveUid       = $this->createLiveRecord($actionService, []);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $ownValue]);
+        $ownUid = $this->versionUidOf($liveUid);
+        $ownId  = $this->fieldOf($ownUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => 'live-' . bin2hex(random_bytes(8))]);
+        $liveId   = $this->fieldOf($liveUid);
+        $otherUid = $this->createVersionIn($actionService, $liveUid, self::OTHER_WORKSPACE);
+        self::assertSame($liveId, $this->fieldOf($otherUid));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The version with its own secret keeps its identifier');
+        self::assertSame($ownValue, $this->get(VaultServiceInterface::class)->retrieve($ownId), 'Its secret survives');
+        self::assertSame('', $this->fieldOf($otherUid), 'The version that held the live identifier is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The live secret is deleted');
+    }
+
+    /**
+     * The versions of a translation that shares the default record's secret
+     * (`l10n_mode = exclude`) are emptied too.
+     */
+    #[Test]
+    public function aLiveClearEmptiesTheVersionOfASharingTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createTranslatedRecord($actionService, 'live-' . bin2hex(random_bytes(8)));
+        $liveId                        = $this->tokenOf($defaultUid);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $translationUid, ['title' => 'Translation in the workspace']);
+        $translationVersion = $this->versionUidOf($translationUid, self::TRANSLATED_TABLE);
+        self::assertSame($liveId, $this->tokenOf($translationVersion), 'The translation version shares the live identifier');
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $defaultUid, ['api_token' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->tokenOf($translationVersion), 'The translation version is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+    }
+
+    /**
+     * Publishing an emptied version publishes an empty field: no dangling
+     * identifier and not the old key.
+     */
+    #[Test]
+    public function publishingAnEmptiedVersionPublishesAnEmptyField(): void
+    {
+        $actionService        = new ActionService();
+        [$liveUid, , $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->fieldOf($liveUid), 'The live record stays empty');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The old secret does not come back');
+    }
+
+    /**
+     * Discarding an emptied version has no secret left to delete and no error.
+     */
+    #[Test]
+    public function discardingAnEmptiedVersionLeavesNoOrphanAndNoError(): void
+    {
+        $actionService        = new ActionService();
+        [$liveUid, , $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->clearWorkspaceRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'No secret is left');
+        self::assertSame('', $this->fieldOf($liveUid));
+        self::assertSame(0, $this->errorLogEntries(), 'No error is logged');
+    }
+
+    /**
      * A DataHandler with `bypassWorkspaceRestrictions` writes the live row
      * even for a user in a workspace (TYPO3 13.4), so a changed secret is
      * rotated as in the live workspace.
@@ -575,7 +707,63 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         ];
     }
 
-    private function versionUidOf(int $liveUid, string $table = self::TABLE): int
+    /**
+     * @return array{value: string, _vault_identifier: string, _vault_checksum: string}
+     */
+    private function clearValue(string $identifier): array
+    {
+        return ['value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => ''];
+    }
+
+    /**
+     * A version of the live record in $workspace, created by editing its
+     * title. Leaves the backend user in the live workspace.
+     */
+    private function createVersionIn(ActionService $actionService, int $liveUid, int $workspace): int
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('sys_workspace');
+        if ($connection->count('uid', 'sys_workspace', ['uid' => $workspace]) === 0) {
+            $connection->insert('sys_workspace', ['uid' => $workspace, 'pid' => 0, 'title' => 'Second workspace']);
+        }
+
+        $GLOBALS['BE_USER']->setWorkspace($workspace);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['title' => 'Record in workspace ' . $workspace]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        return $this->versionUidOf($liveUid, self::TABLE, $workspace);
+    }
+
+    /**
+     * The flash messages queued so far.
+     *
+     * @return list<string>
+     */
+    private function flashMessages(): array
+    {
+        $messages = [];
+        foreach ($this->get(FlashMessageService::class)->getMessageQueueByIdentifier()->getAllMessages() as $message) {
+            $messages[] = $message->getTitle() . ' ' . $message->getMessage();
+        }
+
+        return $messages;
+    }
+
+    /**
+     * Error entries of the DataHandler in sys_log.
+     */
+    private function errorLogEntries(): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('sys_log');
+
+        return (int) $queryBuilder
+            ->count('uid')
+            ->from('sys_log')
+            ->where($queryBuilder->expr()->gt('error', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)))
+            ->executeQuery()
+            ->fetchOne();
+    }
+
+    private function versionUidOf(int $liveUid, string $table = self::TABLE, int $workspace = self::WORKSPACE): int
     {
         $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
@@ -585,7 +773,7 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
             ->from($table)
             ->where(
                 $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
-                $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(self::WORKSPACE, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
             )
             ->executeQuery()
             ->fetchOne();

@@ -48,6 +48,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
+use TYPO3\CMS\Core\Messaging\FlashMessage;
 use TYPO3\CMS\Core\Messaging\FlashMessageQueue;
 use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
@@ -57,6 +58,7 @@ use function array_slice;
 use function array_values;
 use function count;
 use function sprintf;
+use function str_contains;
 
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(WorkspaceDiscardCleanup::class)]
@@ -100,6 +102,8 @@ final class DataHandlerHookTest extends TestCase
 
     private ConnectionPool&MockObject $connectionPool;
 
+    private Connection&MockObject $connection;
+
     private FlashMessageService&MockObject $flashMessageService;
 
     private LoggerInterface&MockObject $failureLogger;
@@ -117,6 +121,7 @@ final class DataHandlerHookTest extends TestCase
         ];
 
         $this->connectionPool      = $this->createMock(ConnectionPool::class);
+        $this->connection          = $this->createMock(Connection::class);
         $this->tcaSchemaFactory    = $this->createMock(TcaSchemaFactory::class);
         $this->vaultService        = $this->createMock(VaultServiceInterface::class);
         $this->flashMessageService = $this->createMock(FlashMessageService::class);
@@ -435,6 +440,96 @@ final class DataHandlerHookTest extends TestCase
             $fieldArray,
             $this->dataHandler,
         );
+    }
+
+    /**
+     * #609: a clear on the live record empties the field in the workspace
+     * versions that hold the identifier, after the secret is deleted.
+     */
+    #[Test]
+    public function aLiveClearEmptiesTheVersionsHoldingTheIdentifierAndTellsTheEditor(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 7], ['uid' => 9, 't3ver_wsid' => 1, 't3ver_oid' => 0]]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->vaultService->expects(self::once())->method('delete')->with(self::EXISTING_UUID, 'TCA field cleared');
+        $updated = [];
+        $this->connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$updated): int {
+                $updated[] = [$table, $data, $identifier];
+
+                return 1;
+            },
+        );
+        $queue = $this->createMock(FlashMessageQueue::class);
+        $queue->expects(self::once())->method('addMessage')->with(self::callback(
+            static fn (FlashMessage $message): bool => str_contains($message->getMessage(), 'workspace "Draft workspace", record tx_test:7')
+                && str_contains($message->getMessage(), 'record tx_test:9'),
+        ));
+        $this->flashMessageService->method('getMessageQueueByIdentifier')->willReturn($queue);
+
+        $this->clearAndPersist();
+
+        self::assertSame([['tx_test', ['api_key' => ''], ['uid' => 8]], ['tx_test', ['api_key' => ''], ['uid' => 9]]], $updated);
+    }
+
+    /**
+     * A secret whose delete failed still exists: the versions keep their
+     * identifier and are not looked up.
+     */
+    #[Test]
+    public function aLiveClearWhoseDeleteFailsLeavesTheVersionsAlone(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 7]]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->vaultService->method('delete')->willThrowException(new RuntimeException('Database down', 1797571301));
+        $updated = [];
+        $this->connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$updated): int {
+                $updated[] = $identifier;
+
+                return 1;
+            },
+        );
+
+        $this->clearAndPersist();
+
+        self::assertSame([['uid' => 42]], $updated, 'Only the live field is rolled back; the version stays');
+    }
+
+    /**
+     * A write in a workspace changes a version only and revokes nothing in
+     * the other versions.
+     */
+    #[Test]
+    public function aClearInAWorkspaceEmptiesNoOtherVersion(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 2, 't3ver_oid' => 7]], ['t3ver_wsid' => 1, 't3ver_oid' => 0, 'api_key' => self::EXISTING_UUID]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $this->connection->expects(self::never())->method('update');
+
+        $this->clearAndPersist();
+    }
+
+    /**
+     * A lookup of the versions that fails is logged as an error: the secret
+     * is gone and the versions that still name it need attention.
+     */
+    #[Test]
+    public function aLiveClearWhoseVersionLookupFailsIsLogged(): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('Database down', 1797571302));
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            42,
+            2,
+            null,
+            1,
+            self::stringContains('The secret was deleted, but the workspace versions that held it could not be emptied.'),
+        );
+
+        $this->clearAndPersist();
     }
 
     #[Test]
@@ -3105,6 +3200,47 @@ final class DataHandlerHookTest extends TestCase
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
         $GLOBALS['TCA']['tx_test']['ctrl']['versioningWS'] = true;
+    }
+
+    /**
+     * A workspace-aware tx_test whose lookup of the versions holding the
+     * identifier returns $versions, and a connection (`$this->connection`)
+     * that names workspace 1 "Draft workspace" and returns $row for a row read.
+     *
+     * @param list<array<string, int>>  $versions
+     * @param array<string, mixed>|null $row
+     */
+    private function mockVersionsHolding(array $versions, ?array $row = null): void
+    {
+        $this->mockVersionedTable();
+
+        $queryResult = $this->createMock(Result::class);
+        $queryResult->method('fetchAllAssociative')->willReturn($versions);
+        $queryBuilder = $this->createMock(QueryBuilder::class);
+        $queryBuilder->method('select')->willReturnSelf();
+        $queryBuilder->method('from')->willReturnSelf();
+        $queryBuilder->method('where')->willReturnSelf();
+        $queryBuilder->method('orderBy')->willReturnSelf();
+        $queryBuilder->method('executeQuery')->willReturn($queryResult);
+        $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
+
+        $selectResult = $this->createMock(Result::class);
+        $selectResult->method('fetchOne')->willReturn('Draft workspace');
+        $selectResult->method('fetchAssociative')->willReturn($row ?? false);
+        $this->connection = $this->createMock(Connection::class);
+        $this->connection->method('select')->willReturn($selectResult);
+        $this->connectionPool->method('getConnectionForTable')->willReturn($this->connection);
+    }
+
+    /**
+     * Clear tx_test:42 on the live record as the form's clear control does and
+     * run the hook's two passes.
+     */
+    private function clearAndPersist(): void
+    {
+        $fieldArray = ['api_key' => ['value' => '', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $this->dataHandler);
     }
 
     /**

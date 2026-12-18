@@ -90,6 +90,47 @@ final readonly class WorkspaceVersionLookup
     }
 
     /**
+     * The workspace versions of $table that hold this identifier as the whole
+     * value of $column: every version core creates copies its live row, so it
+     * shares the live identifier until its own field is written. Soft-deleted
+     * versions are included. A table without workspace support has none. A
+     * failing lookup throws.
+     *
+     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid (0 for a record created in the workspace)
+     */
+    public function versionsHolding(string $table, string $column, string $identifier): array
+    {
+        if (!$this->isWorkspaceAware($table)) {
+            return [];
+        }
+
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+
+        $rows = $queryBuilder
+            ->select('uid', 't3ver_wsid', 't3ver_oid')
+            ->from($table)
+            ->where(
+                $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+            )
+            ->orderBy('uid')
+            ->executeQuery()
+            ->fetchAllAssociative();
+
+        $versions = [];
+        foreach ($rows as $row) {
+            $versions[] = [
+                'uid'       => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
+                'workspace' => is_numeric($row['t3ver_wsid'] ?? null) ? (int) $row['t3ver_wsid'] : 0,
+                'live'      => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+            ];
+        }
+
+        return $versions;
+    }
+
+    /**
      * Does a delete command for this row, in the DataHandler user's
      * workspace, make core keep the live record behind a delete placeholder?
      * The rule follows `DataHandler::deleteAction()`: a live row always does;

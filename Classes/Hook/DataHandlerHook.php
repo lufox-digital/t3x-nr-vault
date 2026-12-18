@@ -26,8 +26,10 @@ use TYPO3\CMS\Core\Authentication\CommandLineUserAuthentication;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 
 use function array_search;
+use function implode;
 use function in_array;
 use function is_array;
 use function is_numeric;
@@ -335,6 +337,12 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
+
+                continue;
+            }
+
+            if ($pending->value === '' && $pending->identifier !== '') {
+                $this->emptyVersionsHolding($table, $fieldName, $pending->identifier, $uid, $dataHandler);
             }
         }
 
@@ -635,6 +643,58 @@ final class DataHandlerHook
             $this->keptLiveSecrets[$handlerId],
             $this->duplicationCommands[$handlerId],
         );
+    }
+
+    /**
+     * A clear on the live record revokes the secret everywhere (#609): once
+     * its secret is deleted, the field is emptied in every workspace version
+     * that still holds the identifier, so publishing such a version publishes
+     * an empty field and never a dangling identifier. A version that holds a
+     * secret of its own does not hold this identifier and is not touched. The
+     * editor is told which versions were emptied.
+     *
+     * A write in a workspace changes a version only; it never reaches here.
+     * A failing lookup or update is logged as an error: the secret is gone
+     * then, and the versions that still name it have to be emptied by hand.
+     */
+    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler): void
+    {
+        try {
+            if ($this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0) {
+                return;
+            }
+
+            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier);
+            if ($versions === []) {
+                return;
+            }
+
+            $connection = $this->connectionPool->getConnectionForTable($table);
+            $emptied    = [];
+            foreach ($versions as $version) {
+                $connection->update($table, [$fieldName => ''], ['uid' => $version['uid']]);
+                $emptied[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
+            }
+
+            $this->pendingSecretPersister->addFlashMessage(
+                'The secret of field "' . $fieldName . '" was deleted. The field was also emptied in the workspace versions that still held it ('
+                . implode('; ', $emptied) . '); publishing such a version publishes an empty field.',
+                'Vault secret removed from workspace versions',
+                ContextualFeedbackSeverity::WARNING,
+            );
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
+        }
+    }
+
+    private function workspaceTitle(int $workspace): string
+    {
+        $title = $this->connectionPool
+            ->getConnectionForTable('sys_workspace')
+            ->select(['title'], 'sys_workspace', ['uid' => $workspace])
+            ->fetchOne();
+
+        return is_string($title) && $title !== '' ? $title : '#' . $workspace;
     }
 
     /**

@@ -1,0 +1,1 @@
+- Empty a vault field in the workspace versions that still hold its identifier when the field is cleared on the live record, after the secret is deleted, and tell the editor which workspaces and records were emptied, so publishing such a version no longer gives the live record an identifier without a secret (#609).

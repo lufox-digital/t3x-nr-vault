@@ -93,9 +93,10 @@ final readonly class PendingSecretPersister
     }
 
     /**
-     * Add a flash message visible to the backend user.
+     * Add a flash message visible to the backend user. A queue that is not
+     * available (CLI) swallows the message.
      */
-    private function addFlashMessage(
+    public function addFlashMessage(
         string $message,
         string $title,
         ContextualFeedbackSeverity $severity,
