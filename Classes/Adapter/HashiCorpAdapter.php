@@ -405,8 +405,10 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             return;
         }
 
-        $current = $this->registry->retrieveIncludingDisabled($secret->getIdentifier());
-        if (!$current instanceof Secret || $current->getRevision() !== $secret->getRevision()) {
+        // By uid and including a soft-deleted row: the compensation of a failed
+        // delete audit stores the entity again at the revision the delete left,
+        // and that row is deleted by definition.
+        if ($this->registry->currentRevision($secret->getUid()) !== $secret->getRevision()) {
             throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
         }
     }

@@ -52,6 +52,18 @@ interface SecretRepositoryInterface
     public function exists(string $identifier): bool;
 
     /**
+     * The revision a row currently has, by UID, INCLUDING a disabled row and a
+     * soft-deleted one; null when no such row exists at all.
+     *
+     * Soft-deleted rows are visible here because the compensation of a failed
+     * delete audit restores exactly such a row, and a write that checks the
+     * revision before it touches an external store must be able to tell "the
+     * row was deleted and is being restored" from "somebody else changed it".
+     * Never use this to read a secret.
+     */
+    public function findRevisionByUid(int $uid): ?int;
+
+    /**
      * Persist the Secret. Returns the (possibly new) Secret instance.
      * On INSERT, the returned instance carries the freshly-assigned
      * UID; on UPDATE, the original is returned unchanged. Callers must

@@ -243,6 +243,18 @@ final class SecretTcaHook
     private array $originalMmRelations = [];
 
     /**
+     * Record ids of an UPDATE whose submitted privileged group list differs
+     * from the stored one. DataHandler stores only a count in the row column,
+     * so such a save can leave the field array empty although the record
+     * changed; processDatamap_postProcessFieldArray() still advances the
+     * revision for it. Consumed in the same hook, and in
+     * afterDatabaseOperations() should that one not be reached.
+     *
+     * @var array<string, true>
+     */
+    private array $groupsChanged = [];
+
+    /**
      * UIDs whose record creation was rolled back — because the creation audit
      * write failed, or because the submitted secret value was refused —
      * awaiting the MM purge in processDatamap_afterAllOperations().
@@ -447,8 +459,70 @@ final class SecretTcaHook
                 // save left behind on a DI-shared instance, never inherit it
                 // and "restore" a state two edits old.
                 $this->originalMmRelations[(string) $id] = $this->snapshotMmRelations((int) $id, $columns);
+
+                if ($this->groupListChanged($fieldArray, $this->originalMmRelations[(string) $id])) {
+                    $this->groupsChanged[(string) $id] = true;
+                } else {
+                    unset($this->groupsChanged[(string) $id]);
+                }
             }
         }
+    }
+
+    /**
+     * Called after DataHandler has reduced the field array of an UPDATE to the
+     * columns that changed, and before it writes them. The revision goes into
+     * that same UPDATE statement, so there is no gap between the edit and its
+     * revision for a store that read the row earlier to slip through, and it
+     * advances also when only the group relations changed and the field array
+     * is otherwise empty (#576).
+     *
+     * A failure to read the revision is logged and does not stop the save: the
+     * form edit goes through without the protection, and the parked secret is
+     * still consumed by afterDatabaseOperations().
+     *
+     * @param array<string, mixed>|null $fieldArray
+     */
+    public function processDatamap_postProcessFieldArray(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+        string $status,
+        string $table,
+        string|int $id,
+        ?array &$fieldArray,
+        DataHandler $dataHandler,
+    ): void {
+        if ($table !== self::TABLE || $status !== 'update' || $fieldArray === null) {
+            return;
+        }
+
+        $groupsChanged = isset($this->groupsChanged[(string) $id]);
+        unset($this->groupsChanged[(string) $id]);
+
+        if ($fieldArray === [] && !$groupsChanged) {
+            return;
+        }
+
+        try {
+            $current = $this->readRecord((int) $id, ['revision']);
+        } catch (Throwable $e) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                self::TABLE,
+                (int) $id,
+                2,
+                null,
+                1,
+                'Vault secret revision could not be read; the edit does not advance it: ' . $e->getMessage(),
+            );
+
+            return;
+        }
+
+        if ($current === null) {
+            return;
+        }
+
+        $revision               = is_numeric($current['revision'] ?? null) ? (int) $current['revision'] : 0;
+        $fieldArray['revision'] = $revision + 1;
     }
 
     /**
@@ -477,13 +551,21 @@ final class SecretTcaHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        if ($status === 'update' && $fieldArray !== []) {
-            $this->advanceRevision($uid);
+        unset($this->groupsChanged[$originalId]);
+
+        // The parked plaintext is consumed below. A read that fails or finds no
+        // record must not leave it behind in the property.
+        try {
+            $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
+        } catch (Throwable $e) {
+            $this->discardPendingSecret($originalId);
+
+            throw $e;
         }
 
-        // Get the secret identifier for operations
-        $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
         if ($record === null) {
+            $this->discardPendingSecret($originalId);
+
             return;
         }
 
@@ -1079,23 +1161,60 @@ final class SecretTcaHook
     }
 
     /**
-     * A form edit changes the row without VaultService, so it has to advance the
-     * revision itself: a store, rotation or availability change that read the row
-     * before this edit is then refused instead of overwriting the edit (#576).
-     * Done before the value of the same save is rotated, so that rotation reads
-     * the row as the edit left it.
+     * Whether a submitted privileged group list differs from the stored one,
+     * judged against the relation rows read before the save. A list that
+     * cannot be compared counts as changed.
+     *
+     * @param array<string, mixed>                                                             $fieldArray
+     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $snapshot
      */
-    private function advanceRevision(int $uid): void
+    private function groupListChanged(array $fieldArray, array $snapshot): bool
     {
-        if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
-            return;
+        foreach (self::PRIVILEGED_MM_COLUMNS as $column => $mmTable) {
+            if (!array_key_exists($column, $fieldArray)) {
+                continue;
+            }
+
+            $submitted = $fieldArray[$column];
+            if (!array_key_exists($mmTable, $snapshot)) {
+                return true;
+            }
+
+            $items = is_array($submitted) ? $submitted : (is_string($submitted) ? explode(',', $submitted) : null);
+            if ($items === null) {
+                return true;
+            }
+
+            $wanted = [];
+            foreach ($items as $item) {
+                if (is_int($item) || is_string($item)) {
+                    $uid = $this->extractUidFromGroupValue(trim((string) $item));
+                    if ($uid > 0) {
+                        $wanted[] = $uid;
+                    }
+                }
+            }
+
+            $stored = array_map(static fn (array $row): int => $row['uid_foreign'], $snapshot[$mmTable]);
+            if ($wanted !== array_values($stored)) {
+                return true;
+            }
         }
 
-        $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
-            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
-            [$uid],
-            [Connection::PARAM_INT],
-        );
+        return false;
+    }
+
+    /**
+     * Drop and wipe the parked plaintext of one record.
+     */
+    private function discardPendingSecret(string $id): void
+    {
+        $value = $this->pendingSecrets[$id] ?? null;
+        unset($this->pendingSecrets[$id]);
+
+        if (is_string($value) && $value !== '') {
+            sodium_memzero($value);
+        }
     }
 
     /**

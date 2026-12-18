@@ -82,6 +82,9 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $readKeysSorted = false;
 
+    /** @var array<int, int> Revision of every soft-deleted row by uid */
+    private array $deletedRevisions = [];
+
     /** @var (Closure(): void)|null Runs once, after a read of the secret has taken its answer: another writer commits at that moment */
     private ?Closure $afterAwsRead = null;
 
@@ -124,6 +127,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->versions                       = [];
         $this->concurrentWriterReplacesSecret = null;
         $this->afterAwsRead                   = null;
+        $this->deletedRevisions               = [];
         $this->readKeysSorted                 = false;
         $this->createScript                   = [];
         $this->readScript                     = [];
@@ -1175,6 +1179,22 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aDeleteTakenBackAfterItsAuditFailedIsNotRefusedAsOvertaken(): void
+    {
+        $adapter  = $this->adapter();
+        $original = $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->delete('api_key');
+        self::assertArrayNotHasKey('api_key', $this->rows, 'the row is soft-deleted');
+
+        // What VaultService::compensateAuditFailure() stores: the entity read
+        // before the delete, one revision on, because the delete advanced it.
+        $adapter->store($original->withRevision($original->getRevision() + 1));
+
+        self::assertArrayHasKey('api_key', $this->rows, 'the row is back');
+        self::assertArrayHasKey('api_key', $this->aws, 'the secret is back');
+    }
+
+    #[Test]
     public function aRollbackNeverOverwritesAConcurrentWritersVersion(): void
     {
         $adapter = $this->adapter();
@@ -1543,7 +1563,17 @@ final class AwsSecretsManagerAdapterTest extends TestCase
                 throw new SimulatedFailureException('row delete failed', 4778462883);
             }
 
+            $this->deletedRevisions[(int) $secret->getUid()] = $secret->getRevision() + 1;
             unset($this->rows[$secret->getIdentifier()]);
+        });
+        $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
+            foreach ($this->rows as $row) {
+                if ($row->getUid() === $uid) {
+                    return $row->getRevision();
+                }
+            }
+
+            return $this->deletedRevisions[$uid] ?? null;
         });
 
         return $repository;

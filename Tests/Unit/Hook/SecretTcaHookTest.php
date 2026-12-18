@@ -1616,6 +1616,40 @@ final class SecretTcaHookTest extends TestCase
     }
 
     #[Test]
+    public function preProcessFlagsASaveThatReplacesTheStoredGroups(): void
+    {
+        $this->stubResolvableSecret();
+        $this->stubBackendRecords([['allowed_groups' => 1]]);
+
+        $queryCalls = [];
+        $hook       = $this->hookWith($this->queryBuilderPool([
+            self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $queryCalls));
+
+        $fieldArray = ['allowed_groups' => '4'];
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $this->createMock(DataHandler::class));
+
+        self::assertSame(['5' => true], $this->readPrivate($hook, 'groupsChanged'));
+    }
+
+    #[Test]
+    public function preProcessDoesNotFlagASaveThatResubmitsTheStoredGroups(): void
+    {
+        $this->stubResolvableSecret();
+        $this->stubBackendRecords([['allowed_groups' => 1]]);
+
+        $queryCalls = [];
+        $hook       = $this->hookWith($this->queryBuilderPool([
+            self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $queryCalls));
+
+        $fieldArray = ['allowed_groups' => 'be_groups_3'];
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $this->createMock(DataHandler::class));
+
+        self::assertSame([], $this->readPrivate($hook, 'groupsChanged'));
+    }
+
+    #[Test]
     public function preProcessDropsAnMmBackedAclChangeSubmittedByANonOwner(): void
     {
         $this->stubResolvableSecret('acl-secret');
@@ -2126,6 +2160,149 @@ final class SecretTcaHookTest extends TestCase
         self::assertNotSame([], $messages, 'the editor must be told the record was removed');
         self::assertStringContainsString('no vault secret was created', implode(' | ', $messages));
         self::assertStringContainsString('removed again', implode(' | ', $messages));
+    }
+
+    #[Test]
+    public function postProcessPutsTheNextRevisionIntoTheFieldArrayOfAnUpdate(): void
+    {
+        $this->stubBackendRecords([['revision' => '4']]);
+        $hook = $this->hookWith($this->recordPool());
+
+        $fieldArray = ['description' => 'edited'];
+        $messages   = [];
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
+
+        self::assertSame(['description' => 'edited', 'revision' => 5], $fieldArray, 'the revision goes into the same UPDATE');
+    }
+
+    #[Test]
+    public function postProcessLeavesAnUpdateWithoutChangesAlone(): void
+    {
+        // A record is queued so that a read would show: it must stay queued.
+        $this->stubBackendRecords([['revision' => '4']]);
+        $hook = $this->hookWith($this->recordPool());
+
+        $fieldArray = [];
+        $messages   = [];
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
+
+        self::assertSame([], $fieldArray);
+        self::assertCount(1, $this->backendRecords, 'nothing was read');
+        $this->backendRecords = [];
+    }
+
+    #[Test]
+    public function postProcessIgnoresCreationsAndOtherTables(): void
+    {
+        $hook     = $this->hookWith($this->recordPool());
+        $messages = [];
+
+        $created = ['identifier' => 'new'];
+        $hook->processDatamap_postProcessFieldArray('new', self::TABLE, 'NEW1', $created, $this->capturingDataHandler($messages));
+        self::assertSame(['identifier' => 'new'], $created);
+
+        $other = ['title' => 'x'];
+        $hook->processDatamap_postProcessFieldArray('update', 'pages', 5, $other, $this->capturingDataHandler($messages));
+        self::assertSame(['title' => 'x'], $other);
+    }
+
+    #[Test]
+    public function postProcessAdvancesTheRevisionOfASaveThatOnlyChangedTheGroups(): void
+    {
+        $this->stubBackendRecords([['revision' => '7']]);
+        $hook = $this->hookWith($this->recordPool());
+
+        $property = (new ReflectionClass($hook))->getProperty('groupsChanged');
+        $property->setValue($hook, ['5' => true]);
+
+        $fieldArray = [];
+        $messages   = [];
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
+
+        self::assertSame(['revision' => 8], $fieldArray, 'DataHandler empties the field array when the group count is unchanged');
+        self::assertSame([], $this->readPrivate($hook, 'groupsChanged'), 'the flag is consumed');
+    }
+
+    /**
+     * @param array<string, mixed>                                                             $fieldArray
+     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $snapshot
+     */
+    #[Test]
+    #[DataProvider('submittedGroupLists')]
+    public function groupListChangedComparesTheSubmittedListWithTheStoredOne(array $fieldArray, array $snapshot, bool $expected): void
+    {
+        self::assertSame($expected, $this->invokePrivate($this->hook, 'groupListChanged', [$fieldArray, $snapshot]));
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>, array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>>, bool}>
+     */
+    public static function submittedGroupLists(): array
+    {
+        $stored = [self::READ_GROUPS_MM => [
+            ['uid_foreign' => 91, 'sorting' => 1, 'sorting_foreign' => 0],
+            ['uid_foreign' => 92, 'sorting' => 2, 'sorting_foreign' => 0],
+        ]];
+
+        return [
+            'the same list'                     => [['allowed_groups' => '91,92'], $stored, false],
+            'the same list in the group format' => [['allowed_groups' => 'be_groups_91,be_groups_92'], $stored, false],
+            'one group replaced'                => [['allowed_groups' => '91,93'], $stored, true],
+            'the order changed'                 => [['allowed_groups' => '92,91'], $stored, true],
+            'a group removed'                   => [['allowed_groups' => '91'], $stored, true],
+            'a group list cleared'              => [['allowed_groups' => ''], $stored, true],
+            'no stored list could be read'      => [['allowed_groups' => '91,92'], [], true],
+            'a value that cannot be compared'   => [['allowed_groups' => 5.5], $stored, true],
+            'no group column submitted'         => [['description' => 'x'], $stored, false],
+        ];
+    }
+
+    #[Test]
+    public function postProcessLogsAndLetsTheSaveGoOnWhenTheRevisionCannotBeRead(): void
+    {
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('database gone'));
+        $hook = $this->hookWith($pool);
+
+        $fieldArray = ['description' => 'edited'];
+        $messages   = [];
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
+
+        self::assertSame(['description' => 'edited'], $fieldArray, 'the edit is not blocked');
+        self::assertStringContainsString('revision could not be read', implode(' | ', $messages));
+    }
+
+    #[Test]
+    public function aParkedSecretIsWipedWhenTheRecordReadAfterTheSaveFails(): void
+    {
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('database gone'));
+        $hook = $this->hookWith($pool);
+        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
+
+        $messages = [];
+
+        try {
+            $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, [], $this->capturingDataHandler($messages));
+            self::fail('the failure must reach DataHandler');
+        } catch (RuntimeException) {
+            // expected
+        }
+
+        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'));
+    }
+
+    #[Test]
+    public function aParkedSecretIsWipedWhenTheRecordIsGoneAfterTheSave(): void
+    {
+        $this->stubBackendRecords([false]);
+        $hook = $this->hookWith($this->recordPool());
+        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
+
+        $messages = [];
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, [], $this->capturingDataHandler($messages));
+
+        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'));
     }
 
     /**

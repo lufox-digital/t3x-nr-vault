@@ -175,6 +175,20 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         );
     }
 
+    public function findRevisionByUid(int $uid): ?int
+    {
+        $queryBuilder = $this->getConnection()->createQueryBuilder();
+        $queryBuilder->getRestrictions()->removeAll();
+        $revision = $queryBuilder
+            ->select('revision')
+            ->from(self::TABLE_NAME)
+            ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)))
+            ->executeQuery()
+            ->fetchOne();
+
+        return is_numeric($revision) ? (int) $revision : null;
+    }
+
     public function exists(string $identifier): bool
     {
         $queryBuilder = $this->getConnection()->createQueryBuilder();

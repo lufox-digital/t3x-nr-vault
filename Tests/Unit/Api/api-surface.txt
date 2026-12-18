@@ -748,6 +748,7 @@ Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface (interface)
   method findExpiringSoon(int $days): array
   method findIdentifiers(?Netresearch\NrVault\Domain\Dto\SecretFilters $filters = …): array
   method findPaginatedAfterUid(int $afterUid, int $limit): array
+  method findRevisionByUid(int $uid): ?int
   method incrementReadCount(int $uid): void
   method save(Netresearch\NrVault\Domain\Model\Secret $secret, bool $persistGroupRelations = …): Netresearch\NrVault\Domain\Model\Secret
   method setHidden(int $uid, bool $hidden): void

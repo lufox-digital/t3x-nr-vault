@@ -76,7 +76,9 @@ Same as ADR-053
 *   **Compensating writes.** A custom repository, database connections split
     across the registry tables or a caller-owned transaction prevents the
     adapter from owning that commit. It writes AWS first, after comparing the
-    revision again immediately before the write, so a store that was overtaken
+    revision again immediately before the write (by uid, a soft-deleted row
+    included, so the take-back of a delete whose audit entry failed is not
+    refused), so a store that was overtaken
     earlier is refused without writing over the winner; a write landing between
     that comparison and the AWS write is not detected. A failed first
     insert removes the AWS secret it just created, unless a row for the

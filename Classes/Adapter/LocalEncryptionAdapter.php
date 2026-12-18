@@ -161,6 +161,14 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
         }
     }
 
+    /**
+     * The revision the row has now, a disabled or soft-deleted row included.
+     */
+    public function currentRevision(int $uid): ?int
+    {
+        return $this->secretRepository->findRevisionByUid($uid);
+    }
+
     public function exists(string $identifier): bool
     {
         return $this->secretRepository->exists($identifier);

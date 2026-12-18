@@ -25,6 +25,7 @@ use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\InstallationMarker;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\DelegatingSecretRepository;
 use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -122,6 +123,78 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
+    public function aDeleteWhoseAuditEntryFailsIsTakenBackOnTheFallbackPath(): void
+    {
+        $identifier = 'fallback_delete';
+        $this->seed($identifier);
+        $service = $this->service('F', customRepository: true);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->delete($identifier));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertTrue($this->service('C')->exists($identifier), 'the secret is back');
+        self::assertSame('v0', $this->service('C')->retrieve($identifier), 'the key is back');
+    }
+
+    #[Test]
+    public function aRotationWhoseAuditEntryFailsIsTakenBackOnTheFallbackPath(): void
+    {
+        $identifier = 'fallback_rotate';
+        $this->seed($identifier);
+        $service = $this->service('F', customRepository: true);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->rotate($identifier, 'rotated'));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame(1, $this->row($identifier)->getVersion());
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    #[Test]
+    public function aStoreWhoseAuditEntryFailsIsTakenBackOnTheFallbackPath(): void
+    {
+        $identifier = 'fallback_store';
+        $this->seed($identifier);
+        $service = $this->service('F', customRepository: true);
+
+        $failure = $this->withoutAuditTable(static fn () => $service->store($identifier, 'new-value'));
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame('v0', $this->service('C')->retrieve($identifier));
+    }
+
+    #[Test]
+    public function aStoreThatReadItsSecretBeforeAFormEditThatOnlyReplacedAGroupIsRefused(): void
+    {
+        $identifier = 'concurrent_group_edit';
+        $this->seed($identifier);
+        $uid = (int) $this->row($identifier)->getUid();
+
+        $groups = $this->get(ConnectionPool::class)->getConnectionForTable('be_groups');
+        $groups->insert('be_groups', ['uid' => 91, 'pid' => 0, 'title' => 'first']);
+        $groups->insert('be_groups', ['uid' => 92, 'pid' => 0, 'title' => 'second']);
+
+        $edit = static function (string $group) use ($uid): void {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start(['tx_nrvault_secret' => [$uid => ['allowed_groups' => $group]]], []);
+            $dataHandler->process_datamap();
+        };
+
+        $edit('91');
+        self::assertSame([91], $this->row($identifier)->getAllowedGroups(), 'the first group is set');
+        $revisionBefore = $this->row($identifier)->getRevision();
+
+        // The group count stays 1, so the column DataHandler writes does not change.
+        $loser   = $this->service('A', afterFirstRead: static fn () => $edit('92'));
+        $failure = $this->thrownBy(static fn () => $loser->store($identifier, 'a-value'));
+
+        self::assertSame([92], $this->row($identifier)->getAllowedGroups(), 'the group was replaced');
+        self::assertGreaterThan($revisionBefore, $this->row($identifier)->getRevision(), 'the group change advanced the revision');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'A store that was overtaken by a group change must be refused');
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
     public function aStoreThatReadItsSecretBeforeABackendFormEditIsRefusedAndTheEditStays(): void
     {
         $identifier = 'concurrent_form_edit';
@@ -214,9 +287,10 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
      * A vault service on the external adapter, as another PHP process would
      * have it: the same database, the same KV file, a journal of its own.
      *
-     * @param (Closure():void)|null $afterFirstRead runs once, after the first read of the KV store
+     * @param (Closure():void)|null $afterFirstRead   runs once, after the first read of the KV store
+     * @param bool                  $customRepository wraps the repository, so the adapter writes Vault first and the row second
      */
-    private function service(string $writer, ?Closure $afterFirstRead = null): VaultService
+    private function service(string $writer, ?Closure $afterFirstRead = null, bool $customRepository = false): VaultService
     {
         $hook = null;
         if ($afterFirstRead instanceof Closure) {
@@ -230,8 +304,11 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
             };
         }
 
+        $registry = $customRepository
+            ? new LocalEncryptionAdapter(new DelegatingSecretRepository($this->get(SecretRepositoryInterface::class)))
+            : $this->get(LocalEncryptionAdapter::class);
         $adapter = new HashiCorpAdapter(
-            $this->get(LocalEncryptionAdapter::class),
+            $registry,
             new FileKvStore($this->kvFile(), $writer, afterRead: $hook),
             $this->get(ExtensionConfigurationInterface::class),
             $this->get(InstallationMarker::class),
