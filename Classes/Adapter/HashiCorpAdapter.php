@@ -290,15 +290,18 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
             $this->assertOwnsLocation($row);
             $previous = $this->readOwned($identifier);
+            // Refuse a delete that was overtaken before anything is destroyed.
+            $this->assertRowNotOvertaken($row);
             $this->kv->destroy($identifier);
         }
 
         try {
             $this->registry->delete($identifier);
         } catch (Throwable $e) {
-            // The row stays, so the value it points at must stay too.
-            if ($previous !== null) {
-                $this->restore($identifier, $previous);
+            // The row stays, so the value it points at must stay too, unless
+            // another write changed the row meanwhile: then it holds a newer value.
+            if ($previous !== null && $row instanceof Secret) {
+                $this->restoreIfRowUntouched($row, $previous);
             }
 
             throw $e;
@@ -514,6 +517,37 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         }
 
         return $payload;
+    }
+
+    /**
+     * Put the value of a failed delete back only while the row is still the
+     * one this call read. The destroy erased the value, so a write that got
+     * in since (a rotation that changed the row) holds a newer one, and
+     * restoring the value read earlier would overwrite it. The revision is
+     * read with a locking read, as in assertRowNotOvertaken(). The KV destroy reports no version, so a check-and-set restore is not available here.
+     *
+     * @param array<string, mixed> $previous
+     */
+    private function restoreIfRowUntouched(Secret $row, #[SensitiveParameter] array $previous): void
+    {
+        $uid = $row->getUid();
+
+        try {
+            $untouched = $uid !== null && $this->registry->currentRevision($uid) === $row->getRevision();
+        } catch (Throwable) {
+            $untouched = false;
+        }
+
+        if ($untouched) {
+            $this->restore($row->getIdentifier(), $previous);
+
+            return;
+        }
+
+        $this->logger->critical(
+            'nr-vault: a delete failed after the external value was destroyed and the row was changed by another write, so the value was not restored: manual reconciliation required.',
+            ['secret' => $row->getIdentifier()],
+        );
     }
 
     /**

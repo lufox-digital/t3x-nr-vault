@@ -117,7 +117,11 @@ envelope to Vault.
     ``FOR UPDATE`` on MySQL, MariaDB and PostgreSQL, so they see the latest
     row; SQLite has no row locks and a transaction holding an older snapshot
     cannot upgrade to a write there. The repository delete matches the revision
-    it read and is refused before it writes when the row changed. A compensation restores
+    it read and is refused before it writes when the row changed. A delete on
+    this adapter compares the row (locking read) before it destroys the Vault
+    key, and after a failed row delete puts the value back only while the row
+    still has the revision it read: a write that got in since holds a newer
+    value, and the failure is logged as needing manual reconciliation. A compensation restores
     the row at the revision the write returned, never at a fresh read of the
     row, which would accept a concurrent writer's revision. A delete returns
     nothing; its compensation assumes one step, and so does the compensation of

@@ -62,6 +62,12 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $failRowDelete = false;
 
+    /** A rotation commits (new row revision, new value) while the registry delete runs and fails. */
+    private bool $rotateDuringRowDelete = false;
+
+    /** A rotation commits between the adapter's read of the row and its next revision read. */
+    private bool $rotateBeforeNextRevisionRead = false;
+
     private bool $rowAppearsBeforeFailure = false;
 
     /** @var array<string, int> */
@@ -97,23 +103,25 @@ final class HashiCorpAdapterTest extends TestCase
     {
         parent::setUp();
 
-        $this->rows                        = [];
-        $this->vault                       = [];
-        $this->vaultCalls                  = [];
-        $this->failRowWrite                = false;
-        $this->failRowDelete               = false;
-        $this->rowAppearsBeforeFailure     = false;
-        $this->versions                    = [];
-        $this->concurrentWriterReplacesKey = null;
-        $this->afterVaultRead              = null;
-        $this->deletedRevisions            = [];
-        $this->readKeysSorted              = false;
-        $this->createScript                = [];
-        $this->readScript                  = [];
-        $this->warnings                    = [];
-        $this->vaultWritesAllowed          = null;
-        $this->masterKey                   = 'unit-test-master-key-of-this-installation';
-        $this->journal                     = new ExternalStoreJournal();
+        $this->rows                         = [];
+        $this->vault                        = [];
+        $this->vaultCalls                   = [];
+        $this->failRowWrite                 = false;
+        $this->failRowDelete                = false;
+        $this->rotateDuringRowDelete        = false;
+        $this->rotateBeforeNextRevisionRead = false;
+        $this->rowAppearsBeforeFailure      = false;
+        $this->versions                     = [];
+        $this->concurrentWriterReplacesKey  = null;
+        $this->afterVaultRead               = null;
+        $this->deletedRevisions             = [];
+        $this->readKeysSorted               = false;
+        $this->createScript                 = [];
+        $this->readScript                   = [];
+        $this->warnings                     = [];
+        $this->vaultWritesAllowed           = null;
+        $this->masterKey                    = 'unit-test-master-key-of-this-installation';
+        $this->journal                      = new ExternalStoreJournal();
 
         LegacyKvStoreNotice::reset();
     }
@@ -323,6 +331,43 @@ final class HashiCorpAdapterTest extends TestCase
 
         self::assertSame($before, $this->vault['api_key']);
         self::assertArrayHasKey('api_key', $this->rows);
+    }
+
+    #[Test]
+    public function aDeleteWhoseRowFailsAfterARotationLeavesTheRotatedValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+
+        $this->rotateDuringRowDelete = true;
+
+        try {
+            $adapter->delete('api_key');
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected: the row delete failed.
+        }
+
+        self::assertSame(['identifier' => 'api_key', 'format' => 1, 'rotated' => true], $this->vaultRead('api_key'), 'the rotated value is not overwritten by the value read before');
+    }
+
+    #[Test]
+    public function aDeleteOvertakenByARotationIsRefusedBeforeVaultIsTouched(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->vault['api_key'];
+
+        $this->rotateBeforeNextRevisionRead = true;
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        try {
+            $adapter->delete('api_key');
+        } finally {
+            self::assertArrayHasKey('api_key', $this->vault, 'nothing was destroyed');
+            self::assertNotSame([], $before);
+        }
     }
 
     #[Test]
@@ -1347,6 +1392,13 @@ final class HashiCorpAdapterTest extends TestCase
         );
     }
 
+    private function rotateBehindTheAdaptersBack(string $identifier): void
+    {
+        $row                     = $this->rows[$identifier];
+        $this->rows[$identifier] = $row->withRevision($row->getRevision() + 1);
+        $this->vaultWrite($identifier, ['identifier' => $identifier, 'format' => 1, 'rotated' => true]);
+    }
+
     private function repositoryInTransaction(bool $active): SecretRepository
     {
         $connection = $this->createMock(Connection::class);
@@ -1425,6 +1477,12 @@ final class HashiCorpAdapterTest extends TestCase
             return $saved;
         });
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            if ($this->rotateDuringRowDelete) {
+                $this->rotateBehindTheAdaptersBack($secret->getIdentifier());
+
+                throw new SimulatedFailureException('row delete failed', 4778462883);
+            }
+
             if ($this->failRowDelete) {
                 throw new SimulatedFailureException('row delete failed', 4778462883);
             }
@@ -1433,6 +1491,15 @@ final class HashiCorpAdapterTest extends TestCase
             unset($this->rows[$secret->getIdentifier()]);
         });
         $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
+            if ($this->rotateBeforeNextRevisionRead) {
+                $this->rotateBeforeNextRevisionRead = false;
+                foreach ($this->rows as $identifier => $row) {
+                    if ($row->getUid() === $uid) {
+                        $this->rotateBehindTheAdaptersBack($identifier);
+                    }
+                }
+            }
+
             foreach ($this->rows as $row) {
                 if ($row->getUid() === $uid) {
                     return $row->getRevision();

@@ -75,6 +75,12 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $failRowDelete = false;
 
+    /** A rotation commits (new row revision, new value) while the registry delete runs and fails. */
+    private bool $rotateDuringRowDelete = false;
+
+    /** A rotation commits between the adapter's read of the row and its next revision read. */
+    private bool $rotateBeforeNextRevisionRead = false;
+
     private bool $saveAdvancesRevision = false;
 
     private bool $rowAppearsBeforeFailure = false;
@@ -128,6 +134,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->awsCalls                       = [];
         $this->failRowWrite                   = false;
         $this->failRowDelete                  = false;
+        $this->rotateDuringRowDelete          = false;
+        $this->rotateBeforeNextRevisionRead   = false;
         $this->rowAppearsBeforeFailure        = false;
         $this->versions                       = [];
         $this->concurrentWriterReplacesSecret = null;
@@ -440,6 +448,43 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         // #539: the value this call destroyed is put back with a create, which
         // waits out AWS's asynchronous deletion, never with a write.
         self::assertSame(['destroy:api_key', 'create:api_key'], $this->callsAfterLastStore('api_key'));
+    }
+
+    #[Test]
+    public function aDeleteWhoseRowFailsAfterARotationDoesNotRestoreTheOldValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+
+        $this->rotateDuringRowDelete = true;
+
+        try {
+            $adapter->delete('api_key');
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected: the row delete failed.
+        }
+
+        self::assertSame(['destroy:api_key'], $this->callsAfterLastStore('api_key'), 'the value read before the rotation is not put back');
+    }
+
+    #[Test]
+    public function aDeleteOvertakenByARotationIsRefusedBeforeAwsIsTouched(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+
+        $this->rotateBeforeNextRevisionRead = true;
+
+        try {
+            $adapter->delete('api_key');
+            self::fail('The overtaken delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayHasKey('api_key', $this->aws, 'nothing was destroyed');
+        self::assertNotContains('destroy:api_key', $this->callsAfterLastStore('api_key'), 'nothing was destroyed');
     }
 
     /**
@@ -1537,6 +1582,13 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         );
     }
 
+    private function rotateBehindTheAdaptersBack(string $identifier): void
+    {
+        $row                     = $this->rows[$identifier];
+        $this->rows[$identifier] = $row->withRevision($row->getRevision() + 1);
+        $this->aws[$identifier]  = ['rotated' => true];
+    }
+
     private function repositoryInTransaction(bool $active): SecretRepository
     {
         $connection = $this->createMock(Connection::class);
@@ -1616,6 +1668,12 @@ final class AwsSecretsManagerAdapterTest extends TestCase
             return $saved;
         });
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            if ($this->rotateDuringRowDelete) {
+                $this->rotateBehindTheAdaptersBack($secret->getIdentifier());
+
+                throw new SimulatedFailureException('row delete failed', 4778462883);
+            }
+
             if ($this->failRowDelete) {
                 throw new SimulatedFailureException('row delete failed', 4778462883);
             }
@@ -1624,6 +1682,15 @@ final class AwsSecretsManagerAdapterTest extends TestCase
             unset($this->rows[$secret->getIdentifier()]);
         });
         $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
+            if ($this->rotateBeforeNextRevisionRead) {
+                $this->rotateBeforeNextRevisionRead = false;
+                foreach ($this->rows as $identifier => $row) {
+                    if ($row->getUid() === $uid) {
+                        $this->rotateBehindTheAdaptersBack($identifier);
+                    }
+                }
+            }
+
             foreach ($this->rows as $row) {
                 if ($row->getUid() === $uid) {
                     return $row->getRevision();
