@@ -41,6 +41,10 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
     private const REFERENCE = 'eu-central-1:typo3/registry_first';
 
+    private const AWS_REFUSAL_REACHES_CALLER = 'AWS refusal must reach the caller.';
+
+    private const TAKEN_IDENTIFIER_REJECTED = 'The registry must reject the taken identifier.';
+
     protected ?string $backendUserFixture = __DIR__ . '/../../Service/Fixtures/be_users.csv';
 
     private SecretRepository $registry;
@@ -107,7 +111,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->store($this->replacement($existing->getUid()));
-            self::fail('AWS refusal must reach the caller.');
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
         } catch (SimulatedFailureException) {
             $this->assertRegistryState('old', [1], [2]);
             self::assertNull($this->journal->take('aws', self::NAME));
@@ -204,7 +208,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->create($this->replacement(null));
-            self::fail('The registry must reject the taken identifier.');
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
         } catch (SecretAlreadyExistsException) {
             $this->assertRegistryState('old', [1], [2]);
             self::assertNull($this->journal->take('aws', self::NAME));
@@ -228,7 +232,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->create($this->replacement(null));
-            self::fail('The registry must reject the taken identifier.');
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
         } catch (SecretAlreadyExistsException) {
             $connection->rollBack();
             $this->assertRegistryState('old', [1], [2]);
@@ -247,7 +251,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->create($this->replacement(null));
-            self::fail('AWS refusal must reach the caller.');
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
         } catch (SimulatedFailureException) {
             self::assertNull($this->registry->findByIdentifierIncludingDisabled(self::NAME));
             self::assertNull($this->journal->take('aws', self::NAME));
@@ -316,7 +320,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->create($this->replacement(null));
-            self::fail('AWS refusal must reach the caller.');
+            self::fail(self::AWS_REFUSAL_REACHES_CALLER);
         } catch (SimulatedFailureException) {
             $connection->commit();
         } finally {
@@ -348,7 +352,7 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
 
         try {
             $this->adapter->create($this->replacement(null));
-            self::fail('The registry must reject the taken identifier.');
+            self::fail(self::TAKEN_IDENTIFIER_REJECTED);
         } catch (SecretAlreadyExistsException) {
             self::assertSame(1, $this->rowCount('tx_nrvault_secret', 'identifier', self::NAME));
             $connection->commit();
