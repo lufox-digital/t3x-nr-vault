@@ -79,7 +79,10 @@ envelope to Vault.
     rows means one did: the submitted secret value is neither rotated nor
     stored, DataHandler's change is audited as a metadata update that names the
     conflict (when that audit write fails, the columns and relation rows are
-    put back from the snapshots taken before the edit, as for any form edit) and
+    put back from the snapshots taken before the edit only while the row still
+    carries the revision the hook set, with one conditional UPDATE; after a later
+    write the snapshots would overwrite it, so nothing is restored and the
+    failure is logged as not revertible, manual reconciliation required) and
     shown to the editor, and the revision is advanced anyway, so
     a store that read the row earlier is refused. The advance is relative, so
     two writers never leave the row at the same revision. It runs also when

@@ -264,6 +264,15 @@ final class SecretTcaHook
     private array $expectedRevisions = [];
 
     /**
+     * Revision a conflicting edit left behind after the hook advanced it
+     * (uid => revision). A restore of the edit's snapshots is allowed only
+     * while the row still carries it.
+     *
+     * @var array<string, int>
+     */
+    private array $conflictRevisions = [];
+
+    /**
      * UIDs whose record creation was rolled back — because the creation audit
      * write failed, or because the submitted secret value was refused —
      * awaiting the MM purge in processDatamap_afterAllOperations().
@@ -874,6 +883,10 @@ final class SecretTcaHook
                     [$uid],
                     [Connection::PARAM_INT],
                 );
+                $set = $connection->fetchOne('SELECT revision FROM ' . self::TABLE . ' WHERE uid = ?', [$uid], [Connection::PARAM_INT]);
+                if (is_int($set) || (is_string($set) && ctype_digit($set))) {
+                    $this->conflictRevisions[$originalId] = (int) $set;
+                }
             }
         } catch (Throwable $e) {
             $this->logRevisionFailure($dataHandler, $uid, 'could not be advanced', $e);
@@ -915,6 +928,9 @@ final class SecretTcaHook
 
         // The snapshots stay until the audit write has succeeded or the
         // compensation has run; both happen inside this call.
+        // The snapshots predate the competing write, so they are put back
+        // only while the row still carries the revision this hook just set;
+        // without a known revision nothing is restored.
         $this->auditMetadataUpdateOrCompensate(
             $identifier,
             $uid,
@@ -923,8 +939,9 @@ final class SecretTcaHook
             $originalMmRelations,
             $dataHandler,
             $reason,
+            $this->conflictRevisions[$originalId] ?? 0,
         );
-        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId]);
+        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId], $this->conflictRevisions[$originalId]);
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(
@@ -1144,6 +1161,7 @@ final class SecretTcaHook
         array $originalMmRelations,
         DataHandler $dataHandler,
         string $note = '',
+        ?int $onlyAtRevision = null,
     ): void {
         try {
             $this->auditService->log(
@@ -1155,9 +1173,28 @@ final class SecretTcaHook
                 . ($note === '' ? '' : '; ' . $note),
             );
         } catch (Throwable $e) {
-            $reverted = $originalMetadata !== null
-                && $originalMetadata !== []
-                && $this->revertRow($uid, $originalMetadata);
+            if ($onlyAtRevision !== null && !$this->revertRowAtRevision($uid, $originalMetadata, $onlyAtRevision)) {
+                // A later writer got in: the snapshots would overwrite its
+                // change, so neither the row nor the relations are touched.
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log(
+                    self::TABLE,
+                    $uid,
+                    2,
+                    null,
+                    1,
+                    'Vault audit logging failed for ' . $identifier . ': ' . $e->getMessage()
+                    . ' — not revertible: manual reconciliation required (the record was changed after this edit).',
+                );
+
+                return;
+            }
+
+            $reverted = $onlyAtRevision !== null
+                ? true
+                : ($originalMetadata !== null
+                    && $originalMetadata !== []
+                    && $this->revertRow($uid, $originalMetadata));
 
             // Restore the relation rows even when the row revert failed, so
             // the effective ACL stops granting the unaudited widening either
@@ -1372,6 +1409,26 @@ final class SecretTcaHook
             $connection->update(self::TABLE, $originalValues, ['uid' => $uid]);
 
             return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Write the captured column values back only while the row still carries
+     * $revision; one affected row means no later writer got in.
+     *
+     * @param array<string, mixed>|null $originalValues
+     */
+    private function revertRowAtRevision(int $uid, ?array $originalValues, int $revision): bool
+    {
+        if ($uid <= 0 || $revision <= 0 || $originalValues === null || $originalValues === [] || !$this->connectionPool instanceof ConnectionPool) {
+            return false;
+        }
+
+        try {
+            return $this->connectionPool->getConnectionForTable(self::TABLE)
+                ->update(self::TABLE, $originalValues, ['uid' => $uid, 'revision' => $revision]) === 1;
         } catch (Throwable) {
             return false;
         }

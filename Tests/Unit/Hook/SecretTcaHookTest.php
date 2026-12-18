@@ -1433,12 +1433,13 @@ final class SecretTcaHookTest extends TestCase
         ]));
         $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
         $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]]]);
+        $this->setPrivate($hook, 'conflictRevisions', ['5' => 8]);
 
         $messages = [];
         $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
 
         self::assertSame([
-            ['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5]],
+            ['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5, 'revision' => 8]],
             ['transactional'],
             ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
             ['insert', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
@@ -1447,6 +1448,69 @@ final class SecretTcaHookTest extends TestCase
         self::assertStringContainsString('changed by another process', implode(' | ', $messages));
         self::assertSame([], $this->readPrivate($hook, 'originalMetadata'), 'released after the compensation');
         self::assertSame([], $this->readPrivate($hook, 'originalMmRelations'));
+    }
+
+    #[Test]
+    public function aConflictWhoseAuditEntryFailsAfterALaterWriterRestoresNothingAndSaysSo(): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $calls      = [];
+        $connection = $this->createMock(Connection::class);
+        $connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$calls): int {
+                $calls[] = ['update', $table, $data, $identifier];
+
+                return 0;
+            },
+        );
+        $connection->expects(self::never())->method('delete');
+        $connection->expects(self::never())->method('insert');
+        $hook = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
+        $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
+        $this->setPrivate($hook, 'originalMmRelations', ['5' => [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]]]);
+        $this->setPrivate($hook, 'conflictRevisions', ['5' => 8]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5, 'revision' => 8]]], $calls, 'one conditional attempt, nothing else');
+        $text = implode(' | ', $messages);
+        self::assertStringContainsString('not revertible: manual reconciliation required', $text);
+        self::assertStringContainsString(self::SECRET_IDENTIFIER, $text);
+        self::assertStringNotContainsString('was reverted', $text);
+        self::assertSame([], $this->readPrivate($hook, 'originalMetadata'));
+    }
+
+    #[Test]
+    public function aLostRevisionCheckRemembersTheRevisionTheHookLeftBehind(): void
+    {
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, affected: [0, 1])));
+        $this->setPrivate($hook, 'expectedRevisions', ['5' => 7]);
+
+        $messages = [];
+        $ok       = $this->invokePrivate($hook, 'advanceRevisionFromExpected', ['5', 5, $this->capturingDataHandler($messages)]);
+
+        self::assertFalse($ok);
+        self::assertSame(['5' => 7], $this->readPrivate($hook, 'conflictRevisions'), 'the revision read back after the unconditional advance');
+    }
+
+    #[Test]
+    public function aConflictWhoseAuditEntryFailsWithoutAKnownRevisionRestoresNothing(): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $writes     = [];
+        $connection = $this->recordingConnection($writes);
+        $hook       = $this->hookWith($this->poolWith([self::TABLE => $connection, self::READ_GROUPS_MM => $connection]));
+        $this->setPrivate($hook, 'originalMetadata', ['5' => ['allowed_groups' => 1]]);
+
+        $messages = [];
+        $this->invokePrivate($hook, 'refuseConflictingEdit', [self::SECRET_IDENTIFIER, 5, ['allowed_groups' => 2], '5', $this->capturingDataHandler($messages)]);
+
+        self::assertSame([], $writes);
+        self::assertStringContainsString('manual reconciliation required', implode(' | ', $messages));
     }
 
     #[Test]
@@ -2326,7 +2390,7 @@ final class SecretTcaHookTest extends TestCase
         $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
 
         self::assertSame(
-            ['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5'],
+            ['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5', 'fetch:SELECT revision FROM tx_nrvault_secret WHERE uid = ?:5'],
             array_slice($calls, 1),
             'the revision is advanced all the same, so an older reader is refused',
         );
