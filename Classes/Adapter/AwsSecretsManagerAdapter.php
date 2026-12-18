@@ -374,7 +374,19 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         if ($entry !== null) {
             $this->undoAuditWrite($identifier, $entry);
         } else {
-            $previous = $this->readOwned($identifier);
+            try {
+                $previous = $this->readOwned($identifier);
+            } catch (AwsSecretsManagerException $e) {
+                // A value that is not a JSON object was not written by
+                // nr-vault, and delete() kept it: put back only the row,
+                // as when delete() cannot be audited.
+                if ($e->getCode() !== 1794500008) {
+                    throw $e;
+                }
+
+                return $this->registry->store($secret, $persistGroupRelations);
+            }
+
             $this->store->destroy($identifier);
         }
 
