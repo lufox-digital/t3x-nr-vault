@@ -80,7 +80,9 @@ envelope to Vault.
     stored, DataHandler's change is audited as a metadata update that names the
     conflict (when that audit write fails, the columns and relation rows are
     put back from the snapshots taken before the edit only while the row still
-    carries the revision the hook set, with one conditional UPDATE; after a later
+    carries the revision the hook set (read c, then one UPDATE to c + 1 matching c,
+    at most three tries; a revision the hook did not set itself is never
+    recorded), with one conditional UPDATE; after a later
     write the snapshots would overwrite it, so nothing is restored and the
     failure is logged as not revertible, manual reconciliation required) and
     shown to the editor, and the revision is advanced anyway, so

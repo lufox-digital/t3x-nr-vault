@@ -878,15 +878,7 @@ final class SecretTcaHook
             );
 
             if ($affected === 0) {
-                $connection->executeStatement(
-                    'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
-                    [$uid],
-                    [Connection::PARAM_INT],
-                );
-                $set = $connection->fetchOne('SELECT revision FROM ' . self::TABLE . ' WHERE uid = ?', [$uid], [Connection::PARAM_INT]);
-                if (is_int($set) || (is_string($set) && ctype_digit($set))) {
-                    $this->conflictRevisions[$originalId] = (int) $set;
-                }
+                $this->advanceAfterConflict($connection, $originalId, $uid);
             }
         } catch (Throwable $e) {
             $this->logRevisionFailure($dataHandler, $uid, 'could not be advanced', $e);
@@ -895,6 +887,44 @@ final class SecretTcaHook
         }
 
         return $affected !== 0;
+    }
+
+    /**
+     * Advance the revision of a conflicted row to one this hook sets itself:
+     * read c, then UPDATE ... SET revision = c + 1 WHERE revision = c, and
+     * record c + 1 only when exactly one row was affected, so a third writer
+     * between the read and the UPDATE is never mistaken for this hook's
+     * write. After three misses nothing is recorded (a later restore then
+     * refuses) and the revision is advanced unconditionally, so that stale
+     * writers are refused all the same.
+     */
+    private function advanceAfterConflict(Connection $connection, string $originalId, int $uid): void
+    {
+        for ($attempt = 0; $attempt < 3; ++$attempt) {
+            $current = $connection->fetchOne('SELECT revision FROM ' . self::TABLE . ' WHERE uid = ?', [$uid], [Connection::PARAM_INT]);
+            if (!is_int($current) && (!is_string($current) || !ctype_digit($current))) {
+                break;
+            }
+
+            $current = (int) $current;
+            $landed  = $connection->executeStatement(
+                'UPDATE ' . self::TABLE . ' SET revision = ? WHERE uid = ? AND revision = ?',
+                [$current + 1, $uid, $current],
+                [Connection::PARAM_INT, Connection::PARAM_INT, Connection::PARAM_INT],
+            );
+
+            if ($landed === 1) {
+                $this->conflictRevisions[$originalId] = $current + 1;
+
+                return;
+            }
+        }
+
+        $connection->executeStatement(
+            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
+            [$uid],
+            [Connection::PARAM_INT],
+        );
     }
 
     /**

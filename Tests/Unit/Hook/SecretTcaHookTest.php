@@ -1493,7 +1493,37 @@ final class SecretTcaHookTest extends TestCase
         $ok       = $this->invokePrivate($hook, 'advanceRevisionFromExpected', ['5', 5, $this->capturingDataHandler($messages)]);
 
         self::assertFalse($ok);
-        self::assertSame(['5' => 7], $this->readPrivate($hook, 'conflictRevisions'), 'the revision read back after the unconditional advance');
+        self::assertSame(['5' => 8], $this->readPrivate($hook, 'conflictRevisions'), 'the revision this hook set: the one it read plus one');
+    }
+
+    #[Test]
+    public function aWriterBetweenTheReadAndTheAdvanceIsRetriedAndNeverRecorded(): void
+    {
+        // CAS lost; first conditional advance hit a third writer; second landed.
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, affected: [0, 0, 1])));
+        $this->setPrivate($hook, 'expectedRevisions', ['5' => 7]);
+
+        $messages = [];
+        self::assertFalse($this->invokePrivate($hook, 'advanceRevisionFromExpected', ['5', 5, $this->capturingDataHandler($messages)]));
+
+        self::assertCount(2, array_filter($calls, static fn (string $c): bool => str_starts_with($c, 'execute:UPDATE tx_nrvault_secret SET revision = ? ')), 'one miss, then the landed one');
+        self::assertSame(['5' => 8], $this->readPrivate($hook, 'conflictRevisions'));
+    }
+
+    #[Test]
+    public function aRevisionThatNeverLandsIsNotRecordedAndTheRevisionIsAdvancedAnyway(): void
+    {
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, affected: [0, 0, 0, 0])));
+        $this->setPrivate($hook, 'expectedRevisions', ['5' => 7]);
+
+        $messages = [];
+        self::assertFalse($this->invokePrivate($hook, 'advanceRevisionFromExpected', ['5', 5, $this->capturingDataHandler($messages)]));
+
+        self::assertSame([], $this->readPrivate($hook, 'conflictRevisions'), 'a revision this hook did not set is never recorded');
+        self::assertCount(3, array_filter($calls, static fn (string $c): bool => str_starts_with($c, 'execute:UPDATE tx_nrvault_secret SET revision = ? ')), 'at most three attempts');
+        self::assertSame('execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5', end($calls), 'stale writers are refused all the same');
     }
 
     #[Test]
@@ -2390,7 +2420,7 @@ final class SecretTcaHookTest extends TestCase
         $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
 
         self::assertSame(
-            ['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5', 'fetch:SELECT revision FROM tx_nrvault_secret WHERE uid = ?:5'],
+            ['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7', 'fetch:SELECT revision FROM tx_nrvault_secret WHERE uid = ?:5', 'execute:UPDATE tx_nrvault_secret SET revision = ? WHERE uid = ? AND revision = ?:8,5,7'],
             array_slice($calls, 1),
             'the revision is advanced all the same, so an older reader is refused',
         );
