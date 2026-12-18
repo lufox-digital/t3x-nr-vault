@@ -23,6 +23,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
+use ReflectionClass;
 use RuntimeException;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Expression\ExpressionBuilder;
@@ -123,6 +124,36 @@ final class RecordDeleteCleanupTest extends TestCase
         $states[] = $this->subject->isCommandInProgress($this->dataHandler);
 
         self::assertSame([false, true, false, true, false, false], $states);
+    }
+
+    /**
+     * A command that threw leaves its count and candidates behind. Once its
+     * DataHandler is gone, a new DataHandler that PHP gives the same object id
+     * must start with neither.
+     */
+    #[Test]
+    public function aNewDataHandlerInheritsNothingFromADroppedOneWithTheSameObjectId(): void
+    {
+        $this->counts = [0, 0];
+        $this->vaultService->expects(self::never())->method('delete');
+        $factory = new ReflectionClass(DataHandler::class);
+
+        $dropped = $factory->newInstanceWithoutConstructor();
+        $this->subject->beginCommand($dropped);
+        $this->subject->collect($dropped, self::TABLE, 42, 'api_key', self::EXISTING_UUID, false);
+        $droppedId = spl_object_id($dropped);
+        unset($dropped);
+        gc_collect_cycles();
+
+        $kept = [];
+        do {
+            $reused = $factory->newInstanceWithoutConstructor();
+            $kept[] = $reused;
+        } while (spl_object_id($reused) !== $droppedId && count($kept) < 10000);
+
+        self::assertSame($droppedId, spl_object_id($reused), 'PHP did not reuse the object id; the test cannot run.');
+        self::assertFalse($this->subject->isCommandInProgress($reused));
+        $this->subject->settle($reused);
     }
 
     #[Test]

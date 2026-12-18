@@ -14,8 +14,7 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Throwable;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
-
-use function spl_object_id;
+use WeakMap;
 
 /**
  * Deletes the vault secrets of a deleted record once core has deleted it.
@@ -34,17 +33,25 @@ use function spl_object_id;
  */
 final class RecordDeleteCleanup
 {
-    /** @var array<int, array<string, array<int, list<array{field: string, identifier: string, embedded: bool}>>>> spl_object_id() of the DataHandler => table => record uid => secrets */
-    private array $candidates = [];
+    /**
+     * Keyed by the DataHandler itself, so the state ends with it: a command
+     * that threw leaves nothing a later DataHandler could inherit.
+     *
+     * @var WeakMap<DataHandler, array<string, array<int, list<array{field: string, identifier: string, embedded: bool}>>>> table => record uid => secrets
+     */
+    private WeakMap $candidates;
 
-    /** @var array<int, int> spl_object_id() of the DataHandler => commands begun and not yet ended */
-    private array $commandsInProgress = [];
+    /** @var WeakMap<DataHandler, int> commands begun and not yet ended */
+    private WeakMap $commandsInProgress;
 
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
         private readonly TranslationSharedSecretResolver $translationSharedSecretResolver,
         private readonly VaultFailureReporter $failureReporter,
-    ) {}
+    ) {
+        $this->candidates         = new WeakMap();
+        $this->commandsInProgress = new WeakMap();
+    }
 
     /**
      * Mark a command of the DataHandler's command map as begun; called from
@@ -52,8 +59,7 @@ final class RecordDeleteCleanup
      */
     public function beginCommand(DataHandler $dataHandler): void
     {
-        $handlerId                            = spl_object_id($dataHandler);
-        $this->commandsInProgress[$handlerId] = ($this->commandsInProgress[$handlerId] ?? 0) + 1;
+        $this->commandsInProgress[$dataHandler] = ($this->commandsInProgress[$dataHandler] ?? 0) + 1;
     }
 
     /**
@@ -61,12 +67,11 @@ final class RecordDeleteCleanup
      */
     public function endCommand(DataHandler $dataHandler): void
     {
-        $handlerId = spl_object_id($dataHandler);
-        $remaining = ($this->commandsInProgress[$handlerId] ?? 0) - 1;
+        $remaining = ($this->commandsInProgress[$dataHandler] ?? 0) - 1;
         if ($remaining > 0) {
-            $this->commandsInProgress[$handlerId] = $remaining;
+            $this->commandsInProgress[$dataHandler] = $remaining;
         } else {
-            unset($this->commandsInProgress[$handlerId]);
+            unset($this->commandsInProgress[$dataHandler]);
         }
     }
 
@@ -76,7 +81,7 @@ final class RecordDeleteCleanup
      */
     public function isCommandInProgress(DataHandler $dataHandler): bool
     {
-        return isset($this->commandsInProgress[spl_object_id($dataHandler)]);
+        return isset($this->commandsInProgress[$dataHandler]);
     }
 
     /**
@@ -96,11 +101,13 @@ final class RecordDeleteCleanup
         string $identifier,
         bool $embedded,
     ): void {
-        $this->candidates[spl_object_id($dataHandler)][$table][$uid][] = [
+        $candidates                 = $this->candidates[$dataHandler] ?? [];
+        $candidates[$table][$uid][] = [
             'field'      => $fieldName,
             'identifier' => $identifier,
             'embedded'   => $embedded,
         ];
+        $this->candidates[$dataHandler] = $candidates;
     }
 
     /**
@@ -109,7 +116,7 @@ final class RecordDeleteCleanup
      */
     public function reset(DataHandler $dataHandler): void
     {
-        unset($this->candidates[spl_object_id($dataHandler)], $this->commandsInProgress[spl_object_id($dataHandler)]);
+        unset($this->candidates[$dataHandler], $this->commandsInProgress[$dataHandler]);
     }
 
     /**
@@ -121,9 +128,8 @@ final class RecordDeleteCleanup
      */
     public function settle(DataHandler $dataHandler): void
     {
-        $handlerId  = spl_object_id($dataHandler);
-        $candidates = $this->candidates[$handlerId] ?? [];
-        unset($this->candidates[$handlerId]);
+        $candidates = $this->candidates[$dataHandler] ?? [];
+        unset($this->candidates[$dataHandler]);
 
         foreach ($candidates as $table => $records) {
             foreach ($records as $uid => $secrets) {
