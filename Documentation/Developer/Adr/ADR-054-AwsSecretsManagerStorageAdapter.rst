@@ -82,6 +82,9 @@ Same as ADR-053
     earlier is refused without writing over the winner; a write landing between
     that comparison and the AWS write is not detected. A write that only
     restores a row without a value compares first, before the secret is touched.
+    A backend form edit of the registry row is checked afterwards, not
+    prevented: DataHandler's ``UPDATE`` matches on the uid only, so the hook
+    can only detect an overlapping write and audit it (see ADR-053).
     A failed first
     insert removes the AWS secret it just created, unless a row for the
     identifier exists by now. A failed row update moves ``AWSCURRENT`` back to

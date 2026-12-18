@@ -1059,6 +1059,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // moments later, leaving a row that claims no groups and grants
             // some. A caller that submitted `groups` states the tiers itself
             // and keeps ownership of them.
+            $revisionSent = $secretEntity->getRevision();
             $secretEntity = $createOnly
                 ? $this->createInAdapter($secretEntity)
                 : $this->adapter->store(
@@ -1069,7 +1070,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // What the compensation below restores at: the revision this write
             // produced, as the adapter returned it. Never a fresh read of the row,
             // which would accept a concurrent writer's revision.
-            $revisionAfterStore = $existing instanceof Secret ? $secretEntity->getRevision() : 0;
+            $revisionAfterStore = $existing instanceof Secret ? $this->revisionProduced($revisionSent, $secretEntity) : 0;
 
             // The stock local path is transactional. Compensation below is
             // retained only for legacy constructions and custom backends.
@@ -1227,9 +1228,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // Store; capture the returned instance: an UPDATE returns the
             // entity at the revision it wrote, which the compensation below
             // and the rotated event need.
-            $secret = $this->adapter->store($secret);
+            $revisionSent = $secret->getRevision();
+            $secret       = $this->adapter->store($secret);
 
-            $revisionAfterRotation = $secret->getRevision();
+            $revisionAfterRotation = $this->revisionProduced($revisionSent, $secret);
 
             // The coordinated stock path rolls back its transaction on failure.
             // Legacy/custom constructions retain their compensating recovery.
@@ -1396,6 +1398,15 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
      * rotate()) is repeated once in a new mutation, with a fresh read, when
      * another write changed the row in between. A second loss is thrown.
      */
+    /**
+     * The revision a store left the row at. An adapter that does not report it
+     * returns the entity it was given: the contract is then one step.
+     */
+    private function revisionProduced(int $revisionSent, Secret $returned): int
+    {
+        return $returned->getRevision() === $revisionSent ? $revisionSent + 1 : $returned->getRevision();
+    }
+
     /**
      * @param callable():void $write
      */

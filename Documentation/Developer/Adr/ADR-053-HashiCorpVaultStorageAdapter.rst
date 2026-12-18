@@ -70,23 +70,28 @@ envelope to Vault.
     update checks the row's ``revision`` column (#576): the row is updated only
     if it still has the revision the writer read. A store, rotation, disable,
     metadata change and delete through :php:`VaultService` advance it, and so
-    does a backend form edit (DataHandler, :php:`SecretTcaHook`): the hook opens
-    a transaction and runs ``UPDATE ... SET revision = revision + 1`` before
-    DataHandler writes, which locks the row; DataHandler's own ``UPDATE`` runs
-    in that transaction and the hook commits it as soon as the next hook call
-    of any record or table arrives, at the latest in
-    ``processDatamap_afterDatabaseOperations()`` of the same record; a
-    transaction the caller owns is not nested, and a failed commit skips the
-    rotation and the audit entry of that save. DataHandler cannot put the
-    revision into the ``WHERE`` clause of its own ``UPDATE``, which is why the
-    row is locked instead. A store that
-    commits in between waits for the lock or finds the revision moved, and the
-    advance is relative, so two writers never leave the row at the same
-    revision. It runs also when only the group relations changed; DataHandler
-    writes those relation rows later, outside the transaction, and an edit of
-    only them does not write an audit entry. The blocking on MariaDB and
-    PostgreSQL is inferred from their row locks and not measured; SQLite is
-    covered by a functional test. Three writes do not advance it and are known
+    does a backend form edit (DataHandler, :php:`SecretTcaHook`): the hook
+    reads the revision before DataHandler writes and, after DataHandler's own
+    ``UPDATE``, runs ``UPDATE ... SET revision = revision + 1 WHERE uid = ? AND
+    revision = <read>`` in
+    ``processDatamap_afterDatabaseOperations()``. One affected row means no
+    other writer got in between, and the save goes on as before. Zero affected
+    rows means one did: the submitted secret value is neither rotated nor
+    stored, the conflict is written to the audit log (naming the columns the
+    edit wrote) and shown to the editor, and the revision is advanced anyway, so
+    a store that read the row earlier is refused. The advance is relative, so
+    two writers never leave the row at the same revision. It runs also when
+    only the group relations changed; DataHandler writes the relation rows of
+    an existing record while it checks the values, so they stand in a conflict
+    too and are named in its audit entry. An edit of only the group relations
+    is otherwise not audited. **Known limit:** the hook detects the overlap
+    afterwards and cannot prevent it. DataHandler's ``UPDATE`` matches on the
+    uid only (``Connection::update()`` takes no further condition), so for the
+    columns of the form it can overwrite a concurrent change that falls between
+    the read and the ``UPDATE``. A transaction that held the row lock across
+    DataHandler's code was tried and dropped: it would stay open across other
+    hooks and records. A failed read or advance of the revision is logged and
+    does not stop the save. Three writes do not advance it and are known
     exceptions: the revert of a failed form edit (:php:`SecretTcaHook` restoring
     the previous columns), the read counter, and the demo seed command. A store
     that was overtaken by another store, rotation, disable
@@ -96,7 +101,8 @@ envelope to Vault.
     write once; a second refusal is thrown to the caller. A compensation restores
     the row at the revision the write returned, never at a fresh read of the
     row, which would accept a concurrent writer's revision. A delete returns
-    nothing; its compensation assumes one step. Without a transaction
+    nothing; its compensation assumes one step, and so does the compensation of
+    a store or rotation whose adapter returns the entity it was given. Without a transaction
     this adapter controls (a custom repository, split connections, a transaction
     the caller owns), Vault is written first and taken back when the row write
     fails or is refused. The revision is compared again immediately before that

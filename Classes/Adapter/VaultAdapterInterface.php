@@ -24,8 +24,10 @@ use Netresearch\NrVault\Domain\Model\Secret;
  * the row has another revision. {@see delete()} and {@see setHidden()} advance
  * it by one without comparing. The compensation of a failed audit entry restores
  * a row at the revision {@see store()} returned; {@see delete()} returns nothing,
- * so for it the service assumes one step. An adapter or repository that cannot
- * report the revision of its own write must advance by exactly one.
+ * so for it the service assumes one step. An adapter that cannot report the
+ * revision of its own write may return the entity it was given: when the
+ * returned revision equals the revision handed in, the service takes it that
+ * the write advanced by exactly one, and the adapter must then do so.
  */
 #[ExtensionPoint]
 interface VaultAdapterInterface

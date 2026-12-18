@@ -186,6 +186,55 @@ final class VaultServiceOvertakenWriteTest extends TestCase
         self::assertSame([4, 9], $stored, 'the compensation expects the revision the write returned');
     }
 
+    #[Test]
+    public function aStoreThroughAnAdapterThatReturnsItsInputRestoresAtTheRevisionPlusOne(): void
+    {
+        $adapter = $this->adapter($this->existing());
+        $stored  = [];
+        $adapter->expects(self::exactly(2))->method('store')->willReturnCallback(
+            static function (Secret $secret) use (&$stored): Secret {
+                $stored[] = $secret->getRevision();
+
+                // An adapter that cannot report the revision of its write.
+                return $secret;
+            },
+        );
+        $this->audit->method('log')->willThrowException(new AuditWriteException('audit down', 1747825331));
+
+        try {
+            $this->service($adapter)->store('key', 'plaintext');
+            self::fail('The audit failure must reach the caller');
+        } catch (AuditWriteException) {
+            // expected
+        }
+
+        self::assertSame([4, 5], $stored, 'the row is taken to be one step on, not still at the revision handed in');
+    }
+
+    #[Test]
+    public function aRotationThroughAnAdapterThatReturnsItsInputRestoresAtTheRevisionPlusOne(): void
+    {
+        $adapter = $this->adapter($this->existing());
+        $stored  = [];
+        $adapter->expects(self::exactly(2))->method('store')->willReturnCallback(
+            static function (Secret $secret) use (&$stored): Secret {
+                $stored[] = $secret->getRevision();
+
+                return $secret;
+            },
+        );
+        $this->audit->method('log')->willThrowException(new AuditWriteException('audit down', 1747825331));
+
+        try {
+            $this->service($adapter)->rotate('key', 'plaintext');
+            self::fail('The audit failure must reach the caller');
+        } catch (AuditWriteException) {
+            // expected
+        }
+
+        self::assertSame([4, 5], $stored);
+    }
+
     private function adapter(?Secret $existing = null): VaultAdapterInterface&MockObject
     {
         $adapter = $this->createMock(VaultAdapterInterface::class);

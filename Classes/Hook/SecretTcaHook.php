@@ -246,7 +246,7 @@ final class SecretTcaHook
      * Record ids of an UPDATE whose submitted privileged group list differs
      * from the stored one. DataHandler stores only a count in the row column,
      * so such a save can leave the field array empty although the record
-     * changed; processDatamap_postProcessFieldArray() still advances the
+     * changed; processDatamap_postProcessFieldArray() still reads the
      * revision for it. Consumed in the same hook, and in
      * afterDatabaseOperations() should that one not be reached.
      *
@@ -255,12 +255,13 @@ final class SecretTcaHook
     private array $groupsChanged = [];
 
     /**
-     * The connection of the transaction that holds a record's revision
-     * advance until DataHandler's UPDATE has run, by record id.
+     * The revision a record had when DataHandler was about to write its UPDATE,
+     * by record id. afterDatabaseOperations() advances the revision only if the
+     * row still has it, which tells whether another writer got in between.
      *
-     * @var array<string, Connection>
+     * @var array<string, int>
      */
-    private array $revisionTransactions = [];
+    private array $expectedRevisions = [];
 
     /**
      * UIDs whose record creation was rolled back — because the creation audit
@@ -309,8 +310,6 @@ final class SecretTcaHook
         string|int $id,
         DataHandler $dataHandler,
     ): void {
-        $this->settleRevisionTransactions($dataHandler);
-
         if ($table !== self::TABLE || $fieldArray === null) {
             return;
         }
@@ -481,31 +480,20 @@ final class SecretTcaHook
 
     /**
      * Called after DataHandler has reduced the field array of an UPDATE to the
-     * columns that changed, and before it writes them. Opens a transaction and
-     * advances the revision with `revision = revision + 1`, which also takes
-     * the row lock (a write lock on SQLite); DataHandler's own UPDATE follows in
-     * that transaction and afterDatabaseOperations() commits it. A store that
-     * read the row earlier then finds the revision moved, and one that tries to
-     * write meanwhile waits for the commit and finds it moved. The increment is
-     * relative, so a store that committed first cannot make it land on a
-     * revision another reader already saw (#576).
+     * columns that changed, and before it writes them. Remembers the revision
+     * the row has now; afterDatabaseOperations() advances it from there once
+     * DataHandler's UPDATE has run, and finds out that way whether another
+     * writer got in between (#576).
      *
-     * The transaction is short: any other hook call, of another record or
-     * table, commits it first (settleRevisionTransactions()), because
-     * DataHandler's UPDATE for this record has run by then. A transaction the
-     * caller already owns is not nested; the advance joins it. DataHandler
-     * offers no way to put the revision into the WHERE clause of its own
-     * UPDATE (Connection::update() takes the uid only), which is why the row is
-     * locked instead.
+     * This is a check afterwards, not a protection: DataHandler's UPDATE
+     * matches on the uid only (Connection::update() takes no further
+     * condition), so it can overwrite the columns of a concurrent write. A
+     * transaction held open across DataHandler's code was tried and dropped, as
+     * it would also hold the row lock across other hooks and records.
      *
-     * It runs also when only the group relations changed and the field array
-     * is empty. DataHandler writes those relation rows after all records
-     * (dbAnalysisStoreExec()), outside the transaction.
-     *
-     * A failure to open the transaction or advance the revision is logged and
-     * does not stop the save: the form edit goes through without the
-     * protection, and the parked secret is still consumed by
-     * afterDatabaseOperations().
+     * Runs also when only the group relations changed and the field array is
+     * empty. A failure to read the revision is logged and does not stop the
+     * save: the form edit goes through without the check.
      *
      * @param array<string, mixed>|null $fieldArray
      */
@@ -516,11 +504,6 @@ final class SecretTcaHook
         ?array &$fieldArray,
         DataHandler $dataHandler,
     ): void {
-        // Another record's hook has come: a transaction still open for an earlier
-        // record has seen its UPDATE, so it ends here and holds nothing across
-        // the writes of this one.
-        $this->settleRevisionTransactions($dataHandler);
-
         if ($table !== self::TABLE || $status !== 'update' || $fieldArray === null) {
             return;
         }
@@ -533,37 +516,19 @@ final class SecretTcaHook
         }
 
         try {
-            $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
-            // A transaction the caller owns is never nested: the advance joins it
-            // and its lock lasts until the caller ends it.
-            $opened = $connection->getTransactionNestingLevel() === 0;
-            if ($opened) {
-                $connection->beginTransaction();
-            }
-        } catch (Throwable $e) {
-            $this->logRevisionFailure($dataHandler, (int) $id, 'could not be opened', $e);
-
-            return;
-        }
-
-        try {
-            $connection->executeStatement(
-                'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
+            $revision = $this->connectionPool->getConnectionForTable(self::TABLE)->fetchOne(
+                'SELECT revision FROM ' . self::TABLE . ' WHERE uid = ?',
                 [(int) $id],
                 [Connection::PARAM_INT],
             );
         } catch (Throwable $e) {
-            if ($opened) {
-                $this->rollBackQuietly($connection);
-            }
-
-            $this->logRevisionFailure($dataHandler, (int) $id, 'could not be advanced', $e);
+            $this->logRevisionFailure($dataHandler, (int) $id, 'could not be read', $e);
 
             return;
         }
 
-        if ($opened) {
-            $this->revisionTransactions[(string) $id] = $connection;
+        if (is_numeric($revision)) {
+            $this->expectedRevisions[(string) $id] = (int) $revision;
         }
     }
 
@@ -580,8 +545,6 @@ final class SecretTcaHook
         array $fieldArray,
         DataHandler $dataHandler,
     ): void {
-        $this->settleRevisionTransactions($dataHandler, $table === self::TABLE ? (string) $id : null);
-
         if ($table !== self::TABLE) {
             return;
         }
@@ -596,12 +559,7 @@ final class SecretTcaHook
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
         unset($this->groupsChanged[$originalId]);
-        if (!$this->commitRevisionTransaction($originalId, $uid, $dataHandler)) {
-            // The edit was rolled back: nothing is rotated, audited or stored for it.
-            $this->discardPendingSecret($originalId);
-
-            return;
-        }
+        $conflict = $status === 'update' && !$this->advanceRevisionFromExpected($originalId, $uid, $dataHandler);
 
         // The parked plaintext is consumed below. A read that fails or finds no
         // record must not leave it behind in the property.
@@ -620,6 +578,12 @@ final class SecretTcaHook
         }
 
         $identifier = is_string($record['identifier'] ?? null) ? $record['identifier'] : '';
+
+        if ($conflict) {
+            $this->refuseConflictingEdit($identifier, $uid, $fieldArray, $originalId, $dataHandler);
+
+            return;
+        }
 
         // Both flags are needed to tell the three creation outcomes apart:
         // "no value was stored" alone cannot distinguish a deliberately
@@ -737,9 +701,7 @@ final class SecretTcaHook
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        // A transaction whose record never reached afterDatabaseOperations()
-        // must not stay open.
-        $this->settleRevisionTransactions($dataHandler);
+        $this->expectedRevisions = [];
 
         $revertedUids            = array_keys($this->revertedCreations);
         $this->revertedCreations = [];
@@ -882,58 +844,86 @@ final class SecretTcaHook
     }
 
     /**
-     * End the transaction processDatamap_postProcessFieldArray() opened for
-     * this record, once DataHandler's UPDATE has run. A commit that fails is
-     * rolled back and logged: the edit is then lost, as it would be for any
-     * failed UPDATE.
+     * Advance the revision of an edited record from the one remembered before
+     * DataHandler's UPDATE, in one statement that matches on that revision.
+     *
+     * @return bool False if another writer changed the row in between. The
+     *              revision is advanced then all the same, so a writer that
+     *              read the row earlier is refused too
      */
-    private function commitRevisionTransaction(string $originalId, int $uid, DataHandler $dataHandler): bool
+    private function advanceRevisionFromExpected(string $originalId, int $uid, DataHandler $dataHandler): bool
     {
-        $connection = $this->revisionTransactions[$originalId] ?? null;
-        unset($this->revisionTransactions[$originalId]);
+        $expected = $this->expectedRevisions[$originalId] ?? null;
+        unset($this->expectedRevisions[$originalId]);
 
-        if ($connection === null) {
+        if ($expected === null || !$this->connectionPool instanceof ConnectionPool) {
             return true;
         }
 
         try {
-            $connection->commit();
-        } catch (Throwable $e) {
-            $this->rollBackQuietly($connection);
-            $this->logRevisionFailure($dataHandler, $uid, 'could not be committed, the edit was not saved', $e);
+            $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
+            $affected   = $connection->executeStatement(
+                'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ? AND revision = ?',
+                [$uid, $expected],
+                [Connection::PARAM_INT, Connection::PARAM_INT],
+            );
 
-            return false;
+            if ($affected === 0) {
+                $connection->executeStatement(
+                    'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
+                    [$uid],
+                    [Connection::PARAM_INT],
+                );
+            }
+        } catch (Throwable $e) {
+            $this->logRevisionFailure($dataHandler, $uid, 'could not be advanced', $e);
+
+            return true;
         }
 
-        return true;
+        return $affected !== 0;
     }
 
     /**
-     * Commit the revision transactions of other records. DataHandler runs a
-     * record's UPDATE right after processDatamap_postProcessFieldArray(), so a
-     * transaction still open when any other hook runs, of this table or another,
-     * has already seen it. It is committed there and then, so it never holds
-     * other records' writes; a record deferred by DataHandler's remap stack
-     * does not stretch it.
+     * The edit lost against another writer: DataHandler's UPDATE has run and
+     * stays, since nothing of it can be told apart afterwards, and so do the
+     * group relations it wrote. The parked secret is neither rotated nor
+     * stored. The conflict is audited with the columns the edit submitted and
+     * the editor is told to check the record.
+     *
+     * @param array<string, mixed> $fieldArray
      */
-    private function settleRevisionTransactions(DataHandler $dataHandler, ?string $except = null): void
-    {
-        foreach (array_keys($this->revisionTransactions) as $recordId) {
-            if ((string) $recordId === $except) {
-                continue;
-            }
+    private function refuseConflictingEdit(
+        string $identifier,
+        int $uid,
+        array $fieldArray,
+        string $originalId,
+        DataHandler $dataHandler,
+    ): void {
+        $hadSecret = isset($this->pendingSecrets[$originalId]);
+        $this->discardPendingSecret($originalId);
+        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId]);
 
-            $this->commitRevisionTransaction((string) $recordId, (int) $recordId, $dataHandler);
-        }
-    }
+        $columns = $this->submittedColumns($fieldArray);
+        $reason  = 'FormEngine edit overlapped another write; columns written: '
+            . ($columns === [] ? 'none' : implode(', ', $columns))
+            . ($hadSecret ? '; the submitted secret value was not stored' : '');
 
-    private function rollBackQuietly(Connection $connection): void
-    {
         try {
-            $connection->rollBack();
-        } catch (Throwable) {
-            // Nothing left to undo, or the connection is gone.
+            $this->auditService->log($identifier, AuditAction::MetadataUpdate->value, false, 'Concurrent modification', $reason);
+        } catch (Throwable $e) {
+            $reason .= ' (audit entry failed: ' . $e->getMessage() . ')';
         }
+
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(
+            self::TABLE,
+            $uid,
+            2,
+            null,
+            1,
+            'The vault secret was changed by another process while it was saved, check the record: ' . $reason,
+        );
     }
 
     private function logRevisionFailure(DataHandler $dataHandler, int $uid, string $what, Throwable $e): void
@@ -945,7 +935,7 @@ final class SecretTcaHook
             2,
             null,
             1,
-            'The revision transaction of the vault secret ' . $what . ': ' . $e->getMessage(),
+            'The revision of the vault secret ' . $what . ': ' . $e->getMessage(),
         );
     }
 

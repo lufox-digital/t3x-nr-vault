@@ -72,6 +72,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $failRowDelete = false;
 
+    private bool $saveAdvancesRevision = false;
+
     private bool $rowAppearsBeforeFailure = false;
 
     /** @var array<string, int> */
@@ -904,6 +906,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     public function vaultReportsFailedAuditCompensationAndKeepsThePointer(bool $adopt, bool $complete, bool $skipped): void
     {
         $adapter = $this->adapter();
+        // The compensation restores at the revision the write left; the double reports it.
+        $this->saveAdvancesRevision = true;
         if ($skipped) {
             // The store cannot confirm the version even though our write is still live.
             $this->forcedOutcome = AwsRestoreOutcome::Unconfirmed;
@@ -1577,7 +1581,12 @@ final class AwsSecretsManagerAdapterTest extends TestCase
                 throw new SimulatedFailureException('row write failed', 4778462882);
             }
 
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
+            $saved = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
+            if ($this->saveAdvancesRevision && $secret->getUid() !== null) {
+                // An update advances the revision by one and returns it, as the contract says.
+                $saved = $secret->withRevision($secret->getRevision() + 1);
+            }
+
             $this->rows[$saved->getIdentifier()] = $saved;
 
             return $saved;

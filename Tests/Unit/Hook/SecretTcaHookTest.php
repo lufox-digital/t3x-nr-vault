@@ -2163,29 +2163,18 @@ final class SecretTcaHookTest extends TestCase
     }
 
     #[Test]
-    public function postProcessAdvancesTheRevisionRelativelyInATransactionThatTheSaveCommits(): void
+    public function postProcessRemembersTheRevisionAndLeavesTheFieldArrayAlone(): void
     {
         $calls = [];
         $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
-        $this->stubBackendRecords([false]);
 
         $fieldArray = ['description' => 'edited'];
         $messages   = [];
-        $handler    = $this->capturingDataHandler($messages);
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
 
-        self::assertSame(['description' => 'edited'], $fieldArray, 'DataHandler writes its own columns');
-        self::assertSame(
-            ['begin', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5'],
-            $calls,
-            'the lock is taken and the transaction stays open for DataHandler UPDATE',
-        );
-
-        $written = ['description' => 'edited'];
-        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
-
-        self::assertSame('commit', end($calls), 'the save ends the transaction');
-        self::assertSame([], $this->readPrivate($hook, 'revisionTransactions'));
+        self::assertSame(['description' => 'edited'], $fieldArray, 'DataHandler writes its own columns, without a revision');
+        self::assertSame(['fetch:SELECT revision FROM tx_nrvault_secret WHERE uid = ?:5'], $calls, 'only a read, no write and no lock');
+        self::assertSame(['5' => 7], $this->readPrivate($hook, 'expectedRevisions'));
     }
 
     #[Test]
@@ -2199,7 +2188,7 @@ final class SecretTcaHookTest extends TestCase
         $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
 
         self::assertSame([], $fieldArray);
-        self::assertSame([], $calls, 'nothing is locked or written');
+        self::assertSame([], $calls, 'nothing is read or written');
     }
 
     #[Test]
@@ -2218,7 +2207,7 @@ final class SecretTcaHookTest extends TestCase
     }
 
     #[Test]
-    public function postProcessAdvancesTheRevisionOfASaveThatOnlyChangedTheGroups(): void
+    public function postProcessRemembersTheRevisionOfASaveThatOnlyChangedTheGroups(): void
     {
         $calls = [];
         $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
@@ -2228,8 +2217,80 @@ final class SecretTcaHookTest extends TestCase
         $messages   = [];
         $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
 
-        self::assertSame(['begin', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5'], $calls, 'DataHandler empties the field array when the group count is unchanged');
+        self::assertSame(['5' => 7], $this->readPrivate($hook, 'expectedRevisions'), 'DataHandler empties the field array when the group count is unchanged');
         self::assertSame([], $this->readPrivate($hook, 'groupsChanged'), 'the flag is consumed');
+    }
+
+    #[Test]
+    public function aFormEditAdvancesTheRevisionFromTheRememberedOneAndRotatesTheSecret(): void
+    {
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
+        $this->stubBackendRecords([['identifier' => self::SECRET_IDENTIFIER]]);
+        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
+        $this->vaultService->expects(self::once())->method('rotate')->with(self::SECRET_IDENTIFIER, 'plaintext', 'FormEngine edit');
+
+        $fieldArray = ['description' => 'edited'];
+        $messages   = [];
+        $handler    = $this->capturingDataHandler($messages);
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
+        $written = ['description' => 'edited'];
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
+
+        self::assertSame(
+            ['fetch:SELECT revision FROM tx_nrvault_secret WHERE uid = ?:5', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7'],
+            $calls,
+            'one conditional advance, after DataHandler wrote',
+        );
+        self::assertSame([], $this->readPrivate($hook, 'expectedRevisions'));
+        self::assertStringNotContainsString('another process', implode(' | ', $messages));
+    }
+
+    #[Test]
+    public function aFormEditThatLostAgainstAnotherWriterIsAuditedAndRotatesNothing(): void
+    {
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, affected: [0, 1])));
+        $this->stubBackendRecords([['identifier' => self::SECRET_IDENTIFIER]]);
+        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('store');
+        $logged = [];
+        $this->auditService->method('log')->willReturnCallback(
+            static function (string $identifier, string $action, bool $success) use (&$logged): void {
+                $logged[] = [$identifier, $action, $success];
+            },
+        );
+
+        $fieldArray = ['allowed_groups' => '91'];
+        $messages   = [];
+        $handler    = $this->capturingDataHandler($messages);
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
+        $written = ['allowed_groups' => 1];
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
+
+        self::assertSame(
+            ['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ? AND revision = ?:5,7', 'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5'],
+            array_slice($calls, 1),
+            'the revision is advanced all the same, so an older reader is refused',
+        );
+        self::assertSame([[self::SECRET_IDENTIFIER, 'metadata_update', false]], $logged, 'the conflict is audited as a failure, once');
+        self::assertStringContainsString('changed by another process', implode(' | ', $messages));
+        self::assertStringContainsString('allowed_groups', implode(' | ', $messages), 'the entry names what the edit wrote');
+        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'), 'the parked secret is wiped, not stored');
+    }
+
+    #[Test]
+    public function aCreationIsNotCheckedAgainstARevision(): void
+    {
+        $calls = [];
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
+
+        $messages = [];
+        $written  = ['identifier' => self::SECRET_IDENTIFIER];
+        $hook->processDatamap_afterDatabaseOperations('new', self::TABLE, 'NEW1', $written, $this->capturingDataHandler($messages));
+
+        self::assertSame([], $calls);
     }
 
     /**
@@ -2267,153 +2328,37 @@ final class SecretTcaHookTest extends TestCase
     }
 
     #[Test]
-    public function postProcessLogsAndLetsTheSaveGoOnWhenTheTransactionCannotBeOpened(): void
+    public function postProcessLogsAndLetsTheSaveGoOnWhenTheRevisionCannotBeRead(): void
     {
         $calls = [];
-        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, new RuntimeException('database gone'), 'begin')));
+        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, new RuntimeException('database gone'), 'fetch')));
 
         $fieldArray = ['description' => 'edited'];
         $messages   = [];
         $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $this->capturingDataHandler($messages));
 
         self::assertSame(['description' => 'edited'], $fieldArray, 'the edit is not blocked');
-        self::assertSame(['begin'], $calls);
-        self::assertSame([], $this->readPrivate($hook, 'revisionTransactions'));
-        self::assertStringContainsString('could not be opened', implode(' | ', $messages));
+        self::assertSame([], $this->readPrivate($hook, 'expectedRevisions'));
+        self::assertStringContainsString('could not be read', implode(' | ', $messages));
     }
 
     #[Test]
-    public function postProcessRollsBackAndLogsWhenTheRevisionCannotBeAdvanced(): void
+    public function aFailureToAdvanceTheRevisionIsLoggedAndTheSaveGoesOn(): void
     {
         $calls = [];
         $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, new RuntimeException('lock timeout'), 'execute')));
+        $this->stubBackendRecords([['identifier' => self::SECRET_IDENTIFIER]]);
+        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
+        $this->vaultService->expects(self::once())->method('rotate');
 
         $fieldArray = ['description' => 'edited'];
         $messages   = [];
         $handler    = $this->capturingDataHandler($messages);
         $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
+        $written = ['description' => 'edited'];
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
 
-        self::assertSame(['description' => 'edited'], $fieldArray);
-        self::assertSame('rollback', end($calls), 'no transaction is left open');
-        self::assertSame([], $this->readPrivate($hook, 'revisionTransactions'));
         self::assertStringContainsString('could not be advanced', implode(' | ', $messages));
-    }
-
-    #[Test]
-    public function aFailedCommitOfTheRevisionTransactionIsRolledBackAndSkipsTheRestOfTheSave(): void
-    {
-        $calls = [];
-        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, new RuntimeException('commit refused'), 'commit')));
-        // The record is not even read: nothing is rotated, stored or audited.
-        $this->stubBackendRecords([]);
-        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
-
-        $fieldArray = ['description' => 'edited'];
-        $messages   = [];
-        $handler    = $this->capturingDataHandler($messages);
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
-        $written = ['description' => 'edited'];
-        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
-
-        self::assertSame(['commit', 'rollback'], array_slice($calls, -2));
-        self::assertStringContainsString('could not be committed', implode(' | ', $messages));
-        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'), 'the parked secret is wiped, not stored');
-    }
-
-    #[Test]
-    public function aTransactionThatNeverReachedItsCommitIsEndedWhenAllOperationsAreDone(): void
-    {
-        $calls = [];
-        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
-
-        $fieldArray = ['description' => 'edited'];
-        $messages   = [];
-        $handler    = $this->capturingDataHandler($messages);
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
-        $hook->processDatamap_afterAllOperations($handler);
-
-        // DataHandler's UPDATE has run by now; rolling back would lose the edit.
-        self::assertSame('commit', end($calls));
-        self::assertSame([], $this->readPrivate($hook, 'revisionTransactions'));
-    }
-
-    #[Test]
-    public function aSecondRecordCommitsTheTransactionOfTheFirstBeforeItOpensItsOwn(): void
-    {
-        $calls    = [];
-        $hook     = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
-        $messages = [];
-        $handler  = $this->capturingDataHandler($messages);
-
-        $first = ['description' => 'first'];
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $first, $handler);
-        $second = ['description' => 'second'];
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 6, $second, $handler);
-
-        self::assertSame(
-            [
-                'begin',
-                'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5',
-                'commit',
-                'begin',
-                'execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:6',
-            ],
-            $calls,
-            'never two transactions open at once',
-        );
-        self::assertSame([6], array_keys($this->readPrivate($hook, 'revisionTransactions')));
-    }
-
-    #[Test]
-    public function aHookCallForAnotherTableCommitsAnOpenRevisionTransaction(): void
-    {
-        $calls    = [];
-        $hook     = $this->hookWith($this->poolOf($this->revisionConnection($calls)));
-        $messages = [];
-        $handler  = $this->capturingDataHandler($messages);
-
-        $fieldArray = ['description' => 'edited'];
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
-        // DataHandler goes on with a record of another table (a deferred record).
-        $page = ['title' => 'x'];
-        $hook->processDatamap_preProcessFieldArray($page, 'pages', 9, $handler);
-
-        self::assertSame('commit', end($calls), 'a page write does not run inside the secret transaction');
-        self::assertSame([], $this->readPrivate($hook, 'revisionTransactions'));
-    }
-
-    #[Test]
-    public function aTransactionTheCallerOwnsIsNotNested(): void
-    {
-        $calls = [];
-        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, level: 1)));
-
-        $fieldArray = ['description' => 'edited'];
-        $messages   = [];
-        $handler    = $this->capturingDataHandler($messages);
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
-        $written = ['description' => 'edited'];
-        $this->stubBackendRecords([false]);
-        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
-
-        self::assertSame(['execute:UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE uid = ?:5'], $calls, 'no begin, no commit: the caller ends its own transaction');
-    }
-
-    #[Test]
-    public function aFailureToAdvanceTheRevisionLeavesNoParkedSecret(): void
-    {
-        $calls = [];
-        $hook  = $this->hookWith($this->poolOf($this->revisionConnection($calls, new RuntimeException('lock timeout'), 'execute')));
-        $this->stubBackendRecords([false]);
-        (new ReflectionClass($hook))->getProperty('pendingSecrets')->setValue($hook, ['5' => 'plaintext']);
-
-        $fieldArray = ['description' => 'edited'];
-        $messages   = [];
-        $handler    = $this->capturingDataHandler($messages);
-        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $handler);
-        $written = ['description' => 'edited'];
-        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $written, $handler);
-
         self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'));
     }
 
@@ -2451,41 +2396,34 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
-     * A Connection that records its calls in $calls, in order.
+     * A Connection that records its calls in $calls, in order. fetchOne()
+     * answers with revision 7; executeStatement() answers with the next entry
+     * of $affected, or 1 once they are used up.
      *
      * @param list<string> $calls
+     * @param list<int>    $affected
      */
-    private function revisionConnection(array &$calls, ?Throwable $failAt = null, string $failOn = '', int $level = 0): Connection
+    private function revisionConnection(array &$calls, ?Throwable $failAt = null, string $failOn = '', array $affected = []): Connection
     {
         $connection = $this->createMock(Connection::class);
-        $connection->method('getTransactionNestingLevel')->willReturn($level);
-        $fail = static function (string $call) use ($failAt, $failOn): void {
+        $fail       = static function (string $call) use ($failAt, $failOn): void {
             if ($failAt instanceof Throwable && $call === $failOn) {
                 throw $failAt;
             }
         };
-        $connection->method('beginTransaction')->willReturnCallback(static function () use (&$calls, $fail): bool {
-            $calls[] = 'begin';
-            $fail('begin');
+        $params = static fn (array $values): string => implode(',', array_map(static fn (mixed $value): string => is_scalar($value) ? (string) $value : '', $values));
 
-            return true;
+        $connection->method('fetchOne')->willReturnCallback(static function (string $sql, array $values) use (&$calls, $fail, $params): int {
+            $calls[] = 'fetch:' . $sql . ':' . $params($values);
+            $fail('fetch');
+
+            return 7;
         });
-        $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $params) use (&$calls, $fail): int {
-            $calls[] = 'execute:' . $sql . ':' . implode(',', array_map(static fn (mixed $param): string => is_scalar($param) ? (string) $param : '', $params));
+        $connection->method('executeStatement')->willReturnCallback(static function (string $sql, array $values) use (&$calls, &$affected, $fail, $params): int {
+            $calls[] = 'execute:' . $sql . ':' . $params($values);
             $fail('execute');
 
-            return 1;
-        });
-        $connection->method('commit')->willReturnCallback(static function () use (&$calls, $fail): bool {
-            $calls[] = 'commit';
-            $fail('commit');
-
-            return true;
-        });
-        $connection->method('rollBack')->willReturnCallback(static function () use (&$calls): bool {
-            $calls[] = 'rollback';
-
-            return true;
+            return $affected === [] ? 1 : array_shift($affected);
         });
 
         return $connection;

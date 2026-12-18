@@ -25,9 +25,9 @@ use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\InstallationMarker;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\ConcurrentWriterHook;
 use Netresearch\NrVault\Tests\Functional\Fixtures\DelegatingSecretRepository;
 use Netresearch\NrVault\Tests\Functional\Fixtures\FileKvStore;
-use Netresearch\NrVault\Tests\Functional\Fixtures\RevisionProbeHook;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\NullLogger;
@@ -325,50 +325,62 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
-    public function aBackendFormEditAdvancesTheRevisionInATransactionBeforeDataHandlerWrites(): void
+    public function aBackendFormEditAdvancesTheRevisionOnceAfterDataHandlerWrites(): void
     {
-        $identifier = 'form_edit_transaction';
+        $identifier = 'form_edit_revision';
         $this->seed($identifier);
-        $uid        = (int) $this->row($identifier)->getUid();
-        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
-        $before     = $this->row($identifier)->getRevision();
-        $level      = $connection->getTransactionNestingLevel();
-
-        RevisionProbeHook::$seen = [];
-        /** @phpstan-ignore offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible */
-        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][] = RevisionProbeHook::class;
-        GeneralUtility::addInstance(RevisionProbeHook::class, new RevisionProbeHook($this->get(ConnectionPool::class)));
+        $uid    = (int) $this->row($identifier)->getUid();
+        $before = $this->row($identifier)->getRevision();
 
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
         $dataHandler->start(['tx_nrvault_secret' => [$uid => ['description' => 'edited in the form']]], []);
         $dataHandler->process_datamap();
 
-        self::assertSame(
-            [['level' => $level + 1, 'revision' => $before + 1]],
-            RevisionProbeHook::$seen,
-            'when DataHandler is about to write, the revision is advanced in a transaction that holds the row',
-        );
-        self::assertSame($level, $connection->getTransactionNestingLevel(), 'the save ends the transaction');
         self::assertSame('edited in the form', $this->row($identifier)->getDescription());
         self::assertSame($before + 1, $this->row($identifier)->getRevision(), 'advanced exactly once');
+        /** @phpstan-ignore property.internal */
+        self::assertSame([], $dataHandler->errorLog, 'no conflict is reported');
     }
 
     #[Test]
-    public function aBackendFormSaveOfTwoSecretsAdvancesEachRevisionOnceAndLeavesNoTransactionOpen(): void
+    public function aBackendFormEditThatAnotherWriterOvertookIsAuditedAndStoresNoValue(): void
+    {
+        $identifier = 'form_edit_overtaken';
+        $this->seed($identifier);
+        $uid    = (int) $this->row($identifier)->getUid();
+        $before = $this->row($identifier)->getRevision();
+
+        ConcurrentWriterHook::$competeOn = [$uid];
+        /** @phpstan-ignore offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible */
+        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][] = ConcurrentWriterHook::class;
+        GeneralUtility::addInstance(ConcurrentWriterHook::class, new ConcurrentWriterHook($this->get(ConnectionPool::class)));
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tx_nrvault_secret' => [$uid => ['description' => 'edited in the form', 'secret_input' => 'from-the-form']]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($before + 2, $this->row($identifier)->getRevision(), 'the other write advanced it once, the conflict once more');
+        self::assertSame('v0', $this->service('C')->retrieve($identifier), 'the submitted value is not stored');
+        /** @phpstan-ignore property.internal */
+        $log = $dataHandler->errorLog;
+        self::assertStringContainsString('changed by another process', implode(' | ', array_map(static fn (mixed $entry): string => is_string($entry) ? $entry : '', $log)));
+        self::assertSame(
+            1,
+            $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_audit_log')
+                ->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $identifier, 'action' => 'metadata_update', 'success' => 0]),
+            'the conflict is audited',
+        );
+    }
+
+    #[Test]
+    public function aBackendFormSaveOfTwoSecretsAdvancesEachRevisionOnce(): void
     {
         $this->seed('multi_a');
         $this->seed('multi_b');
-        $uidA       = (int) $this->row('multi_a')->getUid();
-        $uidB       = (int) $this->row('multi_b')->getUid();
-        $beforeA    = $this->row('multi_a')->getRevision();
-        $beforeB    = $this->row('multi_b')->getRevision();
-        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
-        $level      = $connection->getTransactionNestingLevel();
-
-        RevisionProbeHook::$seen = [];
-        /** @phpstan-ignore offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible, offsetAccess.nonOffsetAccessible */
-        $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][] = RevisionProbeHook::class;
-        GeneralUtility::addInstance(RevisionProbeHook::class, new RevisionProbeHook($this->get(ConnectionPool::class)));
+        $uidA    = (int) $this->row('multi_a')->getUid();
+        $uidB    = (int) $this->row('multi_b')->getUid();
+        $beforeA = $this->row('multi_a')->getRevision();
+        $beforeB = $this->row('multi_b')->getRevision();
 
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
         $dataHandler->start(['tx_nrvault_secret' => [
@@ -377,12 +389,6 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         ]], []);
         $dataHandler->process_datamap();
 
-        self::assertSame(
-            [['level' => $level + 1, 'revision' => $beforeA + 1], ['level' => $level + 1, 'revision' => $beforeB + 1]],
-            RevisionProbeHook::$seen,
-            'each record has its own transaction, and never two are open',
-        );
-        self::assertSame($level, $connection->getTransactionNestingLevel(), 'no transaction is left open');
         self::assertSame('edited a', $this->row('multi_a')->getDescription());
         self::assertSame('edited b', $this->row('multi_b')->getDescription());
         self::assertSame($beforeA + 1, $this->row('multi_a')->getRevision());
