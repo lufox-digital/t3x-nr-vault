@@ -57,6 +57,10 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
 
     private const CHANGED_DESCRIPTION = 'Changed description';
 
+    private const READ_GROUPS_WITH_UNKNOWN = '11,10,99';
+
+    private const WRITE_GROUPS_WITH_UNKNOWN = '20,99';
+
     private const SECRET_TABLE = 'tx_nrvault_secret';
 
     private const AUDIT_TABLE = 'tx_nrvault_audit_log';
@@ -275,7 +279,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
             $this->withBrokenAuditWrites(
                 function () use ($recordUid): void {
                     $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
-                    $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => self::CHANGED_DESCRIPTION, 'allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
+                    $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => self::CHANGED_DESCRIPTION, 'allowed_groups' => self::READ_GROUPS_WITH_UNKNOWN, 'write_groups' => self::WRITE_GROUPS_WITH_UNKNOWN]]], []);
                     $updateHandler->process_datamap();
 
                     self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
@@ -302,7 +306,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $this->withBrokenAuditWrites(
             function () use ($recordUid, $before): void {
                 $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
-                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
+                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['allowed_groups' => self::READ_GROUPS_WITH_UNKNOWN, 'write_groups' => self::WRITE_GROUPS_WITH_UNKNOWN]]], []);
                 $updateHandler->process_datamap();
 
                 self::assertSame([10, 11], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
@@ -386,8 +390,8 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
                             $recordUid => [
                                 // Widen BOTH tiers with group 99, and reorder the read
                                 // tier so a restore that ignored `sorting` would show.
-                                'allowed_groups' => '11,10,99',
-                                'write_groups'   => '20,99',
+                                'allowed_groups' => self::READ_GROUPS_WITH_UNKNOWN,
+                                'write_groups'   => self::WRITE_GROUPS_WITH_UNKNOWN,
                             ],
                         ],
                     ],
