@@ -404,6 +404,59 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * The parent a translation shares its column with comes from the stored
+     * row. A pointer submitted with the write must not make another record's
+     * identifier pass the comparison.
+     */
+    #[Test]
+    public function aSubmittedParentPointerDoesNotChooseTheRecordTheIdentifierIsComparedWith(): void
+    {
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignUid   = $this->createContentElement($foreignValue);
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $ownUid       = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => [
+            'l18n_parent' => $foreignUid,
+            'pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+                'value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum',
+            ]]]]]],
+        ]]], []);
+        $dataHandler->process_datamap();
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId));
+    }
+
+    /**
+     * A stored parent pointer redirects the comparison only for a record in a
+     * translation language.
+     */
+    #[Test]
+    public function aStoredParentPointerOfADefaultLanguageRecordRedirectsNothing(): void
+    {
+        $foreignUid = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
+        $foreignId  = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownUid     = $this->createContentElement('own-' . bin2hex(random_bytes(8)));
+        $ownId      = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->update('tt_content', ['l18n_parent' => $foreignUid], ['uid' => $ownUid]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertNotSame('hijacked', $this->get(VaultServiceInterface::class)->retrieve($foreignId));
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid));
+    }
+
+    /**
      * In a workspace the identifier is compared with the XML of the record's
      * own version: an untouched save of the version's own secret passes, and
      * another record's identifier is refused.

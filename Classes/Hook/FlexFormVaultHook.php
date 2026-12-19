@@ -1051,8 +1051,8 @@ final class FlexFormVaultHook
         // the read failed.
         $stored     = false;
         $unreadable = false;
-        $storedAt   = function (array $path) use (&$stored, &$unreadable, $table, $id, $flexFieldName, $dataHandler, $recordRow): ?string {
-            $stored = $stored === false ? $this->storedFlexArray($table, $id, $flexFieldName, $dataHandler, $recordRow) : $stored;
+        $storedAt   = function (array $path) use (&$stored, &$unreadable, $table, $id, $flexFieldName, $dataHandler): ?string {
+            $stored = $stored === false ? $this->storedFlexArray($table, $id, $flexFieldName, $dataHandler) : $stored;
             if ($stored === null) {
                 $unreadable = true;
 
@@ -1573,11 +1573,9 @@ final class FlexFormVaultHook
      * does not exist yet or holds no value. Null when the stored value cannot
      * be read, which refuses every identifier a form submits.
      *
-     * @param array<string, mixed> $recordRow
-     *
      * @return array<array-key, mixed>|null
      */
-    private function storedFlexArray(string $table, string|int $id, string $flexFieldName, ?DataHandler $dataHandler, array $recordRow): ?array
+    private function storedFlexArray(string $table, string|int $id, string $flexFieldName, ?DataHandler $dataHandler): ?array
     {
         if (!is_numeric($id) || (int) $id <= 0) {
             return [];
@@ -1586,8 +1584,18 @@ final class FlexFormVaultHook
         try {
             $uid = (int) $id;
             if ($this->translationSharedSecretResolver->isSharedColumn($table, $flexFieldName)) {
-                $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, $recordRow);
-                $uid       = $parentUid > 0 ? $parentUid : $uid;
+                // The parent comes from the persisted row only: a submitted
+                // pointer must not choose which record's XML is compared.
+                /** @var array<string, array{ctrl?: array{languageField?: string}}> $tca */
+                $tca           = $GLOBALS['TCA'] ?? [];
+                $languageField = $tca[$table]['ctrl']['languageField'] ?? '';
+                $language      = $languageField !== ''
+                    ? $this->translationSharedSecretResolver->readColumn($table, $uid, $languageField)
+                    : null;
+                $parentUid = is_numeric($language) && (int) $language > 0
+                    ? $this->translationSharedSecretResolver->resolveParentUid($table, $uid, [])
+                    : 0;
+                $uid = $parentUid > 0 ? $parentUid : $uid;
             }
 
             $xml       = $this->translationSharedSecretResolver->readColumn($table, $uid, $flexFieldName);
