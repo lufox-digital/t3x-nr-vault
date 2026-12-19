@@ -127,15 +127,9 @@ final class WorkspaceDiscardCleanup
             return;
         }
 
-        $workspace = $record['t3ver_wsid'] ?? 0;
-        if (!is_numeric($workspace) || (int) $workspace <= 0) {
-            // The live row: core discards the version of the DataHandler
-            // user's workspace, which it looks up after this hook. Look it up
-            // the same way; without a workspace there is nothing to discard.
-            $record = $this->workspaceVersionLookup->versionOf($table, $uid, $this->workspaceVersionLookup->workspaceOf($dataHandler));
-            if ($record === null) {
-                return;
-            }
+        $record = $this->versionRowToDiscard($uid, $table, $record, $dataHandler);
+        if ($record === null) {
+            return;
         }
 
         $versionUid = $record['uid'] ?? null;
@@ -149,6 +143,28 @@ final class WorkspaceDiscardCleanup
                 $this->discardedVersionSecrets[spl_object_id($dataHandler)][$table][(int) $versionUid][$fieldName] = $identifier;
             }
         }
+    }
+
+    /**
+     * The version core discards for this call of the discard hook: its live
+     * record and workspace. Null where there is none, or no command is running.
+     *
+     * @param array<string, mixed> $record
+     *
+     * @return array{live: int, workspace: int}|null
+     */
+    public function versionToDiscard(string $table, int $uid, array $record): ?array
+    {
+        $dataHandler = $this->commandHandlers[array_key_last($this->commandHandlers) ?? -1] ?? null;
+        if ($dataHandler === null || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
+            return null;
+        }
+
+        $version = $this->versionRowToDiscard($uid, $table, $record, $dataHandler);
+        $live    = $version['t3ver_oid'] ?? 0;
+        $ws      = $version['t3ver_wsid'] ?? 0;
+
+        return is_numeric($live) && (int) $live > 0 && is_numeric($ws) && (int) $ws > 0 ? ['live' => (int) $live, 'workspace' => (int) $ws] : null;
     }
 
     /**
@@ -367,5 +383,25 @@ final class WorkspaceDiscardCleanup
             // Reporting must not stop the remaining candidates or the
             // duplication clone step that follows in postProcess.
         }
+    }
+
+    /**
+     * The row core discards: the record when it is a version already, else
+     * the version of the DataHandler user's workspace. Core looks the latter
+     * up after the hook; it is looked up the same way here, and without a
+     * workspace there is nothing to discard.
+     *
+     * @param array<string, mixed> $record
+     *
+     * @return array<string, mixed>|null
+     */
+    private function versionRowToDiscard(int $uid, string $table, array $record, DataHandler $dataHandler): ?array
+    {
+        $workspace = $record['t3ver_wsid'] ?? 0;
+        if (is_numeric($workspace) && (int) $workspace > 0) {
+            return $record;
+        }
+
+        return $this->workspaceVersionLookup->versionOf($table, $uid, $this->workspaceVersionLookup->workspaceOf($dataHandler));
     }
 }

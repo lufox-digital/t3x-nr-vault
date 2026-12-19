@@ -12,14 +12,14 @@ namespace Netresearch\NrVault\Tests\Unit\Security;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Security\AccessControlService;
+use Netresearch\NrVault\Security\TechnicalActor;
+use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Security\WorkspacePublishScope;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
-use Netresearch\NrVault\Security\TechnicalActor;
-use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Core\SystemEnvironmentBuilder;
 use TYPO3\CMS\Core\Http\ServerRequest;
@@ -50,8 +50,9 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
         );
 
         // A publishing user with no vault rights: not an admin, owner of nothing, in no group.
-        $backendUser       = $this->createMock(BackendUserAuthentication::class);
-        $backendUser->user = ['uid' => 42, 'username' => 'publisher', 'disable' => 0];
+        $backendUser = $this->createMock(BackendUserAuthentication::class);
+        /** @phpstan-ignore property.internal */
+        $backendUser->user          = ['uid' => 42, 'username' => 'publisher', 'disable' => 0];
         $backendUser->userGroupsUID = [];
         $backendUser->method('isAdmin')->willReturn(false);
         $backendUser->method('isSystemMaintainer')->willReturn(false);
@@ -157,7 +158,7 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
     public function aScopeDoesNotOpenWhatATechnicalActorIsRefused(): void
     {
         $actor   = new TechnicalActor(uid: 9, username: 'worker', admin: false, groupIds: []);
-        $context = $this->createStub(TechnicalActorContextInterface::class);
+        $context = self::createStub(TechnicalActorContextInterface::class);
         $context->method('getCurrentActor')->willReturn($actor);
         $subject = new AccessControlService($this->createMock(ExtensionConfigurationInterface::class), null, $context, null, $this->scope);
 
@@ -173,8 +174,10 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
     #[Test]
     public function aScopeDoesNotOpenWhatAFrontendRequestIsRefused(): void
     {
-        $GLOBALS['TYPO3_REQUEST'] = (new ServerRequest('https://example.test/'))
-            ->withAttribute('applicationType', SystemEnvironmentBuilder::REQUESTTYPE_FE);
+        /** @phpstan-ignore classConstant.internal */
+        $applicationType = SystemEnvironmentBuilder::REQUESTTYPE_FE;
+        /** @phpstan-ignore method.internalClass, method.internalClass, new.internalClass */
+        $GLOBALS['TYPO3_REQUEST'] = (new ServerRequest('https://example.test/'))->withAttribute('applicationType', $applicationType);
 
         $result = $this->scope->run(['live'], fn (): array => [
             $this->subject->canWrite($this->secret('live')),
@@ -187,8 +190,9 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
 
     private function setUser(int $disable): void
     {
-        $backendUser       = $this->createMock(BackendUserAuthentication::class);
-        $backendUser->user = ['uid' => 42, 'username' => 'publisher', 'disable' => $disable];
+        $backendUser = $this->createMock(BackendUserAuthentication::class);
+        /** @phpstan-ignore property.internal */
+        $backendUser->user          = ['uid' => 42, 'username' => 'publisher', 'disable' => $disable];
         $backendUser->userGroupsUID = [];
         $backendUser->method('isAdmin')->willReturn(false);
         $backendUser->method('isSystemMaintainer')->willReturn(false);

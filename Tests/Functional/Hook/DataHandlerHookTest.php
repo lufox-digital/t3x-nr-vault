@@ -20,6 +20,7 @@ use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -576,6 +577,7 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
                 $this->get(VaultFieldResolver::class),
             ),
             $this->get(RecordDeleteCleanup::class),
+            $this->get(WorkspaceSecretDrafts::class),
         );
 
         // Pre-seed the field cache via reflection (setAccessible is a no-op since PHP 8.1)

@@ -75,7 +75,7 @@ final class AccessControlService implements AccessControlServiceInterface
          * The scope a workspace publish opens for the identifiers it applies
          * (#614). Optional for the same reason as the break-glass state.
          */
-        private readonly ?WorkspacePublishScopeInterface $workspacePublishScope = null,
+        private readonly ?WorkspacePublishScope $workspacePublishScope = null,
     ) {}
 
     public function canRead(Secret $secret): bool

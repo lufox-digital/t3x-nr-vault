@@ -122,11 +122,6 @@ services:
   Netresearch\NrVault\Security\BreakGlassStateInterface:
     alias: Netresearch\NrVault\Security\BreakGlassState
 
-  # The workspace publish scope (#614) opens for the identifiers a publish
-  # applies. AccessControlService only observes it; WorkspaceSecretDrafts opens it.
-  Netresearch\NrVault\Security\WorkspacePublishScopeInterface:
-    alias: Netresearch\NrVault\Security\WorkspacePublishScope
-
   Netresearch\NrVault\Security\BreakGlassServiceInterface:
     alias: Netresearch\NrVault\Security\BreakGlassService
   Netresearch\NrVault\Audit\AuditLogServiceInterface:

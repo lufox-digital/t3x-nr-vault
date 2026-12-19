@@ -51,14 +51,17 @@ final class WorkspacePublishScopeTest extends TestCase
     {
         $subject = new WorkspacePublishScope();
 
+        $codes = [];
+
         try {
-            $subject->run(['live'], static function (): never {
+            $subject->run(['live'], static function (): void {
                 throw new RuntimeException('publish failed', 1795300001);
             });
-            self::fail('The exception must reach the caller');
         } catch (RuntimeException $e) {
-            self::assertSame(1795300001, $e->getCode());
+            $codes[] = $e->getCode();
         }
+
+        self::assertSame([1795300001], $codes, 'The exception reaches the caller');
 
         self::assertFalse($subject->isActive());
         self::assertFalse($subject->covers('live'));

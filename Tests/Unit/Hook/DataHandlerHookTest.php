@@ -11,6 +11,8 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use Error;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\DataHandlerHook;
@@ -21,7 +23,10 @@ use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Security\WorkspacePublishScope;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
@@ -3195,29 +3200,27 @@ final class DataHandlerHookTest extends TestCase
 
     /**
      * A version of a live record that holds a secret: a change of that
-     * secret in the workspace is refused with an error.
+     * secret in the workspace is staged as a draft under a new identifier. The
+     * live secret is neither rotated nor deleted (#614).
      */
     #[Test]
-    public function aWorkspaceChangeOfAnExistingSecretIsRefused(): void
+    public function aWorkspaceChangeOfAnExistingSecretIsStagedAsADraft(): void
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->mockRows(['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID], ['api_key' => self::EXISTING_UUID]);
-        $this->dataHandler->expects(self::once())->method('log')->with(
-            'tx_test',
-            7,
-            2,
-            null,
-            1,
-            self::stringContains('can only be changed in the live workspace'),
-        );
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $this->dataHandler->expects(self::never())->method('log');
         $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('delete');
 
         $fieldArray = ['title' => 'Changed', 'api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
-        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
 
-        self::assertSame(['title' => 'Changed'], $fieldArray, 'Only the vault field is left out');
+        self::assertSame('Changed', $fieldArray['title']);
+        self::assertIsString($fieldArray['api_key']);
+        self::assertMatchesRegularExpression(self::UUID_PATTERN, $fieldArray['api_key']);
+        self::assertNotSame(self::EXISTING_UUID, $fieldArray['api_key'], 'The version holds a draft, not the live identifier');
     }
 
     /**
@@ -3578,6 +3581,13 @@ final class DataHandlerHookTest extends TestCase
                 $vaultFieldResolver,
             ),
             $recordDeleteCleanup,
+            new WorkspaceSecretDrafts(
+                $this->connectionPool,
+                $this->vaultService,
+                new WorkspacePublishScope(),
+                $this->secretRepositoryOfLiveSecret(),
+                $this->accessControlGranting(),
+            ),
         );
     }
 
@@ -3651,6 +3661,23 @@ final class DataHandlerHookTest extends TestCase
         $connection->method('select')->willReturn($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
         $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+    }
+
+    private function secretRepositoryOfLiveSecret(): SecretRepositoryInterface
+    {
+        $repository = self::createStub(SecretRepositoryInterface::class);
+        $repository->method('findByIdentifierIncludingDisabled')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+
+        return $repository;
+    }
+
+    private function accessControlGranting(): AccessControlServiceInterface
+    {
+        $accessControl = self::createStub(AccessControlServiceInterface::class);
+        $accessControl->method('canWrite')->willReturn(true);
+        $accessControl->method('isGranted')->willReturn(true);
+
+        return $accessControl;
     }
 
     private function backendUserIn(int $workspace): BackendUserAuthentication&MockObject
