@@ -541,6 +541,20 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     }
 
     /**
+     * True only when the row was read and is gone or soft-deleted. A failed
+     * read says nothing about the row (the database is what failed), so the
+     * value is put back as it was before the row was read again.
+     */
+    private function rowIsGone(string $identifier): bool
+    {
+        try {
+            return !$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * @param array<string, mixed> $payload
      */
     private function restore(string $identifier, #[SensitiveParameter] array $payload): void
@@ -549,7 +563,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             // The row is read again: a row that is gone or soft-deleted means
             // another delete finished while this one was refused, and the value
             // must stay destroyed, not be created again with no row (#576).
-            if (!$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret) {
+            if ($this->rowIsGone($identifier)) {
                 $this->logger->info(
                     'nr-vault: the previous HashiCorp Vault value was not put back because the row is gone (another delete finished).',
                     ['secret' => $identifier],

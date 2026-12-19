@@ -64,6 +64,10 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $rowDeletedByAnotherProcess = false;
 
+    private bool $databaseDownDuringDelete = false;
+
+    private bool $rowReadsFail = false;
+
     private bool $rowAppearsBeforeFailure = false;
 
     /** @var array<string, int> */
@@ -102,6 +106,8 @@ final class HashiCorpAdapterTest extends TestCase
         $this->failRowWrite                = false;
         $this->failRowDelete               = false;
         $this->rowDeletedByAnotherProcess  = false;
+        $this->databaseDownDuringDelete    = false;
+        $this->rowReadsFail                = false;
         $this->rowAppearsBeforeFailure     = false;
         $this->versions                    = [];
         $this->concurrentWriterReplacesKey = null;
@@ -462,6 +468,28 @@ final class HashiCorpAdapterTest extends TestCase
         }
 
         self::assertSame([], $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aValueIsPutBackWhenTheRowReadAfterAFailedDeleteFailsToo(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->vault['api_key'];
+
+        // The database is what failed: the row delete and the re-read of the row.
+        $this->databaseDownDuringDelete = true;
+        $this->vaultCalls               = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected.
+        }
+
+        self::assertContains('create:api_key', $this->vaultCalls);
+        self::assertSame($before, $this->vault['api_key'], 'a row that may still exist keeps its value');
     }
 
     #[Test]
@@ -1506,7 +1534,13 @@ final class HashiCorpAdapterTest extends TestCase
             fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
         );
         $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(
-            fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
+            function (string $identifier): ?Secret {
+                if ($this->rowReadsFail) {
+                    throw new SimulatedFailureException('row read failed', 4778462884);
+                }
+
+                return $this->rows[$identifier] ?? null;
+            },
         );
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
@@ -1547,6 +1581,12 @@ final class HashiCorpAdapterTest extends TestCase
             return $saved;
         });
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            if ($this->databaseDownDuringDelete) {
+                $this->rowReadsFail = true;
+
+                throw new SimulatedFailureException('row delete failed', 4778462885);
+            }
+
             if ($this->rowDeletedByAnotherProcess) {
                 unset($this->rows[$secret->getIdentifier()]);
 

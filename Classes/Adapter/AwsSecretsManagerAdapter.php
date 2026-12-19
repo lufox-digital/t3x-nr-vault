@@ -551,6 +551,20 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     }
 
     /**
+     * True only when the row was read and is gone or soft-deleted. A failed
+     * read says nothing about the row (the database is what failed), so the
+     * value is put back as it was before the row was read again.
+     */
+    private function rowIsGone(string $identifier): bool
+    {
+        try {
+            return !$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * Put a value back that this call destroyed a moment ago. It is a create,
      * not a write: AWS deletes asynchronously, and the store's create waits out
      * that deletion (#539). A name that exists again is not written into: it
@@ -565,7 +579,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             // The row is read again: a row that is gone or soft-deleted means
             // another delete finished while this one was refused, and the value
             // must stay destroyed, not be created again with no row (#576).
-            if (!$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret) {
+            if ($this->rowIsGone($identifier)) {
                 $this->logger->info(
                     'nr-vault: the previous AWS Secrets Manager value was not put back because the row is gone (another delete finished).',
                     ['secret' => $identifier],
