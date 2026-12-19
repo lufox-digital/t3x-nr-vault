@@ -75,6 +75,14 @@ final class DataHandlerHook
     private array $pendingSecrets = [];
 
     /**
+     * The identifier a field's clear control emptied before the editor typed a
+     * new value: the old secret is deleted after the write, next to the new one.
+     *
+     * @var array<string, array<string|int, array<string, string>>>
+     */
+    private array $pendingRetypes = [];
+
+    /**
      * The DataHandler instances that are currently between the
      * `processCmdmap_preProcess()` and `processCmdmap_postProcess()` call of a
      * duplicating command, each with the number of such commands in flight.
@@ -248,6 +256,20 @@ final class DataHandlerHook
                 continue;
             }
 
+            // The clear control blanks only the checksum, so a retyped field
+            // arrives as a new secret that still names the old identifier. The
+            // old secret is cleared as well, or it would stay in the vault and
+            // in the workspace versions.
+            $retyped = $pending->isNew ? $this->retypedIdentifier($fieldArray[$fieldName]) : '';
+            if ($retyped !== '') {
+                if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, PendingSecret::createUpdate('', $retyped, ''), $id, $dataHandler)) {
+                    unset($fieldArray[$fieldName]);
+                    continue;
+                }
+
+                $this->pendingRetypes[$table][$id][$fieldName] = $retyped;
+            }
+
             // Store pending secret for post-processing
             $this->pendingSecrets[$table][$id][$fieldName] = $pending;
 
@@ -283,13 +305,30 @@ final class DataHandlerHook
         $pendingKey       = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler);
         $pendingForRecord = $this->pendingSecrets[$table][$pendingKey] ?? [];
 
+        // The old secret of a retyped field goes first: the new one is stored
+        // only where its clear succeeded.
+        $work       = [];
+        $retyped    = $this->pendingRetypes[$table][$pendingKey] ?? [];
+        $clearFails = [];
+        foreach ($retyped as $fieldName => $oldIdentifier) {
+            $work[] = [$fieldName, PendingSecret::createUpdate('', $oldIdentifier, ''), true];
+        }
+
         foreach ($pendingForRecord as $fieldName => $pending) {
+            $work[] = [$fieldName, $pending, false];
+        }
+
+        foreach ($work as [$fieldName, $pending, $isRetypeClear]) {
+            if (!$isRetypeClear && isset($clearFails[$fieldName])) {
+                continue;
+            }
+
             // Roll back the dangling UUID - clear the field so no orphan
             // reference remains. New records always clear (no prior value);
             // updates keep the prior identifier IFF a prior checksum was
             // captured (i.e. the old secret actually existed).
             $rollbackValue = '';
-            if (!$pending->isNew && $pending->originalChecksum !== '') {
+            if ($isRetypeClear || (!$pending->isNew && $pending->originalChecksum !== '')) {
                 $rollbackValue = $pending->identifier;
             }
 
@@ -345,6 +384,7 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
+                $clearFails[$fieldName] = $isRetypeClear;
 
                 continue;
             }
@@ -355,7 +395,7 @@ final class DataHandlerHook
         }
 
         // Clean up pending secrets
-        unset($this->pendingSecrets[$table][$pendingKey]);
+        unset($this->pendingSecrets[$table][$pendingKey], $this->pendingRetypes[$table][$pendingKey]);
     }
 
     /**
@@ -695,6 +735,24 @@ final class DataHandlerHook
         }
 
         return false;
+    }
+
+    /**
+     * The identifier a retyped field still names: the form carries it with a
+     * blanked checksum when the editor cleared the field and then typed a new
+     * value (vault-secret-element.js `clearSecret()` blanks the checksum only).
+     * '' for every other submission.
+     */
+    private function retypedIdentifier(mixed $submitted): string
+    {
+        if (!is_array($submitted)) {
+            return '';
+        }
+
+        $identifier = $submitted['_vault_identifier'] ?? '';
+        $checksum   = $submitted['_vault_checksum'] ?? '';
+
+        return is_string($identifier) && $checksum === '' ? $identifier : '';
     }
 
     /**
@@ -1420,7 +1478,7 @@ final class DataHandlerHook
         array $fieldArray,
         ?DataHandler $dataHandler,
     ): ?string {
-        if (!in_array($fieldName, $this->getTranslationSharedFields($table), true)) {
+        if (!in_array($fieldName, $this->getTranslationSharedFields($table), true) && !$this->followsDefaultRecord($table, $fieldName, $id)) {
             return null;
         }
 
@@ -1436,6 +1494,34 @@ final class DataHandlerHook
         return is_string($versionValue)
             ? $versionValue
             : $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName);
+    }
+
+    /**
+     * Does a translation of a field with `allowLanguageSynchronization` follow
+     * its default-language record (language state `parent`)? Core's
+     * DataMapProcessor::synchronizeFieldValues() copies the default record's
+     * submitted value into the translation's data map for such a field (TYPO3
+     * 14.3.14, DataMapProcessor.php lines 497-515), where it names an
+     * identifier the translation does not store. The translation then takes the
+     * default record's identifier, as for a shared field. Only the state the
+     * translation persists counts, never a submitted one.
+     */
+    private function followsDefaultRecord(string $table, string $fieldName, string|int $id): bool
+    {
+        /** @var array<string, array{columns?: array<string, array{config?: array{behaviour?: array{allowLanguageSynchronization?: bool}}}>}> $tca */
+        $tca = $GLOBALS['TCA'] ?? [];
+        if (($tca[$table]['columns'][$fieldName]['config']['behaviour']['allowLanguageSynchronization'] ?? false) !== true || !is_numeric($id)) {
+            return false;
+        }
+
+        try {
+            $row   = $this->unrestrictedRow($table, ['l10n_state'], ['uid' => (int) $id]);
+            $state = is_array($row) && is_string($row['l10n_state'] ?? null) ? json_decode($row['l10n_state'], true) : null;
+        } catch (Throwable) {
+            return false;
+        }
+
+        return is_array($state) && ($state[$fieldName] ?? null) === 'parent';
     }
 
     /**

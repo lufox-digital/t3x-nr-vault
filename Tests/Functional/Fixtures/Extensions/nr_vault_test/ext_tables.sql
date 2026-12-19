@@ -36,3 +36,9 @@ CREATE TABLE tx_nrvaulttest_versionedl10n (
     title varchar(255) DEFAULT '' NOT NULL,
     api_token varchar(255) DEFAULT '' NOT NULL
 );
+
+CREATE TABLE tx_nrvaulttest_synced (
+    title varchar(255) DEFAULT '' NOT NULL,
+    api_token varchar(255) DEFAULT '' NOT NULL,
+    l10n_state text
+);

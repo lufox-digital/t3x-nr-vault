@@ -58,6 +58,9 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     /** Workspace-aware and translated, with an `l10n_mode = exclude` vault field. */
     private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
 
+    /** Language aware, with a vault field that follows the default record (`allowLanguageSynchronization`). */
+    private const SYNCED_TABLE = 'tx_nrvaulttest_synced';
+
     private const WORKSPACE = 1;
 
     private const OTHER_WORKSPACE = 2;
@@ -709,6 +712,63 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         yield 'deleted row first' => ['deleted-first'];
         yield 'deleted row last' => ['deleted-last'];
         yield 'two rows, not deleted' => ['two-current'];
+    }
+
+    /**
+     * The clear control blanks only the checksum, so clearing a field and then
+     * typing a new value submits the old identifier with an empty checksum and
+     * the new value. The old secret is deleted and no version keeps it.
+     */
+    #[Test]
+    public function aClearFollowedByATypedValueDeletesTheOldSecretAndEmptiesTheVersion(): void
+    {
+        $actionService                  = new ActionService();
+        [$liveUid, $versionUid, $oldId] = $this->createSharingVersion($actionService, 'old-' . bin2hex(random_bytes(8)));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $typed = 'new-' . bin2hex(random_bytes(8));
+
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => ['value' => $typed, '_vault_identifier' => $oldId, '_vault_checksum' => '']]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        $newId = $this->fieldOf($liveUid);
+        self::assertNotSame('', $newId, 'The live record holds a secret');
+        self::assertNotSame($oldId, $newId, 'The live record holds a new identifier');
+        self::assertSame($typed, $vault->retrieve($newId), 'The typed value is stored');
+        self::assertFalse($vault->exists($oldId), 'The old secret is deleted');
+        self::assertSame('', $this->fieldOf($versionUid), 'The version no longer holds the old identifier');
+    }
+
+    /**
+     * A field with `allowLanguageSynchronization` gets the default record's
+     * submitted value pushed into every translation that follows it. That is
+     * not an identifier the translation stores, and it is not refused: the
+     * translation takes the default record's identifier.
+     */
+    #[Test]
+    public function aRotateOnTheDefaultRecordReachesASynchronizedTranslation(): void
+    {
+        $actionService = new ActionService();
+        $plaintext     = 'default-' . bin2hex(random_bytes(8));
+        $created       = $actionService->createNewRecord(self::SYNCED_TABLE, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
+        $createdUids   = $created[self::SYNCED_TABLE] ?? null;
+        self::assertIsArray($createdUids);
+        $defaultUid = $createdUids[0] ?? null;
+        self::assertIsInt($defaultUid);
+        $localized     = $actionService->localizeRecord(self::SYNCED_TABLE, $defaultUid, 1);
+        $localizedUids = $localized[self::SYNCED_TABLE] ?? null;
+        self::assertIsArray($localizedUids);
+        $translationUid = $localizedUids[$defaultUid] ?? null;
+        self::assertIsInt($translationUid);
+        $identifier = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        self::assertNotSame('', $identifier);
+        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation follows the default record');
     }
 
     /**
