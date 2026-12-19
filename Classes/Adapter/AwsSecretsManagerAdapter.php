@@ -232,7 +232,8 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         // Before anything in AWS is touched. The row delete below compares the
         // revision read here, so the check holds until the row is written.
-        if ($row instanceof Secret && $expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
+        // A missing row is a stale read too: the lookup skips soft-deleted rows.
+        if ($expectedRevision !== null && (!$row instanceof Secret || $row->getRevision() !== $expectedRevision)) {
             throw ConcurrentModificationException::forIdentifier($identifier);
         }
 

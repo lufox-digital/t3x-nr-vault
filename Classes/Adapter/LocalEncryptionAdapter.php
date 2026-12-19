@@ -13,6 +13,7 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\VaultException;
 use Throwable;
@@ -163,10 +164,15 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
 
     public function deleteAtRevision(string $identifier, int $expectedRevision): void
     {
+        // The lookup skips soft-deleted rows: a null here means the row is gone
+        // or another process deleted it since the caller read it, and a delete
+        // that did nothing must not be audited as one.
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
-        if ($secret instanceof Secret) {
-            $this->secretRepository->delete($secret->withRevision($expectedRevision));
+        if (!$secret instanceof Secret) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
         }
+
+        $this->secretRepository->delete($secret->withRevision($expectedRevision));
     }
 
     /**

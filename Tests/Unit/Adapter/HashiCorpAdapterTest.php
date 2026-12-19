@@ -443,6 +443,24 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aDeleteAtARevisionOfARowThatIsGoneIsRefusedAndTouchesNothing(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        unset($this->rows['api_key']);
+        $this->vaultCalls = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', 1);
+            self::fail('A delete of a row that is gone must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame([], $this->vaultCalls);
+    }
+
+    #[Test]
     public function deleteRemovesTheVaultObjectBeforeTheRow(): void
     {
         $adapter = $this->adapter();
