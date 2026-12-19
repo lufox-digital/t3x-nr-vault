@@ -1234,6 +1234,72 @@ final class VaultServiceTest extends TestCase
         $this->subject->delete($identifier, 'Test deletion');
     }
 
+    /**
+     * A custom adapter that predates the revision column reports revision 0
+     * for an existing row: the delete is handed the row's revision, so the
+     * adapter that checks it does not refuse it.
+     */
+    #[Test]
+    public function deleteUsesTheRowsRevisionWhenTheAdapterReportsZero(): void
+    {
+        $secret  = $this->createSecretEntity('legacy', uid: 42);
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareDeleteInterface::class]);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
+        $this->accessControlService->method('canDelete')->willReturn(true);
+
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->method('findRevisionByUid')->willReturn(5);
+
+        $adapter->expects(self::once())->method('deleteAtRevision')->with('legacy', 5);
+
+        $subject = new VaultService(
+            $adapter,
+            $this->encryptionService,
+            $this->accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+            secretRepository: $repository,
+        );
+
+        $subject->delete('legacy', 'Test deletion');
+    }
+
+    /**
+     * Same for a rotation: the store carries the row's revision.
+     */
+    #[Test]
+    public function rotateUsesTheRowsRevisionWhenTheAdapterReportsZero(): void
+    {
+        $secret = $this->createSecretEntity('legacy', uid: 42, version: 1);
+        self::assertSame(0, $secret->getRevision());
+
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->method('findRevisionByUid')->willReturn(5);
+
+        $this->adapter->method('retrieve')->willReturn($secret);
+        $this->accessControlService->method('canWrite')->willReturn(true);
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+
+        $this->adapter
+            ->expects(self::once())
+            ->method('store')
+            ->with(self::callback(static fn (Secret $s): bool => $s->getRevision() === 5))
+            ->willReturnArgument(0);
+
+        $subject = new VaultService(
+            $this->adapter,
+            $this->encryptionService,
+            $this->accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+            secretRepository: $repository,
+        );
+
+        $subject->rotate('legacy', 'new-value', 'Rotation');
+    }
+
     #[Test]
     public function deleteHandsTheRevisionItReadToAnAdapterThatChecksIt(): void
     {

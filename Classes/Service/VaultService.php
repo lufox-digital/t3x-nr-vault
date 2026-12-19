@@ -1154,8 +1154,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         // An adapter that can refuse a delete of a changed secret gets the
         // revision that was read; any other deletes whatever the row holds.
+        $revisionRead = $this->revisionOf($secret);
         if ($this->adapter instanceof RevisionAwareDeleteInterface) {
-            $this->adapter->deleteAtRevision($identifier, $secret->getRevision());
+            $this->adapter->deleteAtRevision($identifier, $revisionRead);
         } else {
             $this->adapter->delete($identifier);
         }
@@ -1174,11 +1175,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         } catch (AuditWriteException $auditException) {
             $this->compensateAuditFailure(
                 $identifier,
-                function () use ($secret): void {
+                function () use ($secret, $revisionRead): void {
                     // The delete advanced the revision once, from the revision
                     // that was read. If somebody wrote since, the row refuses
                     // the restore.
-                    $this->adapter->store($secret->withRevision($secret->getRevision() + 1));
+                    $this->adapter->store($secret->withRevision($revisionRead + 1));
                 },
                 $auditException,
             );
@@ -1245,6 +1246,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
             // Rotate value envelope, bump version, stamp rotation time
             $secret = $secret->withValueRotation($encrypted, time());
+
+            // The row's revision, not what an adapter that predates the
+            // column reported.
+            $secret = $secret->withRevision($this->revisionOf($previousSecret));
 
             // Store; capture the returned instance: an UPDATE returns the
             // entity at the revision it wrote, which the compensation below
