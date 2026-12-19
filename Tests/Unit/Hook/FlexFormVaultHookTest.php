@@ -142,6 +142,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'unknown_table',
             'NEW123',
+            $this->dataHandler,
         );
 
         self::assertSame($originalFieldArray, $fieldArray);
@@ -167,6 +168,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         self::assertSame($originalFieldArray, $fieldArray);
@@ -191,6 +193,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         self::assertSame(['title' => 'Test'], $fieldArray);
@@ -218,6 +221,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         self::assertSame('not-an-array', $fieldArray['pi_flexform']);
@@ -288,6 +292,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         self::assertSame('value', $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['field']['vDEF']);
@@ -338,7 +343,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 42);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 42, $this->dataHandler);
     }
 
     /**
@@ -387,7 +392,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1');
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $this->dataHandler);
 
         self::assertSame('', $this->flexValueOf($fieldArray));
         self::assertStringNotContainsString(
@@ -427,7 +432,7 @@ final class FlexFormVaultHookTest extends TestCase
         ];
         $fieldArray = $submitted;
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1');
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $this->dataHandler);
 
         self::assertSame($submitted, $fieldArray);
     }
@@ -476,6 +481,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         self::assertSame('2024-01-01', $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['myField']['vDEF']);
@@ -531,6 +537,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         $vDEF = $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['settings.apiKey']['vDEF'];
@@ -725,6 +732,7 @@ final class FlexFormVaultHookTest extends TestCase
             $fieldArray,
             'tt_content',
             1,
+            $this->dataHandler,
         );
 
         $vDEF = $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['settings.password']['vDEF'];
@@ -747,7 +755,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
 
         self::assertIsArray($fieldArray['pi_flexform']['data']['sDEF']['lDEF']['settings.token']['vDEF']);
     }
@@ -768,7 +776,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
 
         $vDEF = $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['settings.secret']['vDEF'];
         self::assertMatchesRegularExpression(self::UUID_PATTERN, $vDEF);
@@ -833,7 +841,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
 
         $vDEF = $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['credentials']['el'][0]['credential']['el']['apiKey']['vDEF'];
         self::assertMatchesRegularExpression(self::UUID_PATTERN, $vDEF);
@@ -1235,7 +1243,7 @@ final class FlexFormVaultHookTest extends TestCase
         $this->stubVaultSecretDataStructure();
 
         $this->dataHandler->dontProcessTransformations = true;
-        $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $this->dataHandler, false);
+        $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $this->dataHandler);
 
         $this->vaultService->expects(self::never())->method('store');
 
@@ -1271,7 +1279,7 @@ final class FlexFormVaultHookTest extends TestCase
         $this->stubVaultSecretDataStructure();
 
         $this->dataHandler->dontProcessTransformations = true;
-        $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $this->dataHandler, false);
+        $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $this->dataHandler);
         $this->subject->processCmdmap_postProcess('copy', 'tt_content', 42, null, $this->dataHandler, false);
 
         $fieldArray = $this->flexFieldArrayWithValue(self::VAULT_UUID);
@@ -1300,7 +1308,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 5);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 5, $this->dataHandler);
 
         // Now trigger afterDatabaseOperations — should call store
         $this->vaultService
@@ -1335,7 +1343,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 10);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 10, $this->dataHandler);
 
         $this->vaultService
             ->expects(self::once())
@@ -1366,7 +1374,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15, $this->dataHandler);
 
         $this->vaultService
             ->expects(self::once())
@@ -1402,7 +1410,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15, $this->dataHandler);
 
         // The submitted array collapses back to the existing identifier, and the
         // vault is left untouched.
@@ -1430,7 +1438,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 20);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 20, $this->dataHandler);
 
         $this->vaultService
             ->method('store')
@@ -1472,7 +1480,7 @@ final class FlexFormVaultHookTest extends TestCase
             'pi_flexform' => ['no_data_key' => []],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
 
         // Should not throw or modify data
         self::assertArrayNotHasKey('data', $fieldArray['pi_flexform']);
@@ -1711,7 +1719,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 20);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 20, $this->dataHandler);
 
         $this->vaultService
             ->method('store')
@@ -1774,7 +1782,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', $id);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', $id, $this->dataHandler);
 
         $capturedUid = null;
         $this->vaultService
@@ -1811,7 +1819,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 5);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 5, $this->dataHandler);
 
         $capturedOptions = null;
         $this->vaultService
@@ -1909,7 +1917,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
 
         // Both fields must have been rewritten to UUIDs.
         $v1 = $fieldArray['flex_one']['data']['sDEF']['lDEF']['k']['vDEF'];
@@ -1943,7 +1951,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 77);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 77, $this->dataHandler);
 
         $capturedUid = null;
         $this->vaultService
@@ -1981,7 +1989,7 @@ final class FlexFormVaultHookTest extends TestCase
         $this->vaultService->expects(self::never())->method('delete');
         $this->vaultService->expects(self::never())->method('rotate');
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 1, $this->dataHandler);
         $this->dataHandler->substNEWwithIDs = [];
         $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 1, [], $this->dataHandler);
     }
@@ -2010,7 +2018,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 15, $this->dataHandler);
 
         // Exact reason — kills ConcatOperandRemoval on the reason string.
         $this->vaultService
@@ -2044,7 +2052,7 @@ final class FlexFormVaultHookTest extends TestCase
             ],
         ];
 
-        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 33);
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 33, $this->dataHandler);
 
         $this->vaultService
             ->expects(self::once())
