@@ -656,7 +656,15 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
 
         $uid = $existing->getUid();
-        if ($existing->getRevision() === 0 && $uid !== null && $this->secretRepository instanceof SecretRepositoryInterface) {
+        // Only an adapter that does not track revisions reports 0 for a row
+        // that has moved on. For one that does, 0 is the revision read (a new
+        // row sits at 0), and replacing it with the current one would let an
+        // overtaken write through.
+        if ($existing->getRevision() === 0
+            && $uid !== null
+            && !$this->adapter instanceof RevisionAwareDeleteInterface
+            && $this->secretRepository instanceof SecretRepositoryInterface
+        ) {
             return $this->secretRepository->findRevisionByUid($uid) ?? 0;
         }
 

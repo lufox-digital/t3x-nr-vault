@@ -107,6 +107,22 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
     }
 
     #[Test]
+    public function aDeleteThatReadItsSecretBeforeAnotherStoreCommittedIsRefusedAndTheSecretStays(): void
+    {
+        $identifier = 'concurrent_store_then_delete';
+        $this->seed($identifier);
+        $other = $this->service('B');
+
+        $loser   = $this->service('A', afterFirstRead: static fn () => $other->store($identifier, 'b-value'));
+        $failure = $this->thrownBy(static fn () => $loser->delete($identifier));
+
+        self::assertNotNull($failure, 'A delete that was overtaken must be refused');
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure);
+        self::assertSame('b-value', $this->service('C')->retrieve($identifier), 'the newer value is not deleted');
+        self::assertSame([], $this->changesBy('A'));
+    }
+
+    #[Test]
     public function aStoreThatReadItsSecretBeforeItWasDisabledIsRefused(): void
     {
         $identifier = 'concurrent_disable';
@@ -302,6 +318,9 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
             $this->get(AuditLogServiceInterface::class),
             $this->get(ExtensionConfigurationInterface::class),
             $this->get(VaultHttpClientFactoryInterface::class),
+            // As the container wires it: the revision fallback must not
+            // weaken the check for an adapter that tracks revisions.
+            secretRepository: $this->get(SecretRepositoryInterface::class),
         );
     }
 

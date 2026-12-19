@@ -1236,21 +1236,70 @@ final class VaultServiceTest extends TestCase
 
     /**
      * A custom adapter that predates the revision column reports revision 0
-     * for an existing row: the delete is handed the row's revision, so the
-     * adapter that checks it does not refuse it.
+     * for an existing row and deletes whatever the row holds. Its delete is
+     * taken back at the row's revision plus one, or the restore would be
+     * refused.
      */
     #[Test]
-    public function deleteUsesTheRowsRevisionWhenTheAdapterReportsZero(): void
+    public function aDeleteOfACustomAdapterIsTakenBackAtTheRowsRevisionPlusOne(): void
     {
-        $secret  = $this->createSecretEntity('legacy', uid: 42);
-        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareDeleteInterface::class]);
-        $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
+        $secret = $this->createSecretEntity('legacy', uid: 42);
+        $this->adapter->method('retrieve')->willReturn($secret);
         $this->accessControlService->method('canDelete')->willReturn(true);
+        $this->auditLogService->method('log')->willThrowException(new AuditWriteException(self::AUDIT_WRITE_ERROR, 1747825331));
 
         $repository = $this->createMock(SecretRepositoryInterface::class);
         $repository->method('findRevisionByUid')->willReturn(5);
 
-        $adapter->expects(self::once())->method('deleteAtRevision')->with('legacy', 5);
+        $this->adapter->expects(self::once())->method('delete')->with('legacy');
+        $this->adapter
+            ->expects(self::once())
+            ->method('store')
+            ->with(self::equalTo($secret->withRevision(6)))
+            ->willReturnArgument(0);
+
+        $subject = new VaultService(
+            $this->adapter,
+            $this->encryptionService,
+            $this->accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+            secretRepository: $repository,
+        );
+
+        $this->expectException(AuditWriteException::class);
+
+        $subject->delete('legacy', 'Test deletion');
+    }
+
+    /**
+     * An adapter that tracks revisions reports 0 for a row that never moved:
+     * that is the revision read, and the row having moved on since is exactly
+     * what the write must be refused for. The current revision must not
+     * replace it.
+     */
+    #[Test]
+    public function aRevisionTrackingAdapterGetsTheRevisionZeroItReadNotTheCurrentOne(): void
+    {
+        $secret  = $this->createSecretEntity('fresh', uid: 42);
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareDeleteInterface::class]);
+        $adapter->method('retrieve')->willReturn($secret);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
+        $this->accessControlService->method('canWrite')->willReturn(true);
+        $this->accessControlService->method('canDelete')->willReturn(true);
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->method('findRevisionByUid')->willReturn(1);
+
+        $sent = [];
+        $adapter->method('store')->willReturnCallback(static function (Secret $s) use (&$sent): Secret {
+            $sent[] = $s->getRevision();
+
+            return $s;
+        });
+        $adapter->expects(self::once())->method('deleteAtRevision')->with('fresh', 0);
 
         $subject = new VaultService(
             $adapter,
@@ -1262,7 +1311,11 @@ final class VaultServiceTest extends TestCase
             secretRepository: $repository,
         );
 
-        $subject->delete('legacy', 'Test deletion');
+        $subject->store('fresh', 'value');
+        $subject->rotate('fresh', 'value');
+        $subject->delete('fresh');
+
+        self::assertSame([0, 0], $sent);
     }
 
     /**
