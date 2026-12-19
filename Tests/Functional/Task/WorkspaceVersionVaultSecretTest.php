@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Functional\Task;
 
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
+use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
@@ -752,7 +753,7 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         $liveValue                       = 'live-' . bin2hex(random_bytes(8));
         [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
         $ownId                           = $this->generateUuidV7();
-        $vaultService->store($ownId, 'own-value');
+        $vaultService->store($ownId, 'own-value', ['metadata' => SecretRecordLink::forField(SecretRecordLink::SOURCE_RECORD_COPY, self::TABLE, 'api_key', $liveUid)]);
         $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => $ownId], ['uid' => $versionUid]);
 
         $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('rotated-own', $ownId, 'own-value')]);
@@ -775,7 +776,7 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         $vaultService                    = $this->get(VaultServiceInterface::class);
         [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
         $ownId                           = $this->generateUuidV7();
-        $vaultService->store($ownId, 'own-value');
+        $vaultService->store($ownId, 'own-value', ['metadata' => SecretRecordLink::forField(SecretRecordLink::SOURCE_RECORD_COPY, self::TABLE, 'api_key', $liveUid)]);
         $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
         $connection->update(self::TABLE, ['api_key' => $ownId], ['uid' => $versionUid]);
         if ($held) {
@@ -787,6 +788,77 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertSame($held, $vaultService->exists($ownId));
         self::assertSame('', $this->recordedFor($liveUid), 'The clear is recorded');
         self::assertTrue($vaultService->exists($liveId), 'The live secret stays');
+    }
+
+    /**
+     * A secret the version holds that belongs to another record or field, or
+     * that another row holds, is not the version's own: a write leaves it as it
+     * is (no rotation, no access copy, no deletion) and stages a draft of its
+     * own.
+     */
+    #[Test]
+    #[DataProvider('foreignSecretProvider')]
+    public function aSecretThatIsNotTheVersionsOwnIsLeftAloneByAWrite(string $linkedTo, bool $clear): void
+    {
+        $actionService          = new ActionService();
+        $vaultService           = $this->get(VaultServiceInterface::class);
+        [$liveUid, $versionUid] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+        $foreignId              = $this->generateUuidV7();
+        $link                   = match ($linkedTo) {
+            'other record' => SecretRecordLink::forField(SecretRecordLink::SOURCE_TCA_FIELD, self::TABLE, 'api_key', $liveUid + 1000),
+            'other field'  => SecretRecordLink::forField(SecretRecordLink::SOURCE_TCA_FIELD, self::TABLE, 'other_field', $liveUid),
+            default        => [],
+        };
+        $vaultService->store($foreignId, 'foreign-value', $link === [] ? [] : ['metadata' => $link]);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => $foreignId], ['uid' => $versionUid]);
+        $ownerBefore = $this->get(SecretRepositoryInterface::class)->findByIdentifierIncludingDisabled($foreignId)?->ownerUid;
+
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $clear ? $this->clearValue($foreignId) : $this->changedValue('overwritten', $foreignId, 'foreign-value')]);
+
+        self::assertSame('foreign-value', $vaultService->retrieve($foreignId), 'The foreign secret is not rotated or deleted');
+        self::assertSame($ownerBefore, $this->get(SecretRepositoryInterface::class)->findByIdentifierIncludingDisabled($foreignId)?->ownerUid, 'and its access is not changed');
+        if ($clear) {
+            self::assertSame('', $this->recordedFor($liveUid), 'The clear is recorded');
+        } else {
+            $draftId = $this->recordedFor($liveUid);
+            self::assertNotNull($draftId);
+            self::assertNotSame($foreignId, $draftId, 'The change has a draft of its own');
+            self::assertSame('overwritten', $vaultService->retrieve($draftId));
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function foreignSecretProvider(): iterable
+    {
+        yield 'rotate, linked to another record' => ['other record', false];
+        yield 'rotate, linked to another field' => ['other field', false];
+        yield 'rotate, no record link' => ['none', false];
+        yield 'clear, linked to another record' => ['other record', true];
+        yield 'clear, no record link' => ['none', true];
+    }
+
+    /**
+     * A staged copy that a row outside the published record holds is applied
+     * to the live secret but not deleted.
+     */
+    #[Test]
+    public function aStagedCopyHeldByAnotherRowIsNotDeletedOnPublish(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId = $this->fieldOf($versionUid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->insert(self::TABLE, ['pid' => 0, 'title' => 'Holds the draft', 'api_key' => $draftId]);
+
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertTrue($vaultService->exists($draftId), 'The draft stays for the row that holds it');
+        self::assertSame($liveId, $this->fieldOf($liveUid), 'The live record keeps its identifier');
     }
 
     /**
@@ -959,6 +1031,29 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertSame($liveId, $this->tokenOf($defaultUid), 'The live default record keeps its identifier');
         self::assertSame($liveId, $this->tokenOf($translationUid), 'The live translation keeps sharing it');
         self::assertSame($liveValue, $this->get(VaultServiceInterface::class)->retrieve($liveId), self::LIVE_KEEPS_SECRET);
+    }
+
+    /**
+     * A clear of the default record published from a workspace deletes the
+     * live secret only when no live translation still names it.
+     */
+    #[Test]
+    public function aPublishedClearKeepsTheSecretOfALiveTranslationThatSharesIt(): void
+    {
+        $actionService                 = new ActionService();
+        $vaultService                  = $this->get(VaultServiceInterface::class);
+        $liveValue                     = 'live-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createTranslatedRecord($actionService, $liveValue);
+        $liveId                        = $this->tokenOf($defaultUid);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $defaultUid, ['api_token' => $this->clearValue($liveId)]);
+        $actionService->publishRecord(self::TRANSLATED_TABLE, $defaultUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->tokenOf($defaultUid), 'The default record is cleared');
+        self::assertSame($liveId, $this->tokenOf($translationUid), 'The live translation keeps its identifier');
+        self::assertSame($liveValue, $vaultService->retrieve($liveId), 'and the secret it names');
     }
 
     /**

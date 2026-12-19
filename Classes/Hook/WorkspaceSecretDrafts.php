@@ -23,6 +23,7 @@ use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 
+use function is_numeric;
 use function is_string;
 use function sodium_memzero;
 use function time;
@@ -261,6 +262,25 @@ final readonly class WorkspaceSecretDrafts
         }
 
         return $this->publishScope->run([$liveIdentifier], $fn);
+    }
+
+    /**
+     * Whether the secret's record link names this field of this live record.
+     * A missing secret or a failing lookup throws.
+     */
+    public function isLinkedTo(string $identifier, string $table, int $liveUid, string $fieldName): bool
+    {
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        $link = $secret->metadata;
+
+        return ($link['table'] ?? null) === $table
+            && ($link['field'] ?? null) === $fieldName
+            && is_numeric($link['uid'] ?? null)
+            && (int) $link['uid'] === $liveUid;
     }
 
     private function saveAccess(string $liveIdentifier, string $draftIdentifier): void

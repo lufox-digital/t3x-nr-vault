@@ -20,6 +20,7 @@ use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
+use RuntimeException;
 use Throwable;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Authentication\CommandLineUserAuthentication;
@@ -1212,18 +1213,25 @@ final class DataHandlerHook
         // the version). It is the draft of this change.
         $draft   = $stored !== '' && $stored !== $live['value'] ? $stored : '';
         $adopted = $draft !== '' && $draft !== $recorded;
-        if ($clear && $adopted) {
+        if ($adopted) {
+            // Only a secret that belongs to this field of this record and that no
+            // other row holds is the version's own; any other identifier is left
+            // alone and the change gets a draft of its own.
             try {
                 $versionUid = $this->versionRowUid($table, (int) $id, $workspace);
-                $held       = $versionUid <= 0 || $this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $draft, [$versionUid]);
+                $held       = $versionUid <= 0
+                    || $this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $draft, [$versionUid])
+                    || !$this->workspaceDrafts->isLinkedTo($draft, $table, $live['uid'], $fieldName);
             } catch (Throwable $e) {
                 $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'workspace_draft_holders', 'The value submitted for field "' . $fieldName . '" was not saved and the stored secret was left unchanged.');
 
                 return false;
             }
 
-            // Another row holds the secret: it is not deleted from here.
-            $draft = $held ? '' : $draft;
+            if ($held) {
+                $draft   = '';
+                $adopted = false;
+            }
         }
 
         if ($clear) {
@@ -1479,9 +1487,10 @@ final class DataHandlerHook
     }
 
     /**
-     * Every row of the record: the live record, its live translations and the
-     * versions of all of them in every workspace. A publish removes or empties
-     * these rows, so none of them keeps a secret alive.
+     * The rows a publish of the record removes or empties: the default live
+     * record and the versions of it and of its translations in every
+     * workspace. A live translation is not among them; it keeps a secret it
+     * holds alive.
      *
      * @return list<int>
      */
@@ -1496,7 +1505,7 @@ final class DataHandlerHook
             ->where($queryBuilder->expr()->in('t3ver_oid', $queryBuilder->createNamedParameter($live, Connection::PARAM_INT_ARRAY)))
             ->executeQuery()
             ->fetchFirstColumn();
-        $uids = $live;
+        $uids = [$liveUid];
         foreach ($versions as $version) {
             if (is_numeric($version)) {
                 $uids[] = (int) $version;
@@ -1556,8 +1565,7 @@ final class DataHandlerHook
             $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged and the staged copy is deleted; the change has to be entered again.');
 
             try {
-                $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
-                $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft);
+                $this->deleteStagedCopy($dataHandler, $table, $versionUid, $fieldName, $draft, $plan);
             } catch (SecretNotFoundException) {
                 // Already gone.
             } catch (Throwable $cleanup) {
@@ -1568,13 +1576,32 @@ final class DataHandlerHook
         }
 
         try {
-            $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
-            $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft);
+            $this->deleteStagedCopy($dataHandler, $table, $versionUid, $fieldName, $draft, $plan);
         } catch (SecretNotFoundException) {
             // Already gone, which is what applying asks for.
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_cleanup', 'The secret staged for field "' . $fieldName . '" was applied, but the staged copy could not be deleted or is still named by another version. The staged copy stays in the vault and has to be deleted by hand.');
         }
+    }
+
+    /**
+     * Delete the staged copy once the versions that held it hold the live
+     * identifier. A row outside the published record that holds it keeps it:
+     * the copy is then left in the vault and the reason is logged. A failing
+     * lookup throws.
+     *
+     * @param array{live: string, liveUid: int, workspace: int} $plan
+     */
+    private function deleteStagedCopy(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $draft, array $plan): void
+    {
+        $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
+        if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $draft, $this->rowsOfRecord($table, $plan['liveUid']))) {
+            $this->logVaultLookupFailure($dataHandler, new RuntimeException('The staged copy is held by another row.'), $table, $plan['liveUid'], 'workspace_draft_held', 'The secret staged for field "' . $fieldName . '" is held by another row and was not deleted.');
+
+            return;
+        }
+
+        $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft);
     }
 
     /**
