@@ -702,6 +702,63 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * @return iterable<string, array{string}>
+     */
+    public static function deletedVersionRowPositions(): iterable
+    {
+        yield 'deleted row first' => ['deleted-first'];
+        yield 'deleted row last' => ['deleted-last'];
+        yield 'two rows, not deleted' => ['two-current'];
+    }
+
+    /**
+     * A soft-deleted version row next to the current one must not win the
+     * comparison, whichever has the lower uid, and of several remaining rows
+     * the highest uid is the current version.
+     */
+    #[Test]
+    #[DataProvider('deletedVersionRowPositions')]
+    public function aSoftDeletedVersionRowDoesNotHideTheCurrentVersionsIdentifier(string $case): void
+    {
+        $actionService = new ActionService();
+        $liveUid       = $this->createLiveRecord($actionService, []);
+        $draftValue    = 'draft-' . bin2hex(random_bytes(8));
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $draftValue]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $versionUid = $this->versionUidOf($liveUid);
+        $currentId  = $this->fieldOf($versionUid);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $row        = $connection->select(['*'], self::TABLE, ['uid' => $versionUid])->fetchAssociative();
+        self::assertIsArray($row);
+        unset($row['uid']);
+
+        if ($case === 'deleted-first' || $case === 'two-current') {
+            // The first version row is deleted (or stale); the current one is a row of its own, with a higher uid.
+            if ($case === 'deleted-first') {
+                $connection->update(self::TABLE, ['deleted' => 1], ['uid' => $versionUid]);
+            }
+
+            $currentId  = '01938a00-0000-7000-8000-' . bin2hex(random_bytes(6));
+            $draftValue = 'current-value';
+            $this->get(VaultServiceInterface::class)->store($currentId, $draftValue);
+            $connection->insert(self::TABLE, ['api_key' => $currentId, 'deleted' => 0] + $row);
+        } else {
+            // A deleted copy with a higher uid than the current version.
+            $connection->insert(self::TABLE, ['api_key' => '01938a00-0000-7000-8000-' . bin2hex(random_bytes(6)), 'deleted' => 1] + $row);
+        }
+
+        $errorsBefore = $this->errorLogEntries();
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->changedValue('rotated', $currentId, $draftValue)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The write is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($currentId));
+    }
+
+    /**
      * Only versions of the cleared record (and its translations) are emptied,
      * even when a version of another record holds the same identifier.
      */

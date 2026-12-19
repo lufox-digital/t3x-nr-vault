@@ -3477,7 +3477,7 @@ final class DataHandlerHookTest extends TestCase
         $queryBuilder->method('getRestrictions')->willReturn($this->createMock(QueryRestrictionContainerInterface::class));
         $queryBuilder->method('expr')->willReturn($this->createMock(ExpressionBuilder::class));
         $queryBuilder->method('createNamedParameter')->willReturn(':value');
-        foreach (['select', 'from', 'where', 'andWhere', 'orderBy'] as $method) {
+        foreach (['select', 'from', 'where', 'andWhere', 'orderBy', 'setMaxResults'] as $method) {
             $queryBuilder->method($method)->willReturnSelf();
         }
 

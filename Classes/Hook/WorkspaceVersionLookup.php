@@ -64,11 +64,13 @@ final readonly class WorkspaceVersionLookup
 
     /**
      * The version of a live record in a workspace, or null in the live
-     * workspace or when there is none.
+     * workspace or when there is none. Soft-deleted versions are included, as
+     * a discard has to reach them; $currentOnly leaves them out and, where
+     * several remain, takes the one with the highest uid.
      *
      * @return array<string, mixed>|null
      */
-    public function versionOf(string $table, int $liveUid, int $workspace): ?array
+    public function versionOf(string $table, int $liveUid, int $workspace, bool $currentOnly = false): ?array
     {
         if ($workspace <= 0) {
             return null;
@@ -77,15 +79,25 @@ final readonly class WorkspaceVersionLookup
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
 
-        $row = $queryBuilder
+        $queryBuilder
             ->select('*')
             ->from($table)
             ->where(
                 $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
                 $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
-            )
-            ->executeQuery()
-            ->fetchAssociative();
+            );
+        if ($currentOnly) {
+            /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
+            $tca         = $GLOBALS['TCA'] ?? [];
+            $deleteField = $tca[$table]['ctrl']['delete'] ?? '';
+            if ($deleteField !== '') {
+                $queryBuilder->andWhere($queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)));
+            }
+
+            $queryBuilder->orderBy('uid', 'DESC')->setMaxResults(1);
+        }
+
+        $row = $queryBuilder->executeQuery()->fetchAssociative();
 
         return is_array($row) ? $row : null;
     }

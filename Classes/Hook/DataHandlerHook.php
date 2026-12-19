@@ -708,7 +708,7 @@ final class DataHandlerHook
         if ($workspace > 0) {
             $row = $this->unrestrictedRow($table, ['t3ver_wsid', $fieldName], ['uid' => $uid]);
             if (is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
-                $version = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace);
+                $version = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true);
                 $row     = $version ?? $row;
             }
         } else {
@@ -1430,7 +1430,7 @@ final class DataHandlerHook
         }
 
         $workspace     = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
-        $parentVersion = $this->workspaceVersionLookup->versionOf($table, $parentUid, $workspace);
+        $parentVersion = $this->workspaceVersionLookup->versionOf($table, $parentUid, $workspace, true);
         $versionValue  = $parentVersion[$fieldName] ?? null;
 
         return is_string($versionValue)
