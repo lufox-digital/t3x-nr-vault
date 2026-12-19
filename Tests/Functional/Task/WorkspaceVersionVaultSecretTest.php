@@ -747,21 +747,14 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     #[Test]
     public function aRotateOnTheDefaultRecordReachesASynchronizedTranslation(): void
     {
-        $actionService = new ActionService();
-        $plaintext     = 'default-' . bin2hex(random_bytes(8));
-        $created       = $actionService->createNewRecord(self::SYNCED_TABLE, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
-        $createdUids   = $created[self::SYNCED_TABLE] ?? null;
-        self::assertIsArray($createdUids);
-        $defaultUid = $createdUids[0] ?? null;
-        self::assertIsInt($defaultUid);
-        $localized     = $actionService->localizeRecord(self::SYNCED_TABLE, $defaultUid, 1);
-        $localizedUids = $localized[self::SYNCED_TABLE] ?? null;
-        self::assertIsArray($localizedUids);
-        $translationUid = $localizedUids[$defaultUid] ?? null;
-        self::assertIsInt($translationUid);
-        $identifier = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
         self::assertNotSame('', $identifier);
         self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        // A translation that never got the identifier (it was created before the default record had a secret).
+        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)->update(self::SYNCED_TABLE, ['api_token' => ''], ['uid' => $translationUid]);
         $errorsBefore = $this->errorLogEntries();
 
         $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
@@ -769,6 +762,50 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
         self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
         self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation follows the default record');
+    }
+
+    /**
+     * Localizing a record whose field follows the default record leaves the
+     * translation on the default record's secret: a clone would fork it.
+     */
+    #[Test]
+    public function aLocalizedSynchronizedTranslationSharesTheDefaultRecordsSecret(): void
+    {
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair(new ActionService(), 'default-' . bin2hex(random_bytes(8)));
+
+        self::assertSame(
+            $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'),
+            $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'),
+            "The translation holds the default record's identifier, not a clone",
+        );
+    }
+
+    /**
+     * A translation that was switched to its own value (language state
+     * `custom`) still stores the identifier it shared. Retyping it must leave
+     * the secret the default record still holds.
+     */
+    #[Test]
+    public function aRetypeOnATranslationKeepsTheSecretTheDefaultRecordStillHolds(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, 'default-' . bin2hex(random_bytes(8)));
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)->update(
+            self::SYNCED_TABLE,
+            ['api_token' => $identifier, 'l10n_state' => '{"api_token":"custom"}'],
+            ['uid' => $translationUid],
+        );
+        $typed = 'own-' . bin2hex(random_bytes(8));
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $translationUid, ['api_token' => ['value' => $typed, '_vault_identifier' => $identifier, '_vault_checksum' => '']]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertTrue($vault->exists($identifier), "The default record's secret is not deleted");
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'));
+        $own = $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token');
+        self::assertNotSame($identifier, $own, 'The translation holds a secret of its own');
+        self::assertSame($typed, $vault->retrieve($own));
     }
 
     /**
@@ -941,6 +978,34 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertIsInt($liveUid);
 
         return $liveUid;
+    }
+
+    /**
+     * A live default record, with a secret when $plaintext is given, and its
+     * translation, which shares the `l10n_mode = exclude` field.
+     *
+     * @return array{int, int} default uid, translation uid
+     */
+    /**
+     * A default record with a secret and its translation in the synchronized
+     * table.
+     *
+     * @return array{int, int} default uid, translation uid
+     */
+    private function createSynchronizedPair(ActionService $actionService, string $plaintext): array
+    {
+        $created     = $actionService->createNewRecord(self::SYNCED_TABLE, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
+        $createdUids = $created[self::SYNCED_TABLE] ?? null;
+        self::assertIsArray($createdUids);
+        $defaultUid = $createdUids[0] ?? null;
+        self::assertIsInt($defaultUid);
+        $localized     = $actionService->localizeRecord(self::SYNCED_TABLE, $defaultUid, 1);
+        $localizedUids = $localized[self::SYNCED_TABLE] ?? null;
+        self::assertIsArray($localizedUids);
+        $translationUid = $localizedUids[$defaultUid] ?? null;
+        self::assertIsInt($translationUid);
+
+        return [$defaultUid, $translationUid];
     }
 
     /**

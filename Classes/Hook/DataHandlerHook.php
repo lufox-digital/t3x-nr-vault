@@ -323,6 +323,12 @@ final class DataHandlerHook
                 continue;
             }
 
+            // A record that shares the old secret (a translation, a synchronized
+            // one above all) keeps it: only this record's reference is replaced.
+            if ($isRetypeClear && $this->isHeldByAnotherRecord($table, $fieldName, $pending->identifier, $uid)) {
+                continue;
+            }
+
             // Roll back the dangling UUID - clear the field so no orphan
             // reference remains. New records always clear (no prior value);
             // updates keep the prior identifier IFF a prior checksum was
@@ -735,6 +741,43 @@ final class DataHandlerHook
         }
 
         return false;
+    }
+
+    /**
+     * Does a record other than $uid, and other than one of its workspace
+     * versions, still hold this identifier in the field? A failing lookup
+     * counts as held: nothing is deleted on a guess.
+     */
+    private function isHeldByAnotherRecord(string $table, string $fieldName, string $identifier, int $uid): bool
+    {
+        try {
+            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+            $queryBuilder->getRestrictions()->removeAll();
+            $queryBuilder
+                ->count('uid')
+                ->from($table)
+                ->where(
+                    $queryBuilder->expr()->eq($fieldName, $queryBuilder->createNamedParameter($identifier)),
+                    $queryBuilder->expr()->neq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                );
+
+            /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
+            $tca         = $GLOBALS['TCA'] ?? [];
+            $deleteField = $tca[$table]['ctrl']['delete'] ?? '';
+            if ($deleteField !== '') {
+                $queryBuilder->andWhere($queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)));
+            }
+
+            if ($this->workspaceVersionLookup->isWorkspaceAware($table)) {
+                $queryBuilder->andWhere($queryBuilder->expr()->neq('t3ver_oid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)));
+            }
+
+            $count = $queryBuilder->executeQuery()->fetchOne();
+
+            return !is_numeric($count) || (int) $count > 0;
+        } catch (Throwable) {
+            return true;
+        }
     }
 
     /**
@@ -1213,6 +1256,16 @@ final class DataHandlerHook
             // rotating the default record's credential would leave the
             // translation on the old one.
             if ($this->isSharedTranslationField($table, $fieldName, $newId)) {
+                // A synchronized field follows the source record: the copy
+                // took the field empty, so it gets the source's identifier.
+                if (!in_array($fieldName, $this->getTranslationSharedFields($table), true)) {
+                    try {
+                        $connection->update($table, [$fieldName => $sourceIdentifier], ['uid' => $newId]);
+                    } catch (Throwable) {
+                        // The field stays empty and the next write of the source record fills it.
+                    }
+                }
+
                 continue;
             }
 
@@ -1478,7 +1531,8 @@ final class DataHandlerHook
         array $fieldArray,
         ?DataHandler $dataHandler,
     ): ?string {
-        if (!in_array($fieldName, $this->getTranslationSharedFields($table), true) && !$this->followsDefaultRecord($table, $fieldName, $id)) {
+        $isShared = in_array($fieldName, $this->getTranslationSharedFields($table), true);
+        if (!$isShared && !$this->followsDefaultRecord($table, $fieldName, $id)) {
             return null;
         }
 
@@ -1505,6 +1559,12 @@ final class DataHandlerHook
      * identifier the translation does not store. The translation then takes the
      * default record's identifier, as for a shared field. Only the state the
      * translation persists counts, never a submitted one.
+     *
+     * The path only assigns the identifier read from the database and queues no
+     * secret operation, so a translation cannot rotate or delete the default
+     * record's secret through it. A value submitted for such a field directly is
+     * removed from the data map before this hook runs
+     * (DataMapProcessor::sanitizeTranslationItem(), lines 386-404).
      */
     private function followsDefaultRecord(string $table, string $fieldName, string|int $id): bool
     {
@@ -1531,7 +1591,7 @@ final class DataHandlerHook
      */
     private function isSharedTranslationField(string $table, string $fieldName, int $uid): bool
     {
-        return in_array($fieldName, $this->getTranslationSharedFields($table), true)
+        return (in_array($fieldName, $this->getTranslationSharedFields($table), true) || $this->followsDefaultRecord($table, $fieldName, $uid))
             && $this->translationSharedSecretResolver->isTranslation($table, $uid);
     }
 
