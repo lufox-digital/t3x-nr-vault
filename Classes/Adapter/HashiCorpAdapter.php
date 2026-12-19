@@ -471,8 +471,10 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
                 return $applied;
             }
 
+            // Unconditional on purpose: the key exists because this call wrote
+            // it, so an absent-only restore would leave that unaudited value.
             if ($previous !== null) {
-                $this->restore($identifier, $previous);
+                $this->kv->write($identifier, $previous);
             } elseif ($rowIsBeingRemoved || !$this->registry->exists($identifier)) {
                 $this->kv->destroy($identifier);
             }
@@ -537,9 +539,14 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     private function restore(string $identifier, #[SensitiveParameter] array $payload): void
     {
         try {
-            // One rule for every restore: the previous value goes back only if
-            // the key is absent. A key that exists was written by somebody
-            // since, whatever made this call fail, and is left as it is.
+            // For the paths where this call destroyed the key (delete, valueless
+            // store): the previous value goes back only if the key is absent.
+            // A key that exists was written by somebody since, whatever made
+            // this call fail, and is left as it is. After a refused valueless
+            // store the absent key gets $previous, which is either the value
+            // the winner already wrote or one the winner's own later put
+            // overwrites, so no ConcurrentModificationException guard is
+            // needed. The undo of this call's own write does not use this.
             if ($this->kv instanceof AtomicKvStoreInterface) {
                 try {
                     $this->kv->create($identifier, $payload);

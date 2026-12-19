@@ -1110,6 +1110,56 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aFailedRowWriteAfterThisCallsOwnWritePutsThePreviousValueBackOnAStoreWithoutAtomicWrites(): void
+    {
+        $adapter = $this->adapter(atomic: false);
+        $this->collectDeprecations(fn (): Secret => $adapter->store($this->envelopeSecret('api_key')));
+
+        $orphan = $this->vault['api_key'];
+        unset($this->rows['api_key']);
+        $this->failRowWrite = true;
+
+        $this->collectDeprecations(function () use ($adapter): void {
+            try {
+                $adapter->store($this->envelopeSecret('api_key', 'adopted'));
+                self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+            } catch (RuntimeException) {
+                // Expected.
+            }
+        });
+
+        self::assertEquals($orphan, $this->vault['api_key'], 'the key this call wrote is not left behind');
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreWhoseWinnerPutsAfterTheRestoreLeavesTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+
+        $this->failRowWrite           = true;
+        $this->failRowWriteAsConflict = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('A refused valueless store must propagate.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        $this->failRowWrite           = false;
+        $this->failRowWriteAsConflict = false;
+        unset($this->rows['api_key']);
+        $adapter->store($this->envelopeSecret('api_key', 'winner'));
+        $winner = $this->vault['api_key'];
+
+        self::assertNotNull($winner);
+        self::assertSame('hashicorp', $this->rows['api_key']->getAdapter());
+        self::assertSame($winner, $this->vaultRead('api_key'), 'the winner put lands after the restore and stays');
+    }
+
+    #[Test]
     public function aStoreWithoutACreateOnlyWriteStillWorksButReportsTheDeprecationOnce(): void
     {
         $deprecations = $this->collectDeprecations(function (): void {
