@@ -953,6 +953,68 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Core resubmits the state it stores; the order of its keys is not
+     * significant, so the same pairs in another order are still a push.
+     */
+    #[Test]
+    public function aPushWithTheSameStatePairsInAnotherOrderIsStillAPush(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)
+            ->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"parent","title":"custom"}'], ['uid' => $translationUid]);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext), 'l10n_state' => '{"title":"custom","api_token":"parent"}'];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+    }
+
+    /**
+     * In a workspace the state is the one of the translation's own version:
+     * the live row is custom, the version follows the default record, whose
+     * draft secret is rotated.
+     */
+    #[Test]
+    public function aPushIsAcceptedWhenTheTranslationsVersionFollowsTheDefaultRecord(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, '');
+        $connection                    = $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE);
+        $connection->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"custom"}'], ['uid' => $translationUid]);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $draft = 'draft-' . bin2hex(random_bytes(8));
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $draft]);
+        $draftId = $this->columnOf(self::SYNCED_TABLE, $this->versionUidOf($defaultUid, self::SYNCED_TABLE), 'api_token');
+        $actionService->modifyRecord(self::SYNCED_TABLE, $translationUid, ['title' => 'Draft translation']);
+        $connection->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"parent"}'], ['uid' => $this->versionUidOf($translationUid, self::SYNCED_TABLE)]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $draftId, $draft)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $draftId, $draft)];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+    }
+
+    /**
      * The clear on the default record is pushed to the translation too: the
      * translation no longer holds a secret afterwards, as on main.
      */

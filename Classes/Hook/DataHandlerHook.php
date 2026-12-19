@@ -750,8 +750,15 @@ final class DataHandlerHook
         }
 
         try {
-            $uid   = (int) $id;
-            $row   = $this->unrestrictedRow($table, ['l10n_state'], ['uid' => $uid]);
+            $uid       = (int) $id;
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            $row       = $this->unrestrictedRow($table, ['t3ver_wsid', 'l10n_state'], ['uid' => $uid]);
+            // In a workspace the state is the one of the translation's own
+            // version, as for storedValueOf(); the live row only where there is none.
+            if ($workspace > 0 && is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
+                $row = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true) ?? $row;
+            }
+
             $state = is_array($row) && is_string($row['l10n_state'] ?? null) ? json_decode($row['l10n_state'], true) : null;
             if (!is_array($state) || ($state[$fieldName] ?? null) !== 'parent') {
                 return false;
@@ -761,7 +768,15 @@ final class DataHandlerHook
             // state in the same save changes what the translation follows.
             if (array_key_exists('l10n_state', $fieldArray)) {
                 $submittedState = is_string($fieldArray['l10n_state']) ? json_decode($fieldArray['l10n_state'], true) : $fieldArray['l10n_state'];
-                if ($submittedState !== $state) { // loose: key order is not significant
+                if (!is_array($submittedState)) {
+                    return false;
+                }
+
+                // The order of the keys is not significant.
+                ksort($submittedState);
+                $storedState = $state;
+                ksort($storedState);
+                if ($submittedState !== $storedState) {
                     return false;
                 }
             }

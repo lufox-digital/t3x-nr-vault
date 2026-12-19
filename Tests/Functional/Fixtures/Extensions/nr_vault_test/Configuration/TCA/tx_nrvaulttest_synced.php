@@ -32,6 +32,7 @@ return [
         'transOrigPointerField' => 'l10n_parent',
         'translationSource'     => 'l10n_source',
         'rootLevel'             => -1,
+        'versioningWS'          => true,
     ],
     'columns' => [
         'sys_language_uid' => [
