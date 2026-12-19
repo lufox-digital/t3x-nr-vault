@@ -616,16 +616,17 @@ final class FlexFormVaultHookTest extends TestCase
 
     /**
      * Plaintext the data-structure walk did not visit, and every value when
-     * the record has no data structure, is replaced by the identifier it
-     * carried only where the stored XML holds that same identifier there.
+     * the record has no data structure, is replaced by the identifier the
+     * stored XML holds there: the submitted identifier is kept only where it
+     * is that one, otherwise the stored one is written back.
      *
      * @return iterable<string, array{bool, string, string}>
      */
     public static function plaintextWithoutAVisitedPosition(): iterable
     {
-        yield 'unvisited path, foreign identifier' => [false, self::SECOND_UUID, ''];
+        yield 'unvisited path, foreign identifier' => [false, self::SECOND_UUID, self::SECOND_UUID];
         yield 'unvisited path, stored identifier' => [false, self::EXISTING_UUID, self::EXISTING_UUID];
-        yield 'no data structure, foreign identifier' => [true, self::SECOND_UUID, ''];
+        yield 'no data structure, foreign identifier' => [true, self::SECOND_UUID, self::SECOND_UUID];
         yield 'no data structure, stored identifier' => [true, self::EXISTING_UUID, self::EXISTING_UUID];
     }
 

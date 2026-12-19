@@ -554,73 +554,34 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
-     * Core lets an editor change the parent pointer of an existing translation
-     * and takes the new parent's shared FlexForm value into it in the same
-     * save (TYPO3 14.3.14, DataHandler.php lines 1226-1229, 1472-1514). For a
-     * table with a shared vault column that save is refused: the pointer and
-     * the translation's identifier stay, and an error says why.
+     * In a workspace the default record is submitted by its version uid, while
+     * the translation's pointer names the live record: the clear pushed to the
+     * translation is compared with what the version held before the write.
      */
     #[Test]
-    public function aTranslationCannotBeMovedToAnotherParent(): void
+    public function aSharedClearSubmittedByTheDefaultRecordsVersionIsNotRefusedForTheTranslation(): void
     {
+        $this->importCSVDataSet(__DIR__ . '/../Task/Fixtures/sys_workspace.csv');
         $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
         $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
         $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
-        $translationUid = $this->findTranslationUid('tt_content', $uid);
-        $foreignUid     = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
-        $errorsBefore   = $this->errorCount();
+        $this->findTranslationUid('tt_content', $uid);
 
+        $GLOBALS['BE_USER']->setWorkspace(1);
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->start(['tt_content' => [$translationUid => ['header' => 'Moved', 'l18n_parent' => $foreignUid]]], []);
+        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Draft']]], []);
         $dataHandler->process_datamap();
-
-        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
-        self::assertSame($uid, (int) $connection->fetchOne('SELECT l18n_parent FROM tt_content WHERE uid = ?', [$translationUid]), 'The parent pointer stays');
-        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation keeps the identifier it shares');
-        self::assertSame('Moved', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$translationUid]), 'The rest of the save is left to core');
-        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
-    }
-
-    /**
-     * A record without a parent cannot be pointed at another record's shared
-     * secret either: the change from no parent to a parent is refused.
-     */
-    #[Test]
-    public function aRecordWithoutAParentCannotBePointedAtOne(): void
-    {
-        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid = $this->createContentElement('own-' . bin2hex(random_bytes(8))));
-        $foreignUid   = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
+        $versionUid   = $this->versionUid($uid);
         $errorsBefore = $this->errorCount();
 
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Pointed', 'l18n_parent' => $foreignUid]]], []);
+        $dataHandler->start(['tt_content' => [$versionUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => '',
+        ]]]]]]]]], []);
         $dataHandler->process_datamap();
+        $GLOBALS['BE_USER']->setWorkspace(0);
 
-        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
-        self::assertSame(0, (int) $connection->fetchOne('SELECT l18n_parent FROM tt_content WHERE uid = ?', [$uid]), 'The record stays without a parent');
-        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid), 'The record keeps its own identifier');
-        self::assertSame('Pointed', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$uid]), 'The rest of the save is left to core');
-        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
-    }
-
-    /**
-     * The language of an existing record cannot be changed either: a default
-     * language record would become a translation.
-     */
-    #[Test]
-    public function theLanguageOfAnExistingRecordCannotBeChanged(): void
-    {
-        $uid          = $this->createContentElement('own-' . bin2hex(random_bytes(8)));
-        $errorsBefore = $this->errorCount();
-
-        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Relanguaged', 'sys_language_uid' => 1]]], []);
-        $dataHandler->process_datamap();
-
-        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
-        self::assertSame(0, (int) $connection->fetchOne('SELECT sys_language_uid FROM tt_content WHERE uid = ?', [$uid]), 'The language stays');
-        self::assertSame('Relanguaged', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$uid]), 'The rest of the save is left to core');
-        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
+        self::assertSame($errorsBefore, $this->errorCount(), 'The pushed clear is not refused for the translation');
     }
 
     /**

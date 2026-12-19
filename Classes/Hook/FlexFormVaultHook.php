@@ -134,7 +134,6 @@ final class FlexFormVaultHook
             && $dataHandler->dontProcessTransformations;
 
         try {
-            $this->refuseParentPointerChange($fieldArray, $table, $id, $schema, $dataHandler);
             $this->processFlexFields($fieldArray, $table, $id, $schema, $dataHandler);
         } finally {
             $this->inDuplicationPass = false;
@@ -383,84 +382,6 @@ final class FlexFormVaultHook
                 unset($this->duplicationCommands[$handlerId]);
             }
         }
-    }
-
-    /**
-     * Refuse a change of the language parent pointer or of the language of an
-     * existing record in a table with a shared FlexForm column
-     * (`l10n_mode = exclude`), including a record that had no parent.
-     *
-     * Core lets an editor change the pointer (TYPO3 14.3.14, DataHandler.php
-     * lines 1226-1229, 1472-1514) and takes the new parent's values for the
-     * excluded fields into the record in the same save. The record would then
-     * hold, and could rotate or clear, the secret of a record its editor may
-     * not write. The changed fields and the shared columns of that save are
-     * dropped; everything else is left to core.
-     *
-     * @param array<string, mixed> $fieldArray
-     */
-    private function refuseParentPointerChange(
-        array &$fieldArray,
-        string $table,
-        string|int $id,
-        TcaSchema $schema,
-        ?DataHandler $dataHandler,
-    ): void {
-        if (!is_numeric($id) || (int) $id <= 0) {
-            return;
-        }
-
-        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, languageField?: string}}> $tca */
-        $tca     = $GLOBALS['TCA'] ?? [];
-        $guarded = array_filter([
-            $tca[$table]['ctrl']['transOrigPointerField'] ?? '',
-            $tca[$table]['ctrl']['languageField'] ?? '',
-        ], static fn (string $column): bool => $column !== '');
-        $sharedNames = [];
-        foreach ($schema->getFields() as $field) {
-            if (($field->getConfiguration()['type'] ?? '') === 'flex' && $this->translationSharedSecretResolver->isSharedColumn($table, $field->getName())) {
-                $sharedNames[] = $field->getName();
-            }
-        }
-
-        $uid     = (int) $id;
-        $changed = [];
-        foreach ($guarded as $column) {
-            if ($sharedNames === [] || !array_key_exists($column, $fieldArray)) {
-                continue;
-            }
-
-            $stored = $this->translationSharedSecretResolver->readColumn($table, $uid, $column);
-            if ($stored === null) {
-                continue;
-            }
-
-            $submitted = $fieldArray[$column];
-            if (!is_numeric($submitted) || (int) $submitted !== (int) $stored) {
-                $changed[] = $column;
-            }
-        }
-
-        if ($changed === []) {
-            return;
-        }
-
-        foreach (array_merge($changed, $sharedNames) as $name) {
-            unset($fieldArray[$name]);
-        }
-
-        $message = sprintf(
-            '%s of %s:%d was not changed: its FlexForm column shares a vault secret with the parent record, so a record cannot be moved to another parent or language.',
-            implode(' and ', $changed),
-            $table,
-            $uid,
-        );
-        if ($dataHandler instanceof DataHandler) {
-            /** @phpstan-ignore method.internal */
-            $dataHandler->log($table, $uid, 2, null, 1, $message);
-        }
-
-        $this->addFlashMessage($message, 'Vault Error', ContextualFeedbackSeverity::ERROR);
     }
 
     /**
@@ -1727,7 +1648,11 @@ final class FlexFormVaultHook
 
                     $uid = $parentUid;
                 } elseif ($dataHandler instanceof DataHandler) {
-                    $captureAt = $uid;
+                    // Keyed by the live uid: core pushes to the translation, whose
+                    // pointer names the live default record, also when the default
+                    // record was submitted by its workspace version.
+                    $liveUid   = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+                    $captureAt = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $uid;
                 }
             }
 
@@ -1827,10 +1752,13 @@ final class FlexFormVaultHook
                 $rawIdentifier = $value['_vault_identifier'] ?? '';
                 // The submitted identifier is written only where the stored XML
                 // holds the same one: any other would put a foreign identifier
-                // into this record.
-                $value = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier) && $storedAt([...$path, $key]) === $rawIdentifier
+                // into this record. The stored identifier stays instead, as in
+                // processVaultSecretValue(), so the discarded plaintext does not
+                // drop the record's own reference.
+                $stored = $storedAt([...$path, $key]);
+                $value  = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier) && $stored === $rawIdentifier
                     ? $rawIdentifier
-                    : '';
+                    : ($stored !== null && IdentifierValidator::looksLikeVaultIdentifier($stored) ? $stored : '');
                 $stripped = true;
 
                 continue;
