@@ -130,15 +130,6 @@ final class AccessControlService implements AccessControlServiceInterface
 
     public function isGranted(VaultPermission $permission): bool
     {
-        // A workspace publish applies a staged change: it reads, rotates and
-        // deletes. The per-secret check that precedes each operation binds the
-        // scope to its identifiers (see hasAccess()).
-        if ($this->workspacePublishScope?->isActive() === true
-            && in_array($permission, [VaultPermission::SecretUse, VaultPermission::SecretRotate, VaultPermission::SecretDelete], true)
-        ) {
-            return true;
-        }
-
         // An active TechnicalActorContext::runAs() scope supersedes every
         // ambient branch below — same precedence as hasAccess().
         $technicalActor = $this->getTechnicalActor();
@@ -174,6 +165,16 @@ final class AccessControlService implements AccessControlServiceInterface
             // permission, even if a stale session reaches this layer.
             if ($this->isBackendUserDisabled($backendUser)) {
                 return false;
+            }
+
+            // A workspace publish applies a staged change: it reads, rotates and
+            // deletes. The per-secret check that precedes each operation binds
+            // the scope to its identifiers (see hasAccess()). Evaluated after
+            // the checks above, so it never opens what they refuse.
+            if ($this->workspacePublishScope?->isActive() === true
+                && in_array($permission, [VaultPermission::SecretUse, VaultPermission::SecretRotate, VaultPermission::SecretDelete], true)
+            ) {
+                return true;
             }
 
             if ($this->adminBypassActive($this->isPrivilegedBackendUser($backendUser))) {
@@ -392,12 +393,6 @@ final class AccessControlService implements AccessControlServiceInterface
      */
     private function hasAccess(Secret $secret, string $permission): bool
     {
-        // The identifiers a workspace publish applies pass, for every tier.
-        // The actor is not replaced: the audit names the publishing user.
-        if ($this->workspacePublishScope?->covers($secret->getIdentifier()) === true) {
-            return true;
-        }
-
         // An active TechnicalActorContext::runAs() scope supersedes every
         // ambient branch below (the unauthenticated CLI placeholder, a
         // hypothetical $GLOBALS['BE_USER'], the frontend fallback): the
@@ -443,6 +438,15 @@ final class AccessControlService implements AccessControlServiceInterface
 
         // Backend user takes precedence
         if ($backendUser instanceof BackendUserAuthentication) {
+            // The identifiers a workspace publish applies pass, for every tier,
+            // but only here: a technical actor, a frontend request, the CLI
+            // placeholder and a disabled user were decided above or are
+            // refused first, and the scope never opens what they refuse. The
+            // actor is not replaced: the audit names the publishing user.
+            if (!$this->isBackendUserDisabled($backendUser) && $this->workspacePublishScope?->covers($secret->getIdentifier()) === true) {
+                return true;
+            }
+
             return $this->hasBackendUserAccess($backendUser, $secret, $permission);
         }
 

@@ -18,7 +18,11 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use Netresearch\NrVault\Security\TechnicalActor;
+use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Core\SystemEnvironmentBuilder;
+use TYPO3\CMS\Core\Http\ServerRequest;
 
 /**
  * What a workspace publish scope grants (#614): the three operations a publish
@@ -132,6 +136,63 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
         ]);
 
         self::assertSame([42, 'backend', 'publisher'], $actor, 'The audit names the publishing user');
+    }
+
+    #[Test]
+    public function aScopeDoesNotOpenWhatADisabledUserIsRefused(): void
+    {
+        $this->setUser(disable: 1);
+
+        $result = $this->scope->run(['live'], fn (): array => [
+            $this->subject->canRead($this->secret('live')),
+            $this->subject->canWrite($this->secret('live')),
+            $this->subject->canDelete($this->secret('live')),
+            $this->subject->isGranted(VaultPermission::SecretRotate),
+        ]);
+
+        self::assertSame([false, false, false, false], $result);
+    }
+
+    #[Test]
+    public function aScopeDoesNotOpenWhatATechnicalActorIsRefused(): void
+    {
+        $actor   = new TechnicalActor(uid: 9, username: 'worker', admin: false, groupIds: []);
+        $context = $this->createStub(TechnicalActorContextInterface::class);
+        $context->method('getCurrentActor')->willReturn($actor);
+        $subject = new AccessControlService($this->createMock(ExtensionConfigurationInterface::class), null, $context, null, $this->scope);
+
+        $result = $this->scope->run(['live'], fn (): array => [
+            $subject->canWrite($this->secret('live')),
+            $subject->canDelete($this->secret('live')),
+            $subject->isGranted(VaultPermission::SecretRotate),
+        ]);
+
+        self::assertSame([false, false, false], $result);
+    }
+
+    #[Test]
+    public function aScopeDoesNotOpenWhatAFrontendRequestIsRefused(): void
+    {
+        $GLOBALS['TYPO3_REQUEST'] = (new ServerRequest('https://example.test/'))
+            ->withAttribute('applicationType', SystemEnvironmentBuilder::REQUESTTYPE_FE);
+
+        $result = $this->scope->run(['live'], fn (): array => [
+            $this->subject->canWrite($this->secret('live')),
+            $this->subject->canDelete($this->secret('live')),
+            $this->subject->isGranted(VaultPermission::SecretDelete),
+        ]);
+
+        self::assertSame([false, false, false], $result);
+    }
+
+    private function setUser(int $disable): void
+    {
+        $backendUser       = $this->createMock(BackendUserAuthentication::class);
+        $backendUser->user = ['uid' => 42, 'username' => 'publisher', 'disable' => $disable];
+        $backendUser->userGroupsUID = [];
+        $backendUser->method('isAdmin')->willReturn(false);
+        $backendUser->method('isSystemMaintainer')->willReturn(false);
+        $GLOBALS['BE_USER'] = $backendUser;
     }
 
     private function secret(string $identifier): Secret
