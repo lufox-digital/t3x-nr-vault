@@ -752,10 +752,12 @@ final class DataHandlerHook
         try {
             $uid       = (int) $id;
             $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
-            $row       = $this->unrestrictedRow($table, ['t3ver_wsid', 'l10n_state'], ['uid' => $uid]);
+            // t3ver_wsid exists only on a workspace-aware table.
+            $aware = $this->workspaceVersionLookup->isWorkspaceAware($table);
+            $row   = $this->unrestrictedRow($table, $aware ? ['t3ver_wsid', 'l10n_state'] : ['l10n_state'], ['uid' => $uid]);
             // In a workspace the state is the one of the translation's own
             // version, as for storedValueOf(); the live row only where there is none.
-            if ($workspace > 0 && is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
+            if ($aware && $workspace > 0 && is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
                 $row = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true) ?? $row;
             }
 

@@ -42,3 +42,9 @@ CREATE TABLE tx_nrvaulttest_synced (
     api_token varchar(255) DEFAULT '' NOT NULL,
     l10n_state text
 );
+
+CREATE TABLE tx_nrvaulttest_syncedplain (
+    title varchar(255) DEFAULT '' NOT NULL,
+    api_token varchar(255) DEFAULT '' NOT NULL,
+    l10n_state text
+);

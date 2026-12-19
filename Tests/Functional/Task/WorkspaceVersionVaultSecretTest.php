@@ -60,6 +60,8 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
 
     private const SYNCED_TABLE = 'tx_nrvaulttest_synced';
 
+    private const SYNCED_PLAIN_TABLE = 'tx_nrvaulttest_syncedplain';
+
     private const WORKSPACE = 1;
 
     private const OTHER_WORKSPACE = 2;
@@ -898,6 +900,27 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * A table without `versioningWS` has no t3ver_* columns: the check of the
+     * pushed value must not select them, or the push is refused.
+     */
+    #[Test]
+    public function aRotateOnTheDefaultRecordReachesATranslationOfATableWithoutWorkspaceSupport(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext, self::SYNCED_PLAIN_TABLE);
+        $identifier                    = $this->columnOf(self::SYNCED_PLAIN_TABLE, $defaultUid, 'api_token');
+        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_PLAIN_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_PLAIN_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_PLAIN_TABLE, $translationUid, 'api_token'), 'The translation holds the default record identifier');
+    }
+
+    /**
      * Without an entry of the default record in the same run, the default
      * record's identifier submitted for the translation is not a push and is
      * refused, whatever the stored state says. Core strips such a value before
@@ -1052,15 +1075,15 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     /**
      * @return array{int, int} default uid, translation uid
      */
-    private function createSynchronizedPair(ActionService $actionService, string $plaintext): array
+    private function createSynchronizedPair(ActionService $actionService, string $plaintext, string $table = self::SYNCED_TABLE): array
     {
-        $created     = $actionService->createNewRecord(self::SYNCED_TABLE, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
-        $createdUids = $created[self::SYNCED_TABLE] ?? null;
+        $created     = $actionService->createNewRecord($table, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
+        $createdUids = $created[$table] ?? null;
         self::assertIsArray($createdUids);
         $defaultUid = $createdUids[0] ?? null;
         self::assertIsInt($defaultUid);
-        $localized     = $actionService->localizeRecord(self::SYNCED_TABLE, $defaultUid, 1);
-        $localizedUids = $localized[self::SYNCED_TABLE] ?? null;
+        $localized     = $actionService->localizeRecord($table, $defaultUid, 1);
+        $localizedUids = $localized[$table] ?? null;
         self::assertIsArray($localizedUids);
         $translationUid = $localizedUids[$defaultUid] ?? null;
         self::assertIsInt($translationUid);
