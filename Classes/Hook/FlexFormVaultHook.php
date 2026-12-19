@@ -32,10 +32,10 @@ use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use WeakMap;
+use WeakReference;
 
 use function array_filter;
 use function array_key_exists;
-use function array_key_last;
 use function array_keys;
 use function array_map;
 use function array_splice;
@@ -102,9 +102,11 @@ final class FlexFormVaultHook
 
     /**
      * The DataHandlers whose command is in flight, innermost last. Core calls
-     * processCmdmap_discardAction() without the DataHandler.
+     * processCmdmap_discardAction() without the DataHandler. Held weakly: a
+     * command that threw never reaches processCmdmap_postProcess(), and its
+     * DataHandler must not stay alive for that.
      *
-     * @var list<DataHandler>
+     * @var list<WeakReference<DataHandler>>
      */
     private array $commandHandlers = [];
 
@@ -352,7 +354,7 @@ final class FlexFormVaultHook
         mixed $value,
         DataHandler $dataHandler,
     ): void {
-        $this->commandHandlers[] = $dataHandler;
+        $this->commandHandlers[] = WeakReference::create($dataHandler);
 
         if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
             $handlerId                             = spl_object_id($dataHandler);
@@ -378,7 +380,7 @@ final class FlexFormVaultHook
         int $uid,
         array $record,
     ): void {
-        $dataHandler = $this->commandHandlers[array_key_last($this->commandHandlers) ?? -1] ?? null;
+        $dataHandler = $this->innermostCommandHandler();
         if (!$dataHandler instanceof DataHandler
             || !$this->tcaSchemaFactory->has($table)
             || !$this->workspaceVersionLookup->isWorkspaceAware($table)
@@ -433,17 +435,31 @@ final class FlexFormVaultHook
     }
 
     /**
-     * Called when all commands of a command map are done: drops what a command
-     * that threw left behind.
+     * Called when a DataHandler starts a command map. A DataHandler is never
+     * nested in itself, so what it still holds from a command that threw before
+     * processCmdmap_postProcess() is left over, and is dropped here. Core has no
+     * try/finally for that, and processCmdmap_afterFinish() is not called after
+     * a throw. The version XML a publish had rewritten before it threw is not
+     * restored; see the known limit of the changelog.
+     */
+    public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $handlerId = spl_object_id($dataHandler);
+        unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
+        $this->forgetCommandHandler($dataHandler);
+    }
+
+    /**
+     * Called when all commands of a command map are done. It runs only after a
+     * command map that did not throw, so it drops what a command that ended
+     * without processCmdmap_postProcess() left behind; after a throw the next
+     * command map of the DataHandler does it in processCmdmap_beforeStart().
      */
     public function processCmdmap_afterFinish(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $handlerId = spl_object_id($dataHandler);
         unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
-        $this->commandHandlers = array_values(array_filter(
-            $this->commandHandlers,
-            static fn (DataHandler $handler): bool => $handler !== $dataHandler,
-        ));
+        $this->forgetCommandHandler($dataHandler);
     }
 
     /**
@@ -472,7 +488,7 @@ final class FlexFormVaultHook
         bool|array $pasteUpdate,
     ): void {
         for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
-            if ($this->commandHandlers[$i] === $dataHandler) {
+            if ($this->commandHandlers[$i]->get() === $dataHandler) {
                 array_splice($this->commandHandlers, $i, 1);
 
                 break;
@@ -532,6 +548,30 @@ final class FlexFormVaultHook
                 unset($this->duplicationCommands[$handlerId]);
             }
         }
+    }
+
+    /**
+     * Forget every command of the DataHandler, and the ones whose DataHandler
+     * is gone.
+     */
+    private function forgetCommandHandler(DataHandler $dataHandler): void
+    {
+        $this->commandHandlers = array_values(array_filter(
+            $this->commandHandlers,
+            static fn (WeakReference $reference): bool => $reference->get() !== null && $reference->get() !== $dataHandler,
+        ));
+    }
+
+    private function innermostCommandHandler(): ?DataHandler
+    {
+        for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
+            $dataHandler = $this->commandHandlers[$i]->get();
+            if ($dataHandler !== null) {
+                return $dataHandler;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1191,6 +1231,27 @@ final class FlexFormVaultHook
     }
 
     /**
+     * Does the path lead to a node, whatever it holds?
+     *
+     * @param array<array-key, mixed> $node
+     * @param list<string>            $path
+     */
+    private function hasPath(array $node, array $path): bool
+    {
+        $current = $node;
+
+        foreach ($path as $key) {
+            if (!is_array($current) || !array_key_exists($key, $current)) {
+                return false;
+            }
+
+            $current = $current[$key];
+        }
+
+        return true;
+    }
+
+    /**
      * Write a string value at a path, leaving the rest of the structure alone.
      * A path that does not exist is left unwritten, unless $createMissing asks
      * for its nodes.
@@ -1708,7 +1769,9 @@ final class FlexFormVaultHook
      * copies the version onto the live row. A secret the version held there
      * is deleted by {@see settleFlexSecretsOfPublishedVersions()}. A version
      * secret at a position where the live record holds none is published as
-     * it is: its record link names the live uid already.
+     * it is: its record link names the live uid already. A live position the
+     * version no longer has, or a version with another data structure, is not
+     * written back.
      *
      * A failure is logged as an error on the DataHandler. It cannot stop the
      * publish: EXT:workspaces publishes in its own processCmdmap() hook.
@@ -1779,32 +1842,62 @@ final class FlexFormVaultHook
             throw new VaultException(sprintf('The FlexForm values of %s.%s could not be compared with the live record.', $table, $column), 1792483203);
         }
 
+        // The live positions are written into a version only where its XML has
+        // them too, under the same data structure. A section item the editor
+        // removed, or a record type that selects another structure, is the
+        // editor's removal: the live identifier stays out of the version, and
+        // the secret is left to the settle step, which deletes it when no row
+        // holds it after the publish.
+        $versionIsEmpty = $versionXml === '';
+        $sameStructure  = $versionIsEmpty;
+        if (!$versionIsEmpty) {
+            $versionStructure = $this->getFlexFormDataStructure(['config' => $configuration], $table, $column, $version, $schema);
+            if ($versionStructure === null) {
+                throw new VaultException(sprintf('The FlexForm values of %s.%s could not be compared with the live record.', $table, $column), 1792483204);
+            }
+
+            $sameStructure = $versionStructure === $dataStructure;
+        }
+
         /** @var array<string, mixed> $liveData */
         $displaced = [];
+        $written   = false;
         foreach ($this->collectVaultSecretPositions($liveData, $dataStructure) as $position) {
             $current = $this->valueAtPath($versionData, $position['path']);
             if ($current === $position['identifier']) {
                 continue;
             }
 
-            $this->setValueAtPath($versionData, $position['path'], $position['identifier'], createMissing: true);
+            if (!$versionIsEmpty && (!$sameStructure || !$this->hasPath($versionData, $position['path']))) {
+                $displaced[] = $position['identifier'];
+
+                continue;
+            }
+
+            $this->setValueAtPath($versionData, $position['path'], $position['identifier'], createMissing: $versionIsEmpty);
             if ($this->valueAtPath($versionData, $position['path']) !== $position['identifier']) {
                 continue;
             }
 
+            $written = true;
             if (IdentifierValidator::looksLikeVaultIdentifier($current)) {
                 $displaced[] = $current;
             }
         }
 
+        // The version's XML is rewritten only when a position was written: the
+        // round trip through the array may reformat it otherwise.
         /** @phpstan-ignore method.internal */
-        $newXml = $this->flexFormTools->flexArray2Xml($versionData);
-        if ($newXml === $versionXml) {
+        $newXml = $written ? $this->flexFormTools->flexArray2Xml($versionData) : $versionXml;
+        if ($newXml === $versionXml && $displaced === []) {
             return;
         }
 
         $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
-        $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
+        if ($newXml !== $versionXml) {
+            $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
+        }
+
         $this->keptLiveFlexSecrets[spl_object_id($dataHandler)][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
     }
 

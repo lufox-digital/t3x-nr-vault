@@ -31,6 +31,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
+use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
@@ -42,6 +43,7 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Utility\ArrayUtility;
+use WeakReference;
 
 /**
  * The workspace paths of the FlexForm hook: a publish keeps the live secret, a
@@ -525,6 +527,117 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $subject = $this->createSubject(connectionPool: $pool);
 
         self::assertNull($this->callPrivate('liveFlexArray', [self::TABLE, self::VERSION_UID, 'flex_a'], $subject));
+    }
+
+    #[Test]
+    public function aSectionItemTheVersionRemovedDoesNotComeBackOnPublish(): void
+    {
+        $this->rows = [
+            self::LIVE_UID    => ['uid' => self::LIVE_UID, 't3ver_oid' => 0, 'flex_a' => $this->sectionXml(self::LIVE_IDENTIFIER)],
+            self::VERSION_UID => ['uid' => self::VERSION_UID, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->sectionXml(null)],
+        ];
+        $this->links[self::LIVE_IDENTIFIER] = $this->link(self::LIVE_UID);
+        $subject                            = $this->createSubject(flexFormTools: $this->sectionFlexTools());
+
+        $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
+        $this->versionRowCount = 0;
+        $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
+
+        self::assertSame([], $this->updates->getArrayCopy(), 'The removed item must not be written back into the version');
+        self::assertSame([self::LIVE_IDENTIFIER], $this->deleted, 'Its secret goes with the removal when no row holds it');
+    }
+
+    #[Test]
+    public function aSectionItemTheVersionKeptKeepsTheLiveSecret(): void
+    {
+        $this->rows = [
+            self::LIVE_UID    => ['uid' => self::LIVE_UID, 't3ver_oid' => 0, 'flex_a' => $this->sectionXml(self::LIVE_IDENTIFIER)],
+            self::VERSION_UID => ['uid' => self::VERSION_UID, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->sectionXml(self::VERSION_IDENTIFIER)],
+        ];
+        $subject = $this->createSubject(flexFormTools: $this->sectionFlexTools());
+
+        $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
+
+        self::assertSame(['xml:' . self::LIVE_IDENTIFIER], $this->updates->getArrayCopy());
+    }
+
+    #[Test]
+    public function aVersionWithAnotherDataStructureIsNotWrittenInto(): void
+    {
+        $this->seedPublish();
+        $this->links[self::LIVE_IDENTIFIER] = $this->link(self::LIVE_UID);
+        $tools                              = self::createStub(FlexFormTools::class);
+        $tools->method('getDataStructureIdentifier')->willReturnCallback(
+            /** @param array<string, mixed> $row */
+            static fn (array $configuration, string $table, string $field, array $row): string => ($row['uid'] ?? null) === self::VERSION_UID ? 'other-ds' : 'vault-ds',
+        );
+        $vaultStructure = ['sheets' => ['sDEF' => ['ROOT' => ['el' => ['secret0' => ['config' => ['type' => 'input', 'renderType' => 'vaultSecret']]]]]]];
+        $tools->method('parseDataStructureByIdentifier')->willReturnCallback(
+            static fn (string $identifier): array => $identifier === 'vault-ds' ? $vaultStructure : ['sheets' => ['sDEF' => ['ROOT' => ['el' => []]]]],
+        );
+        $tools->method('flexArray2Xml')->willReturn('xml:written');
+        $subject = $this->createSubject(flexFormTools: $tools);
+
+        $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
+        $this->versionRowCount = 0;
+        $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
+
+        self::assertSame([], $this->updates->getArrayCopy());
+        self::assertSame([self::LIVE_IDENTIFIER], $this->deleted);
+    }
+
+    #[Test]
+    public function aDataHandlerWhoseCommandThrewIsNotKeptAlive(): void
+    {
+        $dataHandler = (new ReflectionClass(DataHandler::class))->newInstanceWithoutConstructor();
+        $reference   = WeakReference::create($dataHandler);
+        $this->subject->processCmdmap_preProcess('delete', self::TABLE, self::VERSION_UID, null, $dataHandler);
+
+        unset($dataHandler);
+        gc_collect_cycles();
+
+        self::assertNull($reference->get());
+    }
+
+    #[Test]
+    public function whatACommandThatThrewLeftBehindIsDroppedWhenTheDataHandlerStartsTheNextCommandMap(): void
+    {
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
+        $this->subject->processCmdmap_preProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler);
+        $this->subject->processCmdmap_discardAction(self::TABLE, self::VERSION_UID, ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
+
+        $this->subject->processCmdmap_beforeStart($this->dataHandler);
+        $this->subject->processCmdmap_postProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler, false);
+
+        self::assertSame([], $this->deleted);
+    }
+
+    private function sectionXml(?string $identifier): string
+    {
+        $item = $identifier === null ? '' : '<section index="1"><itemType index="endpoint"><el index="el"><field index="token"><value index="vDEF">' . $identifier . '</value></field></el></itemType></section>';
+
+        return '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="endpoints"><el index="el">' . $item . '</el></field></language></sheet></data></T3FlexForms>';
+    }
+
+    private function sectionFlexTools(): FlexFormTools
+    {
+        $tools = self::createStub(FlexFormTools::class);
+        $tools->method('getDataStructureIdentifier')->willReturn('section-ds');
+        $tools->method('parseDataStructureByIdentifier')->willReturn([
+            'sheets' => ['sDEF' => ['ROOT' => ['el' => ['endpoints' => [
+                'section' => '1',
+                'el'      => ['endpoint' => ['el' => ['token' => ['config' => ['type' => 'input', 'renderType' => 'vaultSecret']]]]],
+            ]]]]],
+        ]);
+        $tools->method('flexArray2Xml')->willReturnCallback(
+            static function (array $data): string {
+                $value = $data['data']['sDEF']['lDEF']['endpoints']['el'][1]['endpoint']['el']['token']['vDEF'] ?? '';
+
+                return 'xml:' . (is_string($value) ? $value : '');
+            },
+        );
+
+        return $tools;
     }
 
     private function seedPublish(int $versionOid = self::LIVE_UID): void
