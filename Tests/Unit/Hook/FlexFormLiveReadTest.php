@@ -74,13 +74,13 @@ final class FlexFormLiveReadTest extends TestCase
             self::createStub(TcaSchemaFactory::class),
             self::createStub(LoggerInterface::class),
         ));
-        $subject = new ReflectionClass(FlexFormVaultHook::class)->newInstanceWithoutConstructor();
+        $subject = (new ReflectionClass(FlexFormVaultHook::class))->newInstanceWithoutConstructor();
         (function () use ($resolver): void {
             /** @phpstan-ignore property.readOnlyAssignOutOfClass */
             $this->translationSharedSecretResolver = $resolver;
         })->call($subject);
 
-        $liveValue = new ReflectionMethod($subject, 'liveFlexArray')->invoke($subject, 'tx_versioned', 7, 'settings');
+        $liveValue = (new ReflectionMethod($subject, 'liveFlexArray'))->invoke($subject, 'tx_versioned', 7, 'settings');
 
         return is_array($liveValue) ? $liveValue : null;
     }

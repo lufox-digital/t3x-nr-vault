@@ -60,9 +60,9 @@ final class FlexFormWorkspaceSecretTest extends TestCase
 
     private const VERSION_UID = 20;
 
-    private const LIVE_SECRET = '01937b6e-4b6c-7abc-8def-0123456789ab';
+    private const LIVE_IDENTIFIER = '01937b6e-4b6c-7abc-8def-0123456789ab';
 
-    private const VERSION_SECRET = '01234567-89ab-7cde-8f01-23456789abcd';
+    private const VERSION_IDENTIFIER = '01234567-89ab-7cde-8f01-23456789abcd';
 
     protected TcaSchemaFactory&MockObject $tcaSchemaFactory;
 
@@ -151,11 +151,11 @@ final class FlexFormWorkspaceSecretTest extends TestCase
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
 
-        self::assertSame(['xml:' . self::LIVE_SECRET], $this->updates->getArrayCopy(), 'The version must carry the live identifier before core copies it');
+        self::assertSame(['xml:' . self::LIVE_IDENTIFIER], $this->updates->getArrayCopy(), 'The version must carry the live identifier before core copies it');
 
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
-        self::assertSame($this->flexXml(self::VERSION_SECRET), $this->updates[1] ?? null, 'A version core did not publish gets its XML back');
+        self::assertSame($this->flexXml(self::VERSION_IDENTIFIER), $this->updates[1] ?? null, 'A version core did not publish gets its XML back');
         self::assertSame([], $this->deleted, 'Nothing is deleted while the version row exists');
     }
 
@@ -163,20 +163,20 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     public function aSecretTheVersionHeldIsDeletedWhenCorePublishedItAndItsLinkNamesTheLiveRecord(): void
     {
         $this->seedPublish();
-        $this->links[self::VERSION_SECRET] = $this->link(self::LIVE_UID);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::LIVE_UID);
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'publish', 'swapWith' => self::VERSION_UID], $this->dataHandler);
         $this->versionRowCount = 0;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
-        self::assertSame([self::VERSION_SECRET], $this->deleted);
+        self::assertSame([self::VERSION_IDENTIFIER], $this->deleted);
     }
 
     #[Test]
     public function aSecretLinkedToAnotherRecordIsNotDeletedAndTheSkipIsLogged(): void
     {
         $this->seedPublish();
-        $this->links[self::VERSION_SECRET] = $this->link(999);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(999);
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
         $this->versionRowCount = 0;
@@ -191,8 +191,8 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     public function aSecretAnotherRowStillHoldsIsNotDeleted(): void
     {
         $this->seedPublish();
-        $this->links[self::VERSION_SECRET] = $this->link(self::LIVE_UID);
-        $this->embeddedCount               = 1;
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::LIVE_UID);
+        $this->embeddedCount                   = 1;
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
         $this->versionRowCount = 0;
@@ -221,10 +221,10 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     public function aFailingDeleteIsLoggedOnTheDataHandler(): void
     {
         $this->seedPublish();
-        $this->links[self::VERSION_SECRET] = $this->link(self::LIVE_UID);
-        $vault                             = $this->createMock(VaultServiceInterface::class);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::LIVE_UID);
+        $vault                                 = $this->createMock(VaultServiceInterface::class);
         $vault->method('exists')->willReturn(true);
-        $vault->method('getMetadata')->willReturn(SecretDetails::fromSecret(new Secret(identifier: self::VERSION_SECRET, metadata: $this->link(self::LIVE_UID))));
+        $vault->method('getMetadata')->willReturn(SecretDetails::fromSecret(new Secret(identifier: self::VERSION_IDENTIFIER, metadata: $this->link(self::LIVE_UID))));
         $vault->method('delete')->willThrowException(new RuntimeException('synthetic failure'));
         $subject = $this->createSubject($vault);
 
@@ -318,7 +318,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->versionRowCount = 0;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
-        self::assertSame(['xml:' . self::LIVE_SECRET], $this->updates->getArrayCopy());
+        self::assertSame(['xml:' . self::LIVE_IDENTIFIER], $this->updates->getArrayCopy());
         self::assertSame([], $this->deleted);
     }
 
@@ -351,28 +351,28 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function discardingAVersionDeletesTheSecretOnlyItHeld(): void
     {
-        $this->links[self::VERSION_SECRET] = $this->link(self::VERSION_UID);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
 
-        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)]);
+        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
 
-        self::assertSame([self::VERSION_SECRET], $this->deleted);
+        self::assertSame([self::VERSION_IDENTIFIER], $this->deleted);
     }
 
     #[Test]
     public function discardingByTheLiveUidFindsTheVersionOfTheUsersWorkspace(): void
     {
-        $this->links[self::VERSION_SECRET] = $this->link(self::VERSION_UID);
-        $this->versionRow                  = ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)];
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
+        $this->versionRow                      = ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)];
 
-        $this->discard(['uid' => self::LIVE_UID, 't3ver_wsid' => 0, 'flex_a' => $this->flexXml(self::LIVE_SECRET)]);
+        $this->discard(['uid' => self::LIVE_UID, 't3ver_wsid' => 0, 'flex_a' => $this->flexXml(self::LIVE_IDENTIFIER)]);
 
-        self::assertSame([self::VERSION_SECRET], $this->deleted);
+        self::assertSame([self::VERSION_IDENTIFIER], $this->deleted);
     }
 
     #[Test]
     public function discardingALiveRecordWithoutAVersionDeletesNothing(): void
     {
-        $this->discard(['uid' => self::LIVE_UID, 't3ver_wsid' => 0, 'flex_a' => $this->flexXml(self::LIVE_SECRET)]);
+        $this->discard(['uid' => self::LIVE_UID, 't3ver_wsid' => 0, 'flex_a' => $this->flexXml(self::LIVE_IDENTIFIER)]);
 
         self::assertSame([], $this->deleted);
     }
@@ -380,9 +380,9 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function discardingAVersionKeepsASecretLinkedToAnotherRecord(): void
     {
-        $this->links[self::VERSION_SECRET] = $this->link(999);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(999);
 
-        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)]);
+        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
 
         self::assertSame([], $this->deleted);
         self::assertCount(1, $this->logged);
@@ -391,11 +391,11 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function aSecretOfADiscardedVersionIsLinkedToTheLiveUidAsWell(): void
     {
-        $this->links[self::VERSION_SECRET] = $this->link(self::LIVE_UID);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::LIVE_UID);
 
-        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)]);
+        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
 
-        self::assertSame([self::VERSION_SECRET], $this->deleted);
+        self::assertSame([self::VERSION_IDENTIFIER], $this->deleted);
     }
 
     /**
@@ -428,7 +428,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $tools->method('getDataStructureIdentifier')->willThrowException(new Exception('no structure'));
         $subject = $this->createSubject(flexFormTools: $tools);
 
-        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)], $subject);
+        $this->discard(['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)], $subject);
 
         self::assertSame([], $this->deleted);
         self::assertCount(1, $this->logged);
@@ -437,8 +437,8 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function aDiscardOutsideACommandOrOfATableWithoutVersionsCollectsNothing(): void
     {
-        $record                            = ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)];
-        $this->links[self::VERSION_SECRET] = $this->link(self::VERSION_UID);
+        $record                                = ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)];
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
 
         $this->subject->processCmdmap_discardAction(self::TABLE, self::VERSION_UID, $record);
         $this->subject->processCmdmap_preProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler);
@@ -453,9 +453,9 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function whatACommandThatThrewLeftBehindIsDroppedWhenTheCommandMapEnds(): void
     {
-        $this->links[self::VERSION_SECRET] = $this->link(self::VERSION_UID);
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
         $this->subject->processCmdmap_preProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler);
-        $this->subject->processCmdmap_discardAction(self::TABLE, self::VERSION_UID, ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_SECRET)]);
+        $this->subject->processCmdmap_discardAction(self::TABLE, self::VERSION_UID, ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
 
         $this->subject->processCmdmap_afterFinish($this->dataHandler);
         $this->subject->processCmdmap_postProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler, false);
@@ -479,11 +479,11 @@ final class FlexFormWorkspaceSecretTest extends TestCase
      */
     public static function liveIdentifiers(): iterable
     {
-        yield 'the submitted value is the live identifier' => [self::LIVE_SECRET, self::LIVE_SECRET, self::VERSION_SECRET, true];
-        yield 'the stored value is the live identifier' => [self::LIVE_SECRET, self::VERSION_SECRET, self::LIVE_SECRET, true];
-        yield 'the live position is unreadable' => [null, self::VERSION_SECRET, self::VERSION_SECRET, true];
-        yield 'the live record holds none there' => ['', self::VERSION_SECRET, null, false];
-        yield 'neither value is the live identifier' => [self::LIVE_SECRET, self::VERSION_SECRET, self::VERSION_SECRET, false];
+        yield 'the submitted value is the live identifier' => [self::LIVE_IDENTIFIER, self::LIVE_IDENTIFIER, self::VERSION_IDENTIFIER, true];
+        yield 'the stored value is the live identifier' => [self::LIVE_IDENTIFIER, self::VERSION_IDENTIFIER, self::LIVE_IDENTIFIER, true];
+        yield 'the live position is unreadable' => [null, self::VERSION_IDENTIFIER, self::VERSION_IDENTIFIER, true];
+        yield 'the live record holds none there' => ['', self::VERSION_IDENTIFIER, null, false];
+        yield 'neither value is the live identifier' => [self::LIVE_IDENTIFIER, self::VERSION_IDENTIFIER, self::VERSION_IDENTIFIER, false];
     }
 
     #[Test]
@@ -502,10 +502,10 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     #[Test]
     public function aWriteInTheLiveWorkspaceIsNeverRefused(): void
     {
-        $fieldData                             = ['vDEF' => self::LIVE_SECRET];
+        $fieldData                             = ['vDEF' => self::LIVE_IDENTIFIER];
         $this->dataHandler->BE_USER->workspace = 0;
 
-        $result = $this->callPrivate('refusesWorkspaceChange', [&$fieldData, self::TABLE, self::LIVE_UID, 'flex_a', 'sDEF/secret0', self::LIVE_SECRET, static fn (): string => self::LIVE_SECRET, static fn (): string => self::LIVE_SECRET, $this->dataHandler]);
+        $result = $this->callPrivate('refusesWorkspaceChange', [&$fieldData, self::TABLE, self::LIVE_UID, 'flex_a', 'sDEF/secret0', self::LIVE_IDENTIFIER, static fn (): string => self::LIVE_IDENTIFIER, static fn (): string => self::LIVE_IDENTIFIER, $this->dataHandler]);
 
         self::assertFalse($result);
     }
@@ -530,8 +530,8 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     private function seedPublish(int $versionOid = self::LIVE_UID): void
     {
         $this->rows = [
-            self::LIVE_UID    => ['uid' => self::LIVE_UID, 't3ver_oid' => 0, 'flex_a' => $this->flexXml(self::LIVE_SECRET)],
-            self::VERSION_UID => ['uid' => self::VERSION_UID, 't3ver_oid' => $versionOid, 'flex_a' => $this->flexXml(self::VERSION_SECRET)],
+            self::LIVE_UID    => ['uid' => self::LIVE_UID, 't3ver_oid' => 0, 'flex_a' => $this->flexXml(self::LIVE_IDENTIFIER)],
+            self::VERSION_UID => ['uid' => self::VERSION_UID, 't3ver_oid' => $versionOid, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)],
         ];
     }
 
@@ -564,7 +564,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
      */
     private function callPrivate(string $method, array $arguments, ?FlexFormVaultHook $subject = null): mixed
     {
-        return new ReflectionMethod(FlexFormVaultHook::class, $method)->invokeArgs($subject ?? $this->subject, $arguments);
+        return (new ReflectionMethod(FlexFormVaultHook::class, $method))->invokeArgs($subject ?? $this->subject, $arguments);
     }
 
     private function flexXml(string $value): string
