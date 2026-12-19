@@ -32,6 +32,11 @@ CREATE TABLE tx_nrvaulttest_versioned (
     api_key varchar(255) DEFAULT '' NOT NULL
 );
 
+CREATE TABLE tx_nrvaulttest_versionedflex (
+    title varchar(255) DEFAULT '' NOT NULL,
+    settings mediumtext
+);
+
 CREATE TABLE tx_nrvaulttest_versionedl10n (
     title varchar(255) DEFAULT '' NOT NULL,
     api_token varchar(255) DEFAULT '' NOT NULL

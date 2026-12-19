@@ -161,15 +161,21 @@ final class FlexFormVaultHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        // Process pending FlexForm secrets
-        $pendingForRecord = $this->pendingFlexSecrets[$table][$id] ?? [];
+        // Process pending FlexForm secrets. The write that creates a workspace
+        // version was captured under the live uid, and core reports it under
+        // the uid of the version it created.
+        $pendingKey = $id;
+        if (!isset($this->pendingFlexSecrets[$table][$id]) && $uid > 0 && $this->workspaceVersionLookup->isWorkspaceAware($table)) {
+            $liveUid    = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+            $pendingKey = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $id;
+        }
 
-        foreach ($pendingForRecord as $secretData) {
+        foreach ($this->pendingFlexSecrets[$table][$pendingKey] ?? [] as $secretData) {
             $this->storeFlexFormSecret($secretData, $table, $uid, $dataHandler);
         }
 
         // Clean up
-        unset($this->pendingFlexSecrets[$table][$id]);
+        unset($this->pendingFlexSecrets[$table][$pendingKey]);
     }
 
     /**
@@ -1111,6 +1117,15 @@ final class FlexFormVaultHook
 
             return $this->valueAtPath($stored, array_map(strval(...), $path));
         };
+        // The XML the live record stores, read once and only in a workspace,
+        // where a position that holds a secret there cannot be changed. Null
+        // when it cannot be read.
+        $live   = false;
+        $liveAt = function (array $path) use (&$live, $table, $id, $flexFieldName): ?string {
+            $live = $live === false ? $this->liveFlexArray($table, $id, $flexFieldName) : $live;
+
+            return $live === null ? null : $this->valueAtPath($live, array_map(strval(...), $path));
+        };
         $pendingBefore = count($this->pendingFlexSecrets[$table][$id] ?? []);
 
         $dataStructure = $this->getFlexFormDataStructure(
@@ -1133,7 +1148,7 @@ final class FlexFormVaultHook
         $this->walkVaultSecretElements(
             $data,
             $dataStructure,
-            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt): void {
+            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt, $liveAt): void {
                 $this->processVaultSecretValue(
                     $fieldData,
                     $table,
@@ -1143,6 +1158,7 @@ final class FlexFormVaultHook
                     $fieldPath,
                     static fn (): ?string => $storedAt([...$keyPath, 'vDEF']),
                     $dataHandler,
+                    static fn (): ?string => $liveAt([...$keyPath, 'vDEF']),
                 );
             },
         );
@@ -1246,6 +1262,7 @@ final class FlexFormVaultHook
      *
      * @param array<mixed, mixed> $fieldData
      * @param Closure(): ?string  $storedIdentifier the identifier the record stores at this position, null when unreadable
+     * @param Closure(): ?string  $liveIdentifier   the identifier the live record stores at this position, empty when it has none, null when unreadable
      */
     private function processVaultSecretValue(
         array &$fieldData,
@@ -1256,6 +1273,7 @@ final class FlexFormVaultHook
         string $fieldPath,
         Closure $storedIdentifier,
         ?DataHandler $dataHandler = null,
+        ?Closure $liveIdentifier = null,
     ): void {
         $value = $fieldData['vDEF'] ?? '';
 
@@ -1320,6 +1338,14 @@ final class FlexFormVaultHook
                 $storedIdentifier();
             }
 
+            // In a workspace the write goes to a version, and publishing never
+            // changes a live secret: a secret the live record holds can only
+            // be changed in the live workspace (#604). A new secret, where the
+            // live record has none, is stored for the version.
+            if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
             $vaultIdentifier = $isNewSecret ? IdentifierValidator::generateUuid() : $existingIdentifier;
 
             $this->pendingFlexSecrets[$table][$id][] = $isNewSecret
@@ -1358,6 +1384,10 @@ final class FlexFormVaultHook
         // identifier still present means the user explicitly cleared the field,
         // so delete the stored secret.
         if ($existingIdentifier !== '') {
+            if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
             $this->pendingFlexSecrets[$table][$id][] = FlexFormPendingSecret::createUpdate(
                 $flexFieldName,
                 $sheetName,
@@ -1442,6 +1472,81 @@ final class FlexFormVaultHook
         }
 
         unset($sectionItem);
+    }
+
+    /**
+     * Is this write, made in a workspace, a change of a secret the live record
+     * holds at this position? Then the position keeps what the record stores,
+     * and the refusal is logged as an error on the DataHandler, which the
+     * editor sees: an existing secret can only be changed in the live
+     * workspace. A live record that cannot be read refuses the write too.
+     *
+     * @param array<mixed, mixed> $fieldData
+     * @param Closure(): ?string  $storedIdentifier
+     * @param Closure(): ?string  $liveIdentifier
+     */
+    private function refusesWorkspaceChange(
+        array &$fieldData,
+        string $table,
+        string|int $id,
+        string $flexFieldName,
+        string $fieldPath,
+        Closure $storedIdentifier,
+        ?Closure $liveIdentifier,
+        ?DataHandler $dataHandler,
+    ): bool {
+        if (!$dataHandler instanceof DataHandler || !$liveIdentifier instanceof Closure || $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) <= 0) {
+            return false;
+        }
+
+        if ($liveIdentifier() === '') {
+            return false;
+        }
+
+        $fieldData['vDEF'] = $storedIdentifier() ?? '';
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(
+            $table,
+            is_numeric($id) ? (int) $id : 0,
+            2,
+            null,
+            1,
+            'Vault field "' . $fieldPath . '" of "' . $flexFieldName . '" was not saved: an existing secret can only be changed in the live workspace.'
+            . ' The other fields of the record are saved as usual.',
+        );
+
+        return true;
+    }
+
+    /**
+     * The FlexForm value of the live record of a write, as an array: the row
+     * itself when it is live, the record a version belongs to otherwise. An
+     * empty array where there is none (a record that exists only in a
+     * workspace, or a new one). Null when the stored value cannot be read.
+     *
+     * @return array<array-key, mixed>|null
+     */
+    private function liveFlexArray(string $table, string|int $id, string $flexFieldName): ?array
+    {
+        if (!is_numeric($id) || (int) $id <= 0) {
+            return [];
+        }
+
+        try {
+            $uid       = (int) $id;
+            $workspace = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_wsid');
+            if (is_numeric($workspace) && (int) $workspace > 0) {
+                $liveUid = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+                $uid     = is_numeric($liveUid) ? (int) $liveUid : 0;
+            }
+
+            $xml   = $uid > 0 ? $this->translationSharedSecretResolver->readColumn($table, $uid, $flexFieldName) : null;
+            $array = $xml !== null && $xml !== '' ? GeneralUtility::xml2arrayProcess($xml) : [];
+
+            return is_array($array) ? $array : null;
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
