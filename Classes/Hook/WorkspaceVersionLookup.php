@@ -209,7 +209,9 @@ final readonly class WorkspaceVersionLookup
      */
     public function discardedInlineChildren(string $table, array $version, int $workspace): iterable
     {
-        yield from $this->walkInlineChildren($table, $version, $workspace, []);
+        $seen = [];
+
+        yield from $this->walkInlineChildren($table, $version, $workspace, $seen);
     }
 
     /**
@@ -256,11 +258,11 @@ final readonly class WorkspaceVersionLookup
 
     /**
      * @param array<string, mixed> $version
-     * @param array<string, true>  $seen    "table:uid" of the versions already visited
+     * @param array<string, true>  $seen    "table:uid" of the versions already visited, shared by the whole walk so that converging relations visit a row once
      *
      * @return iterable<array{table: string, row: array<string, mixed>}>
      */
-    private function walkInlineChildren(string $table, array $version, int $workspace, array $seen): iterable
+    private function walkInlineChildren(string $table, array $version, int $workspace, array &$seen): iterable
     {
         $uid = $version['uid'] ?? null;
         if (!is_numeric($uid) || isset($seen[$table . ':' . $uid])) {
@@ -296,7 +298,7 @@ final readonly class WorkspaceVersionLookup
 
                 // A live child has no version row here, or its version row is
                 // listed itself, and core discards that one.
-                if ((int) $childWorkspace !== $workspace) {
+                if ((int) $childWorkspace !== $workspace || isset($seen[$foreignTable . ':' . $childUid])) {
                     continue;
                 }
 
