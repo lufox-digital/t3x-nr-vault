@@ -898,6 +898,61 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Without an entry of the default record in the same run, the default
+     * record's identifier submitted for the translation is not a push and is
+     * refused, whatever the stored state says. Core strips such a value before
+     * the hook runs; the hook is called directly here so the check is tested
+     * without relying on that.
+     */
+    #[Test]
+    public function theDefaultRecordsIdentifierSubmittedDirectlyForASynchronizedTranslationIsRefused(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $errorsBefore                  = $this->errorLogEntries();
+        $dataHandler                   = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $fieldArray = ['api_token' => $this->changedValue('hijacked', $identifier, $plaintext)];
+
+        $this->get(DataHandlerHook::class)->processDatamap_preProcessFieldArray($fieldArray, self::SYNCED_TABLE, $translationUid, $dataHandler);
+
+        self::assertSame($errorsBefore + 1, $this->errorLogEntries(), 'The direct submission is refused with an error');
+        self::assertArrayNotHasKey('api_token', $fieldArray, 'The field is dropped');
+    }
+
+    /**
+     * A push is the default record's entry reaching the translation unchanged:
+     * a request that changes the translation's own language state in the same
+     * save is not one.
+     */
+    #[Test]
+    public function aPushThatComesWithAChangeOfTheTranslationsStateIsRefused(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $dataHandler                   = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The plain push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+
+        $withState = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext), 'l10n_state' => '{"api_token":"custom"}'];
+        $hook->processDatamap_preProcessFieldArray($withState, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        self::assertSame($errorsBefore + 1, $this->errorLogEntries(), 'A push together with a state change is refused');
+        self::assertArrayNotHasKey('api_token', $withState);
+    }
+
+    /**
      * The clear on the default record is pushed to the translation too: the
      * translation no longer holds a secret afterwards, as on main.
      */

@@ -262,7 +262,7 @@ final class DataHandlerHook
             // An update acts on the identifier the record itself stores, never on
             // the one the form submits: a foreign identifier would rotate or
             // delete another record's secret.
-            if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, $pending, $id, $dataHandler)) {
+            if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, $pending, $id, $dataHandler, $fieldArray)) {
                 unset($fieldArray[$fieldName]);
                 continue;
             }
@@ -683,8 +683,10 @@ final class DataHandlerHook
      * would rotate or delete another record's secret and write it into this
      * one. Refused writes are logged as an error the editor sees; a failing
      * lookup refuses too. A new secret submits no identifier and passes.
+     *
+     * @param array<string, mixed> $fieldArray
      */
-    private function submittedIdentifierBelongsToRecord(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler): bool
+    private function submittedIdentifierBelongsToRecord(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler, array $fieldArray = []): bool
     {
         if ($pending->isNew || $pending->identifier === '') {
             return true;
@@ -705,7 +707,7 @@ final class DataHandlerHook
             return true;
         }
 
-        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id, $dataHandler)) {
+        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id, $dataHandler, $fieldArray)) {
             // Not an error: the entry stays in the data map and is processed as
             // for any rotate or clear, so the translation follows the default record.
             return true;
@@ -733,10 +735,17 @@ final class DataHandlerHook
      * the field is `parent` (TYPO3 14.3.14, DataMapProcessor.php lines
      * 497-515). That identifier is the default record's, so it is not an
      * error.
+     *
+     * @param array<string, mixed> $fieldArray
      */
-    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler): bool
+    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler, array $fieldArray): bool
     {
-        if (!is_numeric($id) || (int) $id <= 0) {
+        // Only an identifier the default record submitted in this run counts;
+        // what its column stores is not enough. A request that changes the
+        // translation's own state to something else is not a push either. Core strips a value
+        // submitted directly for such a field (DataMapProcessor::
+        // sanitizeTranslationItem()); this check does not rely on that.
+        if (!$dataHandler instanceof DataHandler || !is_numeric($id) || (int) $id <= 0) {
             return false;
         }
 
@@ -748,18 +757,24 @@ final class DataHandlerHook
                 return false;
             }
 
+            // Core resubmits the state it stores with a push; a different
+            // state in the same save changes what the translation follows.
+            if (array_key_exists('l10n_state', $fieldArray)) {
+                $submittedState = is_string($fieldArray['l10n_state']) ? json_decode($fieldArray['l10n_state'], true) : $fieldArray['l10n_state'];
+                if ($submittedState !== $state) { // loose: key order is not significant
+                    return false;
+                }
+            }
+
             $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, []);
 
             if ($parentUid <= 0) {
                 return false;
             }
 
-            // The default record is written first: a clear has emptied its
-            // field by now, so what it submitted in this run counts as well.
-            $submitted = $dataHandler instanceof DataHandler ? ($this->submittedIdentifiers[spl_object_id($dataHandler)][$table][$parentUid][$fieldName] ?? null) : null;
-
-            return $submitted === $identifier
-                || $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName) === $identifier;
+            // The default record is written first, so a clear has emptied its
+            // field by now: the comparison is with what it submitted.
+            return ($this->submittedIdentifiers[spl_object_id($dataHandler)][$table][$parentUid][$fieldName] ?? null) === $identifier;
         } catch (Throwable) {
             return false;
         }
