@@ -1651,7 +1651,10 @@ final class FlexFormVaultHook
                     // Keyed by the live uid: core pushes to the translation, whose
                     // pointer names the live default record, also when the default
                     // record was submitted by its workspace version.
-                    $liveUid   = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+                    // t3ver_oid exists only on a workspace-aware table.
+                    $liveUid = $this->workspaceVersionLookup->isWorkspaceAware($table)
+                        ? $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid')
+                        : null;
                     $captureAt = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $uid;
                 }
             }

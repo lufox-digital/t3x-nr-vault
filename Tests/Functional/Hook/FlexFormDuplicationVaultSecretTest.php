@@ -311,6 +311,32 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * A table without `versioningWS` has no `t3ver_oid` column: an unchanged
+     * save, a rotate and a clear on its default record must not fail on it.
+     */
+    #[Test]
+    public function aTableWithoutWorkspaceSupportSavesRotatesAndClearsTheSharedColumn(): void
+    {
+        $plaintext  = 'flexform-plain-' . bin2hex(random_bytes(8));
+        $uid        = $this->createFlexRecord($plaintext);
+        $identifier = $this->fetchFlexIdentifier(self::HARD_DELETE_TABLE, self::HARD_DELETE_COLUMN, $uid);
+        $save       = fn (string $value, string $checksum) => $this->runDataHandler([self::HARD_DELETE_TABLE => [$uid => [self::HARD_DELETE_COLUMN => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $value, '_vault_identifier' => $identifier, '_vault_checksum' => $checksum,
+        ]]]]]]]]]);
+        $vault = $this->get(VaultServiceInterface::class);
+
+        $save('', 'checksum');
+        self::assertSame($identifier, $this->fetchFlexIdentifier(self::HARD_DELETE_TABLE, self::HARD_DELETE_COLUMN, $uid), 'An unchanged save keeps the identifier');
+
+        $rotated = 'flexform-rotated-' . bin2hex(random_bytes(8));
+        $save($rotated, 'checksum');
+        self::assertSame($rotated, $vault->retrieve($identifier), 'The rotate is stored');
+
+        $save('', '');
+        self::assertNull($vault->retrieve($identifier), 'The clear deletes the secret');
+    }
+
+    /**
      * Only the positions the data structure configures with renderType
      * `vaultSecret` get a clone. An identifier of an existing secret in an
      * ordinary element is content the copy keeps verbatim: cloning it would hand
