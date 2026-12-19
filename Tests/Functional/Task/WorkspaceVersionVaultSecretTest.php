@@ -876,8 +876,8 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
      * submitted value pushed into every translation that follows it (TYPO3
      * 14.3.14, DataMapProcessor::synchronizeFieldValues(), lines 497-515). The
      * identifier it carries is the default record's, not one the translation
-     * stores: it is not refused, and nothing is written or rotated for the
-     * translation.
+     * stores: it is not refused, and the entry is processed as it is on main,
+     * so the translation follows the default record.
      */
     #[Test]
     public function aRotateOnTheDefaultRecordIsNotRefusedForASynchronizedTranslation(): void
@@ -888,14 +888,34 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
         self::assertNotSame('', $identifier);
         self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
-        $translationBefore = $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token');
-        $errorsBefore      = $this->errorLogEntries();
+        $errorsBefore = $this->errorLogEntries();
 
         $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
 
         self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
         self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
-        self::assertSame($translationBefore, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'Nothing is written for the translation');
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation holds the default record identifier');
+    }
+
+    /**
+     * The clear on the default record is pushed to the translation too: the
+     * translation no longer holds a secret afterwards, as on main.
+     */
+    #[Test]
+    public function aClearOnTheDefaultRecordIsNotRefusedForASynchronizedTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, 'default-' . bin2hex(random_bytes(8)));
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        self::assertNotSame('', $identifier);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->clearValue($identifier)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed clear is not refused');
+        self::assertSame('', $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'), 'The default record holds no secret');
+        self::assertSame('', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation holds no secret either');
+        self::assertNull($this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is deleted');
     }
 
     /**

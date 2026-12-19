@@ -121,6 +121,16 @@ final class DataHandlerHook
      */
     private array $keptLiveSecrets = [];
 
+    /**
+     * The identifier each record of the current data map run submitted for a
+     * vault field, after it was checked against the record. The default
+     * record is written before its translations are processed, so a clear
+     * pushed to a synchronized translation can only be compared with this.
+     *
+     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => uid => field => identifier
+     */
+    private array $submittedIdentifiers = [];
+
     public function __construct(
         private readonly ConnectionPool $connectionPool,
         private readonly VaultServiceInterface $vaultService,
@@ -162,6 +172,15 @@ final class DataHandlerHook
         if (!$user instanceof CommandLineUserAuthentication) {
             $fieldArray['nr_vault_creator_uid'] = $user->getUserId() ?? 0;
         }
+    }
+
+    /**
+     * Forget what the records of this data map run submitted: a DataHandler
+     * object can run another data map.
+     */
+    public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->submittedIdentifiers[spl_object_id($dataHandler)]);
     }
 
     /**
@@ -246,6 +265,10 @@ final class DataHandlerHook
             if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, $pending, $id, $dataHandler)) {
                 unset($fieldArray[$fieldName]);
                 continue;
+            }
+
+            if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && is_numeric($id)) {
+                $this->submittedIdentifiers[spl_object_id($dataHandler)][$table][(int) $id][$fieldName] = $pending->identifier;
             }
 
             // Store pending secret for post-processing
@@ -682,10 +705,10 @@ final class DataHandlerHook
             return true;
         }
 
-        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id)) {
-            // Not an error: the field is dropped from the data map, so nothing
-            // is written or rotated for this translation.
-            return false;
+        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id, $dataHandler)) {
+            // Not an error: the entry stays in the data map and is processed as
+            // for any rotate or clear, so the translation follows the default record.
+            return true;
         }
 
         if ($dataHandler instanceof DataHandler) {
@@ -708,10 +731,10 @@ final class DataHandlerHook
      * record? With `allowLanguageSynchronization` core copies the default
      * record's submitted value into each translation whose stored state for
      * the field is `parent` (TYPO3 14.3.14, DataMapProcessor.php lines
-     * 497-515). That identifier is the default record's, so it is neither an
-     * error nor something to write for the translation.
+     * 497-515). That identifier is the default record's, so it is not an
+     * error.
      */
-    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id): bool
+    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler): bool
     {
         if (!is_numeric($id) || (int) $id <= 0) {
             return false;
@@ -727,7 +750,16 @@ final class DataHandlerHook
 
             $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, []);
 
-            return $parentUid > 0 && $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName) === $identifier;
+            if ($parentUid <= 0) {
+                return false;
+            }
+
+            // The default record is written first: a clear has emptied its
+            // field by now, so what it submitted in this run counts as well.
+            $submitted = $dataHandler instanceof DataHandler ? ($this->submittedIdentifiers[spl_object_id($dataHandler)][$table][$parentUid][$fieldName] ?? null) : null;
+
+            return $submitted === $identifier
+                || $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName) === $identifier;
         } catch (Throwable) {
             return false;
         }
