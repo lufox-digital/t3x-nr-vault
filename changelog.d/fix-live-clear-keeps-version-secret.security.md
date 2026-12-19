@@ -1,0 +1,1 @@
+- Refuse a rotate or a clear of a TCA vault field that submits an identifier the record does not store, so a forged form value cannot rotate or delete another record's secret.

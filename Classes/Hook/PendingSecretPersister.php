@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Hook;
 
 use Closure;
 use Exception;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\Dto\PendingSecret;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Throwable;
@@ -67,7 +68,12 @@ final readonly class PendingSecretPersister
                 // identifier (not the checksum, which the clear control blanks)
                 // is the reliable "a secret existed" signal (issue #223).
                 if ($pending->identifier !== '') {
-                    $this->vaultService->delete($pending->identifier, $deleteReason);
+                    try {
+                        $this->vaultService->delete($pending->identifier, $deleteReason);
+                    } catch (SecretNotFoundException) {
+                        // Already gone, which is what a clear asks for: the
+                        // caller carries on as for a delete that succeeded.
+                    }
                 }
             } elseif ($pending->isNew) {
                 $this->vaultService->store(

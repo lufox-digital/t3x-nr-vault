@@ -636,6 +636,33 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * A secret the vault no longer holds is as revoked as a deleted one: the
+     * clear goes through without an error and the versions still naming it
+     * are emptied.
+     */
+    #[Test]
+    public function aLiveClearOfASecretThatIsAlreadyGoneStillEmptiesTheVersions(): void
+    {
+        $this->mockVersionsHolding([['uid' => 8, 't3ver_wsid' => 1, 't3ver_oid' => 42]]);
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->dataHandler->BE_USER->method('checkWorkspace')->willReturn(['uid' => 1]);
+        $this->vaultService->method('delete')->willThrowException(SecretNotFoundException::forIdentifier(self::EXISTING_UUID));
+        $updated = [];
+        $this->connection->method('update')->willReturnCallback(
+            static function (string $table, array $data, array $identifier) use (&$updated): int {
+                $updated[] = $identifier;
+
+                return 1;
+            },
+        );
+        $this->dataHandler->expects(self::never())->method('log');
+
+        $this->clearAndPersist();
+
+        self::assertSame([['uid' => 8, 'api_key' => self::EXISTING_UUID]], $updated, 'The version is emptied and the live field is not rolled back');
+    }
+
+    /**
      * A write in a workspace changes a version only and revokes nothing in
      * the other versions.
      */
@@ -3483,7 +3510,6 @@ final class DataHandlerHookTest extends TestCase
             new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
             $recordLinkFactory,
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
-            $workspaceVersionLookup,
         );
 
         return new DataHandlerHook(
