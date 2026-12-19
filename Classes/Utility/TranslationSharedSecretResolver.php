@@ -163,6 +163,27 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
+     * Does any row of the table, soft-deleted rows and workspace versions
+     * included, carry this identifier somewhere inside $column — the shape a
+     * FlexForm field stores it in, where no equality comparison finds it? A
+     * lookup that returns no count counts as held, so a secret is never
+     * deleted on it.
+     */
+    public function isIdentifierEmbeddedInAnyRow(string $table, string $column, string $identifier): bool
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder
+            ->count('uid')
+            ->from($table)
+            ->where($queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%')));
+
+        $count = $queryBuilder->executeQuery()->fetchOne();
+
+        return !is_numeric($count) || (int) $count > 0;
+    }
+
+    /**
      * Whether the record exists and is not soft-deleted. A lookup that
      * returns no count counts as live, so a secret is never deleted on it.
      */

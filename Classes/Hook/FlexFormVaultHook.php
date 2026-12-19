@@ -32,16 +32,21 @@ use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use WeakMap;
+use WeakReference;
 
+use function array_filter;
 use function array_key_exists;
 use function array_keys;
 use function array_map;
 use function array_splice;
+use function array_values;
 use function count;
 use function in_array;
 use function is_array;
 use function is_int;
+use function is_numeric;
 use function is_string;
+use function spl_object_id;
 use function sprintf;
 use function strval;
 
@@ -64,7 +69,13 @@ final class FlexFormVaultHook
      */
     private const DUPLICATION_COMMANDS = ['copy', 'localize', 'copyToLanguage', 'inlineLocalizeSynchronize'];
 
-    /** @var array<string, array<string|int, list<FlexFormPendingSecret>>> */
+    /**
+     * What the data map run of a DataHandler queued, per DataHandler: a run
+     * that never reached its database operation must not leave its secrets
+     * for the next run, which may write the version of the same live record.
+     *
+     * @var array<int, array<string, array<string|int, list<FlexFormPendingSecret>>>> spl_object_id() of the DataHandler (0 without one) => table => record id
+     */
     private array $pendingFlexSecrets = [];
 
     /**
@@ -88,6 +99,32 @@ final class FlexFormVaultHook
      * @var array<int, int> spl_object_id() of the DataHandler => commands in flight
      */
     private array $duplicationCommands = [];
+
+    /**
+     * The DataHandlers whose command is in flight, innermost last. Core calls
+     * processCmdmap_discardAction() without the DataHandler. Held weakly: a
+     * command that threw never reaches processCmdmap_postProcess(), and its
+     * DataHandler must not stay alive for that.
+     *
+     * @var list<WeakReference<DataHandler>>
+     */
+    private array $commandHandlers = [];
+
+    /**
+     * The FlexForm vault secrets of workspace versions a discard was asked
+     * for, settled in processCmdmap_postProcess() of the same DataHandler.
+     *
+     * @var array<int, array<string, array<int, array<string, array{uids: list<int>, identifiers: list<string>}>>>> spl_object_id() of the DataHandler => table => version uid => column => the uids a secret's record link may name, and the identifiers
+     */
+    private array $discardedFlexSecrets = [];
+
+    /**
+     * The versions whose FlexForm XML a publish set to the live identifiers:
+     * the XML they held, and the identifiers it displaced.
+     *
+     * @var array<int, array<string, array<int, array<string, array{xml: string, displaced: list<string>, live: int}>>>>
+     */
+    private array $keptLiveFlexSecrets = [];
 
     /**
      * Whether the datamap pass currently being processed writes a duplicated
@@ -161,15 +198,22 @@ final class FlexFormVaultHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        // Process pending FlexForm secrets
-        $pendingForRecord = $this->pendingFlexSecrets[$table][$id] ?? [];
+        // Process pending FlexForm secrets. The write that creates a workspace
+        // version was captured under the live uid, and core reports it under
+        // the uid of the version it created.
+        $run        = spl_object_id($dataHandler);
+        $pendingKey = $id;
+        if (!isset($this->pendingFlexSecrets[$run][$table][$id]) && $uid > 0 && $this->workspaceVersionLookup->isWorkspaceAware($table)) {
+            $liveUid    = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+            $pendingKey = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $id;
+        }
 
-        foreach ($pendingForRecord as $secretData) {
+        foreach ($this->pendingFlexSecrets[$run][$table][$pendingKey] ?? [] as $secretData) {
             $this->storeFlexFormSecret($secretData, $table, $uid, $dataHandler);
         }
 
         // Clean up
-        unset($this->pendingFlexSecrets[$table][$id]);
+        unset($this->pendingFlexSecrets[$run][$table][$pendingKey]);
     }
 
     /**
@@ -180,7 +224,7 @@ final class FlexFormVaultHook
      */
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        unset($this->sharedBeforeWrite[$dataHandler]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[spl_object_id($dataHandler)]);
     }
 
     /**
@@ -190,7 +234,7 @@ final class FlexFormVaultHook
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        unset($this->sharedBeforeWrite[$dataHandler]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[spl_object_id($dataHandler)]);
     }
 
     /**
@@ -309,12 +353,113 @@ final class FlexFormVaultHook
         string|int $id,
         mixed $value,
         DataHandler $dataHandler,
-        mixed $pasteUpdate,
     ): void {
+        $this->commandHandlers[] = WeakReference::create($dataHandler);
+
         if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
             $handlerId                             = spl_object_id($dataHandler);
             $this->duplicationCommands[$handlerId] = ($this->duplicationCommands[$handlerId] ?? 0) + 1;
         }
+
+        if ($command === 'version') {
+            $this->keepLiveFlexSecretsOnPublish($table, $id, $value, $dataHandler);
+        }
+    }
+
+    /**
+     * Called for every record core is asked to discard from a workspace: the
+     * FlexForm vault secrets of the version are only collected here, and
+     * processCmdmap_postProcess() of the same DataHandler deletes those that
+     * no row holds any more, as for the vault fields of a plain column
+     * ({@see DataHandlerHook::processCmdmap_discardAction()}).
+     *
+     * @param array<string, mixed> $record the row core was asked to discard, a live row when it is asked by the live uid
+     */
+    public function processCmdmap_discardAction(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+        string $table,
+        int $uid,
+        array $record,
+    ): void {
+        $dataHandler = $this->innermostCommandHandler();
+        if (!$dataHandler instanceof DataHandler
+            || !$this->tcaSchemaFactory->has($table)
+            || !$this->workspaceVersionLookup->isWorkspaceAware($table)
+        ) {
+            return;
+        }
+
+        $schema         = $this->tcaSchemaFactory->get($table);
+        $configurations = $this->getFlexFieldConfigurations($schema);
+        if ($configurations === []) {
+            return;
+        }
+
+        $workspace = $record['t3ver_wsid'] ?? 0;
+        if (!is_numeric($workspace) || (int) $workspace <= 0) {
+            // The live row: core discards the version of the DataHandler
+            // user's workspace, which it looks up after this hook.
+            $record = $this->workspaceVersionLookup->versionOf($table, $uid, $this->workspaceVersionLookup->workspaceOf($dataHandler));
+            if ($record === null) {
+                return;
+            }
+        }
+
+        $versionUid = $record['uid'] ?? null;
+        if (!is_numeric($versionUid)) {
+            return;
+        }
+
+        foreach ($configurations as $column => $configuration) {
+            $xml = $record[$column] ?? '';
+            if (!is_string($xml)) {
+                continue;
+            }
+
+            try {
+                $identifiers = $this->collectFlexVaultSecretIdentifiers($xml, $table, $column, $configuration, $record, $schema);
+            } catch (Throwable $e) {
+                // The secrets stay when their positions cannot be located.
+                $this->reportFlexWorkspaceFailure($dataHandler, $e, $table, (int) $versionUid, $column, '', 'flexform_discard_collect');
+
+                continue;
+            }
+
+            if ($identifiers !== []) {
+                $liveUid                                                                                     = $record['t3ver_oid'] ?? 0;
+                $this->discardedFlexSecrets[spl_object_id($dataHandler)][$table][(int) $versionUid][$column] = [
+                    'uids'        => array_values(array_filter([(int) $versionUid, is_numeric($liveUid) ? (int) $liveUid : 0], static fn (int $candidate): bool => $candidate > 0)),
+                    'identifiers' => $identifiers,
+                ];
+            }
+        }
+    }
+
+    /**
+     * Called when a DataHandler starts a command map. A DataHandler is never
+     * nested in itself, so what it still holds from a command that threw before
+     * processCmdmap_postProcess() is left over, and is dropped here. Core has no
+     * try/finally for that, and processCmdmap_afterFinish() is not called after
+     * a throw. The version XML a publish had rewritten before it threw is not
+     * restored; see the known limit of the changelog.
+     */
+    public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $handlerId = spl_object_id($dataHandler);
+        unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
+        $this->forgetCommandHandler($dataHandler);
+    }
+
+    /**
+     * Called when all commands of a command map are done. It runs only after a
+     * command map that did not throw, so it drops what a command that ended
+     * without processCmdmap_postProcess() left behind; after a throw the next
+     * command map of the DataHandler does it in processCmdmap_beforeStart().
+     */
+    public function processCmdmap_afterFinish(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $handlerId = spl_object_id($dataHandler);
+        unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
+        $this->forgetCommandHandler($dataHandler);
     }
 
     /**
@@ -342,6 +487,16 @@ final class FlexFormVaultHook
         DataHandler $dataHandler,
         bool|array $pasteUpdate,
     ): void {
+        for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
+            if ($this->commandHandlers[$i]->get() === $dataHandler) {
+                array_splice($this->commandHandlers, $i, 1);
+
+                break;
+            }
+        }
+
+        $this->settleFlexSecretsOfPublishedVersions($dataHandler);
+
         if (!in_array($command, self::DUPLICATION_COMMANDS, true)) {
             return;
         }
@@ -393,6 +548,30 @@ final class FlexFormVaultHook
                 unset($this->duplicationCommands[$handlerId]);
             }
         }
+    }
+
+    /**
+     * Forget every command of the DataHandler, and the ones whose DataHandler
+     * is gone.
+     */
+    private function forgetCommandHandler(DataHandler $dataHandler): void
+    {
+        $this->commandHandlers = array_values(array_filter(
+            $this->commandHandlers,
+            static fn (WeakReference $reference): bool => $reference->get() !== null && $reference->get() !== $dataHandler,
+        ));
+    }
+
+    private function innermostCommandHandler(): ?DataHandler
+    {
+        for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
+            $dataHandler = $this->commandHandlers[$i]->get();
+            if ($dataHandler !== null) {
+                return $dataHandler;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1052,12 +1231,35 @@ final class FlexFormVaultHook
     }
 
     /**
-     * Write a string value at a path, leaving the rest of the structure alone.
+     * Does the path lead to a node, whatever it holds?
      *
      * @param array<array-key, mixed> $node
      * @param list<string>            $path
      */
-    private function setValueAtPath(array &$node, array $path, string $value): void
+    private function hasPath(array $node, array $path): bool
+    {
+        $current = $node;
+
+        foreach ($path as $key) {
+            if (!is_array($current) || !array_key_exists($key, $current)) {
+                return false;
+            }
+
+            $current = $current[$key];
+        }
+
+        return true;
+    }
+
+    /**
+     * Write a string value at a path, leaving the rest of the structure alone.
+     * A path that does not exist is left unwritten, unless $createMissing asks
+     * for its nodes.
+     *
+     * @param array<array-key, mixed> $node
+     * @param list<string>            $path
+     */
+    private function setValueAtPath(array &$node, array $path, string $value, bool $createMissing = false): void
     {
         $current = &$node;
 
@@ -1067,7 +1269,11 @@ final class FlexFormVaultHook
             }
 
             if (!array_key_exists($key, $current)) {
-                return;
+                if (!$createMissing) {
+                    return;
+                }
+
+                $current[$key] = [];
             }
 
             $current = &$current[$key];
@@ -1111,7 +1317,17 @@ final class FlexFormVaultHook
 
             return $this->valueAtPath($stored, array_map(strval(...), $path));
         };
-        $pendingBefore = count($this->pendingFlexSecrets[$table][$id] ?? []);
+        // The XML the live record stores, read once and only in a workspace,
+        // where a position that holds a secret there cannot be changed. Null
+        // when it cannot be read.
+        $live   = false;
+        $liveAt = function (array $path) use (&$live, $table, $id, $flexFieldName): ?string {
+            $live = $live === false ? $this->liveFlexArray($table, $id, $flexFieldName) : $live;
+
+            return $live === null ? null : $this->valueAtPath($live, array_map(strval(...), $path));
+        };
+        $run           = $dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0;
+        $pendingBefore = count($this->pendingFlexSecrets[$run][$table][$id] ?? []);
 
         $dataStructure = $this->getFlexFormDataStructure(
             $flexFieldConfig,
@@ -1133,7 +1349,7 @@ final class FlexFormVaultHook
         $this->walkVaultSecretElements(
             $data,
             $dataStructure,
-            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt): void {
+            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt, $liveAt): void {
                 $this->processVaultSecretValue(
                     $fieldData,
                     $table,
@@ -1143,16 +1359,17 @@ final class FlexFormVaultHook
                     $fieldPath,
                     static fn (): ?string => $storedAt([...$keyPath, 'vDEF']),
                     $dataHandler,
+                    static fn (): ?string => $liveAt([...$keyPath, 'vDEF']),
                 );
             },
         );
 
         $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
 
-        if ($unreadable && isset($this->pendingFlexSecrets[$table][$id])) {
+        if ($unreadable && isset($this->pendingFlexSecrets[$run][$table][$id])) {
             // Secrets queued by this pass would be stored with identifiers the
             // XML never receives.
-            array_splice($this->pendingFlexSecrets[$table][$id], $pendingBefore);
+            array_splice($this->pendingFlexSecrets[$run][$table][$id], $pendingBefore);
         }
 
         return $unreadable;
@@ -1246,6 +1463,7 @@ final class FlexFormVaultHook
      *
      * @param array<mixed, mixed> $fieldData
      * @param Closure(): ?string  $storedIdentifier the identifier the record stores at this position, null when unreadable
+     * @param Closure(): ?string  $liveIdentifier   the identifier the live record stores at this position, empty when it has none, null when unreadable
      */
     private function processVaultSecretValue(
         array &$fieldData,
@@ -1256,6 +1474,7 @@ final class FlexFormVaultHook
         string $fieldPath,
         Closure $storedIdentifier,
         ?DataHandler $dataHandler = null,
+        ?Closure $liveIdentifier = null,
     ): void {
         $value = $fieldData['vDEF'] ?? '';
 
@@ -1320,9 +1539,17 @@ final class FlexFormVaultHook
                 $storedIdentifier();
             }
 
+            // In a workspace the write goes to a version, and publishing never
+            // changes a live secret: a secret the live record holds can only
+            // be changed in the live workspace (#604). A new secret, where the
+            // live record has none, is stored for the version.
+            if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $existingIdentifier, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
             $vaultIdentifier = $isNewSecret ? IdentifierValidator::generateUuid() : $existingIdentifier;
 
-            $this->pendingFlexSecrets[$table][$id][] = $isNewSecret
+            $this->pendingFlexSecrets[$dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0][$table][$id][] = $isNewSecret
                 ? FlexFormPendingSecret::createNew(
                     $flexFieldName,
                     $sheetName,
@@ -1358,7 +1585,11 @@ final class FlexFormVaultHook
         // identifier still present means the user explicitly cleared the field,
         // so delete the stored secret.
         if ($existingIdentifier !== '') {
-            $this->pendingFlexSecrets[$table][$id][] = FlexFormPendingSecret::createUpdate(
+            if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $existingIdentifier, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
+            $this->pendingFlexSecrets[$dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0][$table][$id][] = FlexFormPendingSecret::createUpdate(
                 $flexFieldName,
                 $sheetName,
                 $fieldPath,
@@ -1442,6 +1673,343 @@ final class FlexFormVaultHook
         }
 
         unset($sectionItem);
+    }
+
+    /**
+     * Is this write, made in a workspace, a change of a secret the live record
+     * holds at this position? That is the case when the identifier the write
+     * submits, or the one the version stores there, is the live identifier.
+     * Then the position keeps what the record stores, and the refusal is
+     * logged as an error on the DataHandler, which the editor sees: an
+     * existing secret can only be changed in the live workspace. A secret
+     * only the version holds stays changeable, also when the live record got
+     * another one meanwhile. A live record that cannot be read refuses the
+     * write too.
+     *
+     * @param array<mixed, mixed> $fieldData
+     * @param Closure(): ?string  $storedIdentifier
+     * @param Closure(): ?string  $liveIdentifier
+     */
+    private function refusesWorkspaceChange(
+        array &$fieldData,
+        string $table,
+        string|int $id,
+        string $flexFieldName,
+        string $fieldPath,
+        string $submittedIdentifier,
+        Closure $storedIdentifier,
+        ?Closure $liveIdentifier,
+        ?DataHandler $dataHandler,
+    ): bool {
+        if (!$dataHandler instanceof DataHandler || !$liveIdentifier instanceof Closure || $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) <= 0) {
+            return false;
+        }
+
+        $live = $liveIdentifier();
+        if ($live === '' || ($live !== null && $submittedIdentifier !== $live && $storedIdentifier() !== $live)) {
+            return false;
+        }
+
+        $fieldData['vDEF'] = $storedIdentifier() ?? '';
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(
+            $table,
+            is_numeric($id) ? (int) $id : 0,
+            2,
+            null,
+            1,
+            'Vault field "' . $fieldPath . '" of "' . $flexFieldName . '" was not saved: an existing secret can only be changed in the live workspace.'
+            . ' The other fields of the record are saved as usual.',
+        );
+
+        return true;
+    }
+
+    /**
+     * The FlexForm value of the live record of a write, as an array: the row
+     * itself when it is live, the record a version belongs to otherwise. An
+     * empty array where there is none (a record that exists only in a
+     * workspace, or a new one). Null when the stored value cannot be read.
+     *
+     * @return array<array-key, mixed>|null
+     */
+    private function liveFlexArray(string $table, string|int $id, string $flexFieldName): ?array
+    {
+        if (!is_numeric($id) || (int) $id <= 0) {
+            return [];
+        }
+
+        try {
+            $uid       = (int) $id;
+            $workspace = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_wsid');
+            if (is_numeric($workspace) && (int) $workspace > 0) {
+                $liveUid = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
+                if (!is_numeric($liveUid)) {
+                    return null;
+                }
+
+                $uid = (int) $liveUid;
+            }
+
+            $xml   = $uid > 0 ? $this->translationSharedSecretResolver->readColumn($table, $uid, $flexFieldName) : null;
+            $array = $xml !== null && $xml !== '' ? GeneralUtility::xml2arrayProcess($xml) : [];
+
+            return is_array($array) ? $array : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Keep the live FlexForm secrets on a publish (`version` command, action
+     * `swap` or `publish`, called with the live uid and `swapWith` the
+     * version uid), as {@see DataHandlerHook} does for plain fields. Where
+     * the live record holds a secret at a position and its version something
+     * else, the version's position is set to the live identifier before core
+     * copies the version onto the live row. A secret the version held there
+     * is deleted by {@see settleFlexSecretsOfPublishedVersions()}. A version
+     * secret at a position where the live record holds none is published as
+     * it is: its record link names the live uid already. A live position the
+     * version no longer has, or a version with another data structure, is not
+     * written back.
+     *
+     * A failure is logged as an error on the DataHandler. It cannot stop the
+     * publish: EXT:workspaces publishes in its own processCmdmap() hook.
+     */
+    private function keepLiveFlexSecretsOnPublish(string $table, string|int $id, mixed $value, DataHandler $dataHandler): void
+    {
+        $versionUid = is_array($value) ? ($value['swapWith'] ?? null) : null;
+        if (!is_array($value)
+            || !in_array($value['action'] ?? null, ['swap', 'publish'], true)
+            || !is_numeric($versionUid)
+            || !is_numeric($id)
+            || (int) $versionUid === (int) $id
+            || !$this->tcaSchemaFactory->has($table)
+            || !$this->workspaceVersionLookup->isWorkspaceAware($table)
+        ) {
+            return;
+        }
+
+        $schema         = $this->tcaSchemaFactory->get($table);
+        $configurations = $this->getFlexFieldConfigurations($schema);
+        if ($configurations === []) {
+            return;
+        }
+
+        try {
+            $rows    = $this->readRows($table, [(int) $id, (int) $versionUid]);
+            $live    = $rows[(int) $id] ?? null;
+            $version = $rows[(int) $versionUid] ?? null;
+            $oid     = $version['t3ver_oid'] ?? null;
+            if ($live === null || $version === null || !is_numeric($oid) || (int) $oid !== (int) $id) {
+                return;
+            }
+
+            foreach ($configurations as $column => $configuration) {
+                $this->keepLiveFlexColumn($table, $column, $configuration, $live, $version, $schema, $dataHandler);
+            }
+        } catch (Throwable $e) {
+            $this->reportFlexWorkspaceFailure($dataHandler, $e, $table, (int) $id, '', '', 'flexform_publish_lookup');
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $configuration
+     * @param array<string, mixed> $live
+     * @param array<string, mixed> $version
+     */
+    private function keepLiveFlexColumn(
+        string $table,
+        string $column,
+        array $configuration,
+        array $live,
+        array $version,
+        TcaSchema $schema,
+        DataHandler $dataHandler,
+    ): void {
+        $liveXml    = $live[$column] ?? '';
+        $versionXml = $version[$column] ?? '';
+        if (!is_string($liveXml) || !is_string($versionXml) || $liveXml === $versionXml || $this->extractVaultIdentifiersFromXml($liveXml) === []) {
+            return;
+        }
+
+        $dataStructure = $this->getFlexFormDataStructure(['config' => $configuration], $table, $column, $live, $schema);
+        $liveData      = GeneralUtility::xml2arrayProcess($liveXml);
+        // A version that holds nothing in the column has no node to keep the
+        // live identifier in: the position is created.
+        $versionData = $versionXml === '' ? [] : GeneralUtility::xml2arrayProcess($versionXml);
+        if ($dataStructure === null || !is_array($liveData) || !is_array($versionData)) {
+            throw new VaultException(sprintf('The FlexForm values of %s.%s could not be compared with the live record.', $table, $column), 1792483203);
+        }
+
+        // The live positions are written into a version only where its XML has
+        // them too, under the same data structure. A section item the editor
+        // removed, or a record type that selects another structure, is the
+        // editor's removal: the live identifier stays out of the version, and
+        // the secret is left to the settle step, which deletes it when no row
+        // holds it after the publish.
+        $versionIsEmpty = $versionXml === '';
+        $sameStructure  = $versionIsEmpty;
+        if (!$versionIsEmpty) {
+            $versionStructure = $this->getFlexFormDataStructure(['config' => $configuration], $table, $column, $version, $schema);
+            if ($versionStructure === null) {
+                throw new VaultException(sprintf('The FlexForm values of %s.%s could not be compared with the live record.', $table, $column), 1792483204);
+            }
+
+            $sameStructure = $versionStructure === $dataStructure;
+        }
+
+        /** @var array<string, mixed> $liveData */
+        $displaced = [];
+        $written   = false;
+        foreach ($this->collectVaultSecretPositions($liveData, $dataStructure) as $position) {
+            $current = $this->valueAtPath($versionData, $position['path']);
+            if ($current === $position['identifier']) {
+                continue;
+            }
+
+            if (!$versionIsEmpty && (!$sameStructure || !$this->hasPath($versionData, $position['path']))) {
+                $displaced[] = $position['identifier'];
+
+                continue;
+            }
+
+            $this->setValueAtPath($versionData, $position['path'], $position['identifier'], createMissing: $versionIsEmpty);
+            if ($this->valueAtPath($versionData, $position['path']) !== $position['identifier']) {
+                continue;
+            }
+
+            $written = true;
+            if (IdentifierValidator::looksLikeVaultIdentifier($current)) {
+                $displaced[] = $current;
+            }
+        }
+
+        // The version's XML is rewritten only when a position was written: the
+        // round trip through the array may reformat it otherwise.
+        /** @phpstan-ignore method.internal */
+        $newXml = $written ? $this->flexFormTools->flexArray2Xml($versionData) : $versionXml;
+        if ($newXml === $versionXml && $displaced === []) {
+            return;
+        }
+
+        $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
+        if ($newXml !== $versionXml) {
+            $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
+        }
+
+        $this->keptLiveFlexSecrets[spl_object_id($dataHandler)][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
+    }
+
+    /**
+     * Settle the FlexForm secrets of the commands of this DataHandler: a
+     * version core did not publish gets its XML back, the secrets a publish
+     * displaced and those of discarded versions are deleted unless a row
+     * still holds them.
+     */
+    private function settleFlexSecretsOfPublishedVersions(DataHandler $dataHandler): void
+    {
+        $handlerId = spl_object_id($dataHandler);
+        $kept      = $this->keptLiveFlexSecrets[$handlerId] ?? [];
+        $discarded = $this->discardedFlexSecrets[$handlerId] ?? [];
+        unset($this->keptLiveFlexSecrets[$handlerId], $this->discardedFlexSecrets[$handlerId]);
+
+        foreach ($kept as $table => $versions) {
+            foreach ($versions as $versionUid => $columns) {
+                foreach ($columns as $column => $entry) {
+                    try {
+                        $connection = $this->connectionPool->getConnectionForTable($table);
+                        if ($connection->count('uid', $table, ['uid' => $versionUid]) > 0) {
+                            $connection->update($table, [$column => $entry['xml']], ['uid' => $versionUid]);
+
+                            continue;
+                        }
+                    } catch (Throwable $e) {
+                        $this->reportFlexWorkspaceFailure($dataHandler, $e, $table, $versionUid, $column, '', 'flexform_publish_settle');
+
+                        continue;
+                    }
+
+                    foreach ($entry['displaced'] as $identifier) {
+                        $this->deleteUnlessEmbedded($dataHandler, $table, $versionUid, [$entry['live'], $versionUid], $column, $identifier, 'Workspace version published over a live secret');
+                    }
+                }
+            }
+        }
+
+        foreach ($discarded as $table => $versions) {
+            foreach ($versions as $versionUid => $columns) {
+                foreach ($columns as $column => $collected) {
+                    foreach ($collected['identifiers'] as $identifier) {
+                        $this->deleteUnlessEmbedded($dataHandler, $table, $versionUid, $collected['uids'], $column, $identifier, 'Workspace version discarded');
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Delete the secret of a version that was published over a live secret or
+     * discarded, unless a row of the table still holds it: the live record
+     * shares it, or core refused to remove the version. A lookup that fails
+     * keeps the secret.
+     *
+     * A second guard beside the foreign-identifier refusal at save (#672): the
+     * secret is deleted only when its stored record link names this table, this
+     * FlexForm column and one of $linkedUids, so an identifier that reached the
+     * XML some other way never deletes another record's secret.
+     *
+     * @param list<int> $linkedUids the version uid, and the live uid a secret of a version is linked to
+     */
+    private function deleteUnlessEmbedded(DataHandler $dataHandler, string $table, int $versionUid, array $linkedUids, string $column, string $identifier, string $reason): void
+    {
+        try {
+            if (!$this->isLinkedTo($identifier, $table, $column, $linkedUids)) {
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, $versionUid, 2, null, 4, 'The secret of FlexForm field "' . $column . '" was kept: its record link names another record or field.');
+
+                return;
+            }
+
+            if ($this->translationSharedSecretResolver->isIdentifierEmbeddedInAnyRow($table, $column, $identifier)) {
+                return;
+            }
+
+            $this->vaultService->delete($identifier, $reason);
+        } catch (SecretNotFoundException) {
+            return;
+        } catch (Throwable $e) {
+            $this->reportFlexWorkspaceFailure($dataHandler, $e, $table, $versionUid, $column, $identifier, 'flexform_workspace_delete');
+        }
+    }
+
+    /**
+     * @param list<int> $linkedUids
+     */
+    private function isLinkedTo(string $identifier, string $table, string $column, array $linkedUids): bool
+    {
+        $link = $this->vaultService->getMetadata($identifier)->metadata;
+        $uid  = $link['uid'] ?? null;
+
+        return ($link['source'] ?? null) === SecretRecordLink::SOURCE_FLEXFORM_FIELD
+            && ($link['table'] ?? null) === $table
+            && ($link['flexField'] ?? null) === $column
+            && is_numeric($uid)
+            && in_array((int) $uid, $linkedUids, true);
+    }
+
+    private function reportFlexWorkspaceFailure(DataHandler $dataHandler, Throwable $e, string $table, int $uid, string $column, string $identifier, string $operation): void
+    {
+        $userMessage = $this->failureReporter->report($e, [
+            'table'      => $table,
+            'flexField'  => $column,
+            'uid'        => $uid,
+            'identifier' => $identifier,
+            'operation'  => $operation,
+        ]);
+
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log($table, $uid, 2, null, 1, 'Vault error for a workspace FlexForm secret: ' . $userMessage);
     }
 
     /**

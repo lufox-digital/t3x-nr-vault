@@ -605,8 +605,10 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
 
     /**
      * In a workspace the default record is submitted by its version uid, while
-     * the translation's pointer names the live record: the clear pushed to the
-     * translation is compared with what the version held before the write.
+     * the translation's pointer names the live record: the value pushed to the
+     * translation is compared with what the version held before the write, and
+     * is not refused as another record's identifier. The clear itself is
+     * refused in a workspace, as the live record holds the secret (#604).
      */
     #[Test]
     public function aSharedClearSubmittedByTheDefaultRecordsVersionIsNotRefusedForTheTranslation(): void
@@ -621,8 +623,8 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
         $dataHandler->start(['tt_content' => [$uid => ['header' => 'Draft']]], []);
         $dataHandler->process_datamap();
-        $versionUid   = $this->versionUid($uid);
-        $errorsBefore = $this->errorCount();
+        $versionUid     = $this->versionUid($uid);
+        $refusalsBefore = $this->foreignIdentifierRefusals();
 
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
         $dataHandler->start(['tt_content' => [$versionUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
@@ -631,7 +633,7 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         $dataHandler->process_datamap();
         $GLOBALS['BE_USER']->setWorkspace(0);
 
-        self::assertSame($errorsBefore, $this->errorCount(), 'The pushed clear is not refused for the translation');
+        self::assertSame($refusalsBefore, $this->foreignIdentifierRefusals(), 'The value pushed to the translation is not refused as a foreign identifier');
     }
 
     /**
@@ -851,6 +853,16 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         self::assertNotFalse($uid, 'The workspace save must have created a version');
 
         return (int) $uid;
+    }
+
+    private function foreignIdentifierRefusals(): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('sys_log');
+
+        return (int) $queryBuilder->count('uid')->from('sys_log')->where(
+            $queryBuilder->expr()->gt('error', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+            $queryBuilder->expr()->like('details', $queryBuilder->createNamedParameter('%does not belong to this record%')),
+        )->executeQuery()->fetchOne();
     }
 
     private function errorCount(): int

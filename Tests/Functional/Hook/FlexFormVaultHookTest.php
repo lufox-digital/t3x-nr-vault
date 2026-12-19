@@ -75,7 +75,8 @@ final class FlexFormVaultHookTest extends AbstractVaultFunctionalTestCase
         $secretValue = 'flexform-api-key-value';
         $fieldArray  = $this->buildFieldArray($secretValue);
 
-        $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1');
+        $dataHandler = $this->createDataHandler();
+        $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $dataHandler);
 
         $vaultIdentifier = $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['apiKey']['vDEF'];
 
@@ -92,7 +93,6 @@ final class FlexFormVaultHookTest extends AbstractVaultFunctionalTestCase
         );
 
         try {
-            $dataHandler                          = $this->createDataHandler();
             $dataHandler->substNEWwithIDs['NEW1'] = 4711;
             $hook->processDatamap_afterDatabaseOperations('new', 'tt_content', 'NEW1', $fieldArray, $dataHandler);
 

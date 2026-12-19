@@ -48,6 +48,11 @@ CREATE TABLE tx_nrvaulttest_versionedplain (
     keptchildren int(11) unsigned DEFAULT 0 NOT NULL
 );
 
+CREATE TABLE tx_nrvaulttest_versionedflex (
+    title varchar(255) DEFAULT '' NOT NULL,
+    settings mediumtext
+);
+
 CREATE TABLE tx_nrvaulttest_versionedl10n (
     title varchar(255) DEFAULT '' NOT NULL,
     api_token varchar(255) DEFAULT '' NOT NULL
