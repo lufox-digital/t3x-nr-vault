@@ -1134,16 +1134,9 @@ final class SecretTcaHook
     }
 
     /**
-     * A form edit changes the row without VaultService, so it has to advance the
-     * revision itself: a store, rotation or availability change that read the row
-     * before this edit is then refused instead of overwriting the edit (#576).
-     * Done before the value of the same save is rotated, so that rotation reads
-     * the row as the edit left it.
-     */
-    /**
      * The advance of a form edit must not stop the save before its audit
-     * entry: the edit goes on without the advance, which is how main treats
-     * it. A store that read the row before the edit is then not refused.
+     * entry: the edit goes on without the advance, as without the revision
+     * check. A store that read the row before the edit is then not refused.
      */
     private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler): bool
     {
@@ -1166,6 +1159,13 @@ final class SecretTcaHook
         }
     }
 
+    /**
+     * A form edit changes the row without VaultService, so it has to advance the
+     * revision itself: a store, rotation or availability change that read the row
+     * before this edit is then refused instead of overwriting the edit (#576).
+     * Done before the value of the same save is rotated, so that rotation reads
+     * the row as the edit left it.
+     */
     private function advanceRevision(int $uid): void
     {
         if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
