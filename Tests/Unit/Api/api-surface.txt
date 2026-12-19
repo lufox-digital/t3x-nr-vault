@@ -5,8 +5,11 @@ Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface (interface)
 Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface (interface)
   method create(Netresearch\NrVault\Domain\Model\Secret $secret): Netresearch\NrVault\Domain\Model\Secret
 
+Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface (interface)
+  method deleteAtRevision(string $identifier, int $expectedRevision): void
+
 Netresearch\NrVault\Adapter\VaultAdapterInterface (interface, extension point)
-  method delete(string $identifier, ?int $expectedRevision = …): void
+  method delete(string $identifier): void
   method exists(string $identifier): bool
   method getIdentifier(): string
   method getMetadata(string $identifier): ?array

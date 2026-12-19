@@ -63,10 +63,10 @@ final class RecordingVaultAdapter implements VaultAdapterInterface
         $this->inner->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier, ?int $expectedRevision = null): void
+    public function delete(string $identifier): void
     {
         $this->calls[] = 'delete:' . $identifier;
-        $this->inner->delete($identifier, $expectedRevision);
+        $this->inner->delete($identifier);
     }
 
     public function exists(string $identifier): bool

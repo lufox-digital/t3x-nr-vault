@@ -23,7 +23,7 @@ use function sprintf;
 /**
  * Local database adapter with envelope encryption.
  */
-final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public function __construct(
         private SecretRepositoryInterface $secretRepository,
@@ -153,11 +153,19 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
      * it. Using the restricted lookup here would make the delete a silent
      * no-op for exactly the records an operator most likely wants gone.
      */
-    public function delete(string $identifier, ?int $expectedRevision = null): void
+    public function delete(string $identifier): void
     {
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
         if ($secret instanceof Secret) {
-            $this->secretRepository->delete($expectedRevision === null ? $secret : $secret->withRevision($expectedRevision));
+            $this->secretRepository->delete($secret);
+        }
+    }
+
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
+        if ($secret instanceof Secret) {
+            $this->secretRepository->delete($secret->withRevision($expectedRevision));
         }
     }
 

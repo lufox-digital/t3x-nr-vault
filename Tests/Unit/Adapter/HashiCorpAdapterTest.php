@@ -383,6 +383,47 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aRefusedRowDeleteDoesNotWriteTheOldValueOverAWinnerThatCreatedTheKey(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+
+        $winner                            = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+        $this->failRowDelete               = true;
+        $this->concurrentWriterReplacesKey = $winner;
+
+        try {
+            $adapter->delete('api_key');
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->vault['api_key'], 'a key that exists again is left as it is');
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreRestoresTheValueItDestroyedWhenTheKeyIsAbsent(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $before = $this->vault['api_key'];
+
+        $this->failRowWrite           = true;
+        $this->failRowWriteAsConflict = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('A refused valueless store must propagate.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->vault['api_key'], 'the value is not destroyed for good');
+    }
+
+    #[Test]
     public function aDeleteOfAStaleRevisionIsRefusedBeforeTheVaultObjectIsDestroyed(): void
     {
         $adapter = $this->adapter();
@@ -390,7 +431,7 @@ final class HashiCorpAdapterTest extends TestCase
         $before = $this->vault['api_key'];
 
         try {
-            $adapter->delete('api_key', 5);
+            $adapter->deleteAtRevision('api_key', 5);
             self::fail('A stale delete must be refused.');
         } catch (ConcurrentModificationException) {
             // Expected.
@@ -1416,6 +1457,10 @@ final class HashiCorpAdapterTest extends TestCase
             }
 
             if ($this->failRowDelete) {
+                if ($this->concurrentWriterReplacesKey !== null) {
+                    $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
+                }
+
                 throw new SimulatedFailureException('row delete failed', 4778462883);
             }
 

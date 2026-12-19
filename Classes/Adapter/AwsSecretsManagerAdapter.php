@@ -54,7 +54,7 @@ use function is_string;
  * compensate an unsuccessful registry write as described in ADR-054.
  * A delete removes the AWS secret first so it can be repeated.
  */
-final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'aws';
 
@@ -185,7 +185,47 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->registry->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier, ?int $expectedRevision = null): void
+    public function delete(string $identifier): void
+    {
+        $this->removeAtRevision($identifier, null);
+    }
+
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        $this->removeAtRevision($identifier, $expectedRevision);
+    }
+
+    public function exists(string $identifier): bool
+    {
+        return $this->registry->exists($identifier);
+    }
+
+    public function list(?SecretFilters $filters = null): array
+    {
+        return $this->registry->list($filters);
+    }
+
+    public function listSecrets(?SecretFilters $filters = null): array
+    {
+        return $this->registry->listSecrets($filters);
+    }
+
+    public function getMetadata(string $identifier): ?array
+    {
+        return $this->registry->getMetadata($identifier);
+    }
+
+    public function updateMetadata(string $identifier, array $metadata): void
+    {
+        $this->registry->updateMetadata($identifier, $metadata);
+    }
+
+    public function incrementReadCount(int $uid): void
+    {
+        $this->registry->incrementReadCount($uid);
+    }
+
+    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
     {
         $row = $this->registry->retrieveIncludingDisabled($identifier);
         $this->assertNotBoundElsewhere($row);
@@ -222,7 +262,11 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         }
 
         try {
-            $this->registry->delete($identifier, $expectedRevision);
+            if ($expectedRevision === null) {
+                $this->registry->delete($identifier);
+            } else {
+                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+            }
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.
             if ($previous !== null) {
@@ -238,36 +282,6 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
                 ['secret' => $identifier],
             );
         }
-    }
-
-    public function exists(string $identifier): bool
-    {
-        return $this->registry->exists($identifier);
-    }
-
-    public function list(?SecretFilters $filters = null): array
-    {
-        return $this->registry->list($filters);
-    }
-
-    public function listSecrets(?SecretFilters $filters = null): array
-    {
-        return $this->registry->listSecrets($filters);
-    }
-
-    public function getMetadata(string $identifier): ?array
-    {
-        return $this->registry->getMetadata($identifier);
-    }
-
-    public function updateMetadata(string $identifier, array $metadata): void
-    {
-        $this->registry->updateMetadata($identifier, $metadata);
-    }
-
-    public function incrementReadCount(int $uid): void
-    {
-        $this->registry->incrementReadCount($uid);
     }
 
     private function storeInAws(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret

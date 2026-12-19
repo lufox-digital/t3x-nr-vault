@@ -57,7 +57,7 @@ use function is_int;
  * Vault write back. Delete order is the reverse of what would be convenient:
  * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -126,9 +126,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             try {
                 return $this->registry->store($secret, $persistGroupRelations);
             } catch (Throwable $e) {
-                // A refused row means another writer owns the key now: the
-                // old value must not be written over it.
-                if ($previous !== null && !$e instanceof ConcurrentModificationException) {
+                if ($previous !== null) {
                     $this->restore($identifier, $previous);
                 }
 
@@ -277,36 +275,14 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         $this->registry->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier, ?int $expectedRevision = null): void
+    public function delete(string $identifier): void
     {
-        $row = $this->registry->retrieveIncludingDisabled($identifier);
-        $this->assertNotBoundElsewhere($row);
+        $this->removeAtRevision($identifier, null);
+    }
 
-        // Before anything in Vault is touched. The row delete below compares
-        // the revision read here, so the check holds until the row is written.
-        if ($row instanceof Secret && $expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
-            throw ConcurrentModificationException::forIdentifier($identifier);
-        }
-
-        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
-
-        $previous = null;
-        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
-            $this->assertOwnsLocation($row);
-            $previous = $this->readOwned($identifier);
-            $this->kv->destroy($identifier);
-        }
-
-        try {
-            $this->registry->delete($identifier, $expectedRevision);
-        } catch (Throwable $e) {
-            // The row stays, so the value it points at must stay too.
-            if ($previous !== null) {
-                $this->restore($identifier, $previous);
-            }
-
-            throw $e;
-        }
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        $this->removeAtRevision($identifier, $expectedRevision);
     }
 
     public function exists(string $identifier): bool
@@ -337,6 +313,42 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     public function incrementReadCount(int $uid): void
     {
         $this->registry->incrementReadCount($uid);
+    }
+
+    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
+    {
+        $row = $this->registry->retrieveIncludingDisabled($identifier);
+        $this->assertNotBoundElsewhere($row);
+
+        // Before anything in Vault is touched. The row delete below compares
+        // the revision read here, so the check holds until the row is written.
+        if ($row instanceof Secret && $expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
+
+        $previous = null;
+        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
+            $this->assertOwnsLocation($row);
+            $previous = $this->readOwned($identifier);
+            $this->kv->destroy($identifier);
+        }
+
+        try {
+            if ($expectedRevision === null) {
+                $this->registry->delete($identifier);
+            } else {
+                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+            }
+        } catch (Throwable $e) {
+            // The row stays, so the value it points at must stay too.
+            if ($previous !== null) {
+                $this->restore($identifier, $previous);
+            }
+
+            throw $e;
+        }
     }
 
     /**
@@ -460,7 +472,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             }
 
             if ($previous !== null) {
-                $this->kv->write($identifier, $previous);
+                $this->restore($identifier, $previous);
             } elseif ($rowIsBeingRemoved || !$this->registry->exists($identifier)) {
                 $this->kv->destroy($identifier);
             }
@@ -525,7 +537,25 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     private function restore(string $identifier, #[SensitiveParameter] array $payload): void
     {
         try {
-            $this->kv->write($identifier, $payload);
+            // One rule for every restore: the previous value goes back only if
+            // the key is absent. A key that exists was written by somebody
+            // since, whatever made this call fail, and is left as it is.
+            if ($this->kv instanceof AtomicKvStoreInterface) {
+                try {
+                    $this->kv->create($identifier, $payload);
+                } catch (HashiCorpException $e) {
+                    if ($e->getCode() !== 1794400013) {
+                        throw $e;
+                    }
+
+                    $this->logger->warning(
+                        'nr-vault: the previous HashiCorp Vault value was not put back because the key exists again (somebody wrote since). The key was left as it is.',
+                        ['secret' => $identifier],
+                    );
+                }
+            } elseif ($this->kv->read($identifier) === null) {
+                $this->kv->write($identifier, $payload);
+            }
         } catch (Throwable $e) {
             // The original failure is the one to report.
             $this->warnRollbackFailed($identifier, $e);

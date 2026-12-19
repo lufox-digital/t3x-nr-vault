@@ -25,11 +25,11 @@ use Netresearch\NrVault\Exception\ConcurrentModificationException;
  * the external store, so a write that was overtaken changes nothing there. An
  * adapter that cannot report the revision of its own write may return the
  * entity it was given: the service then takes it that the write advanced by
- * exactly one, and the adapter must have done so. {@see delete()} given an
- * expected revision deletes only a secret that still has it, throws
- * {@see ConcurrentModificationException} otherwise, before it changes anything
- * in an external store, and advances the revision by exactly one, so the service
- * takes a failed delete audit entry back at the revision plus one.
+ * exactly one, and the adapter must have done so. {@see delete()} advances the
+ * revision by exactly one as well, so the service takes a failed delete audit
+ * entry back at the revision plus one. An adapter that can also refuse a delete
+ * of a secret that changed since it was read implements
+ * {@see RevisionAwareDeleteInterface}.
  */
 #[ExtensionPoint]
 interface VaultAdapterInterface
@@ -99,12 +99,8 @@ interface VaultAdapterInterface
 
     /**
      * Delete a secret.
-     *
-     * @param int|null $expectedRevision The revision the caller read; null deletes whatever the row holds now
-     *
-     * @throws ConcurrentModificationException When the secret has another revision
      */
-    public function delete(string $identifier, ?int $expectedRevision = null): void;
+    public function delete(string $identifier): void;
 
     /**
      * Check if secret exists.

@@ -13,6 +13,7 @@ use DateTimeInterface;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogService;
@@ -1129,8 +1130,13 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         $hashBefore = $secret->getValueChecksum();
 
-        // Delete the row that was read: a write since then refuses the delete.
-        $this->adapter->delete($identifier, $secret->getRevision());
+        // An adapter that can refuse a delete of a changed secret gets the
+        // revision that was read; any other deletes whatever the row holds.
+        if ($this->adapter instanceof RevisionAwareDeleteInterface) {
+            $this->adapter->deleteAtRevision($identifier, $secret->getRevision());
+        } else {
+            $this->adapter->delete($identifier);
+        }
 
         // The coordinated stock path rolls back its transaction on failure.
         // Legacy/custom constructions retain their compensating recovery.

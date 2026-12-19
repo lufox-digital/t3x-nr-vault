@@ -533,7 +533,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $before = $this->aws['api_key'];
 
         try {
-            $adapter->delete('api_key', 5);
+            $adapter->deleteAtRevision('api_key', 5);
             self::fail('A stale delete must be refused.');
         } catch (ConcurrentModificationException) {
             // Expected.

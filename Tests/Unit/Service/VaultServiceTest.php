@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Tests\Unit\Service;
 use DateTimeImmutable;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
+use Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -1223,13 +1224,36 @@ final class VaultServiceTest extends TestCase
         $this->adapter
             ->expects(self::once())
             ->method('delete')
-            ->with($identifier, 7);
+            ->with($identifier);
 
         $this->auditLogService
             ->expects(self::once())
             ->method('log');
 
         $this->subject->delete($identifier, 'Test deletion');
+    }
+
+    #[Test]
+    public function deleteHandsTheRevisionItReadToAnAdapterThatChecksIt(): void
+    {
+        $secret  = $this->createSecretEntity('toDelete')->withRevision(7);
+        $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareDeleteInterface::class]);
+        $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
+        $this->accessControlService->method('canDelete')->willReturn(true);
+
+        $adapter->expects(self::once())->method('deleteAtRevision')->with('toDelete', 7);
+        $adapter->expects(self::never())->method('delete');
+
+        $subject = new VaultService(
+            $adapter,
+            $this->encryptionService,
+            $this->accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+        );
+
+        $subject->delete('toDelete', 'Test deletion');
     }
 
     #[Test]
