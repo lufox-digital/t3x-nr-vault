@@ -15,6 +15,7 @@ use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
@@ -134,6 +135,7 @@ final class FlexFormCopyLinkFailureTest extends TestCase
                 new TranslationSharedSecretResolver($pool, new VaultFieldResolver($vault, $this->tcaSchemaFactory, $logger)),
                 new VaultFailureReporter($logger),
             ),
+            new WorkspaceVersionLookup($pool),
         );
         $caught = null;
 

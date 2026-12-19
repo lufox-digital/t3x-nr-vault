@@ -9,12 +9,15 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Audit\AuditLogFilter;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\VaultSecretInventoryTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -74,6 +77,7 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     protected array $coreExtensionsToLoad = [
         'backend',
         'frontend',
+        'workspaces',
     ];
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
@@ -161,6 +165,101 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * Rotating the secret on the default record: core pushes the submitted
+     * value into the translation's data map, where it names the identifier the
+     * translation shares with the default record.
+     */
+    #[Test]
+    public function rotatingTheSharedFlexFormSecretOnTheDefaultRecordReachesTheTranslation(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+        $rotated        = 'flexform-rotated-' . bin2hex(random_bytes(8));
+
+        $this->runDataHandler(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $rotated, '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]]);
+
+        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid));
+        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation keeps sharing the identifier');
+        self::assertSame($rotated, $this->get(VaultServiceInterface::class)->retrieve($identifier));
+    }
+
+    /**
+     * Clearing the shared secret on the default record: core writes the default
+     * record first and then pushes the same clear to the translation, whose
+     * comparison must use what the default record stored before the write, not
+     * the already emptied XML.
+     */
+    #[Test]
+    public function clearingTheSharedFlexFormSecretOnTheDefaultRecordIsNotRefusedForTheTranslation(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+
+        // runDataHandler() fails on any logged error, so a refusal of the pushed clear fails here.
+        $this->runDataHandler(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => '',
+        ]]]]]]]]]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+
+        self::assertNull($vault->retrieve($identifier), 'The cleared shared secret is deleted');
+        $deletes = array_filter(
+            $this->get(AuditLogServiceInterface::class)->query(AuditLogFilter::forSecret($identifier)),
+            static fn ($entry): bool => $entry->action === 'delete' && $entry->success,
+        );
+        self::assertCount(1, $deletes, 'The secret is deleted once, not once per record');
+        self::assertSame('', $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation no longer points at it');
+    }
+
+    /**
+     * A translation whose own column holds no identifier yet (it was created
+     * before the default record got its secret) still receives the default
+     * record's rotate: the identifier core pushes into it is the default
+     * record's, as for a TCA field, and the translation ends up sharing it.
+     */
+    #[Test]
+    public function aTranslationWithoutItsOwnIdentifierSharesTheDefaultRecordsOnRotate(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->update('tt_content', ['pi_flexform' => ''], ['uid' => $translationUid]);
+        $rotated = 'flexform-rotated-' . bin2hex(random_bytes(8));
+
+        $this->runDataHandler(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $rotated, '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]]);
+
+        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation shares the default record identifier');
+        self::assertSame($rotated, $this->get(VaultServiceInterface::class)->retrieve($identifier));
+    }
+
+    /**
+     * A hidden record is stored like any other: the comparison reads the
+     * stored XML without the frontend restrictions.
+     */
+    #[Test]
+    public function aHiddenRecordKeepsItsOwnIdentifierOnAnUntouchedSave(): void
+    {
+        $uid        = $this->createContentElement('flexform-hidden-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->update('tt_content', ['hidden' => 1], ['uid' => $uid]);
+
+        $this->runDataHandler(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]]);
+
+        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid));
+    }
+
+    /**
      * A translation shares the default-language record's FlexForm secret, so
      * hard-deleting the translation must leave that secret — and the default
      * record's credential — intact. The identifier sits inside the serialised
@@ -209,6 +308,32 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         $this->runDataHandler([], [self::HARD_DELETE_TABLE => [$uid => ['delete' => 1]]]);
 
         self::assertSame([], $this->activeSecretIdentifiers());
+    }
+
+    /**
+     * A table without `versioningWS` has no `t3ver_oid` column: an unchanged
+     * save, a rotate and a clear on its default record must not fail on it.
+     */
+    #[Test]
+    public function aTableWithoutWorkspaceSupportSavesRotatesAndClearsTheSharedColumn(): void
+    {
+        $plaintext  = 'flexform-plain-' . bin2hex(random_bytes(8));
+        $uid        = $this->createFlexRecord($plaintext);
+        $identifier = $this->fetchFlexIdentifier(self::HARD_DELETE_TABLE, self::HARD_DELETE_COLUMN, $uid);
+        $save       = fn (string $value, string $checksum) => $this->runDataHandler([self::HARD_DELETE_TABLE => [$uid => [self::HARD_DELETE_COLUMN => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $value, '_vault_identifier' => $identifier, '_vault_checksum' => $checksum,
+        ]]]]]]]]]);
+        $vault = $this->get(VaultServiceInterface::class);
+
+        $save('', 'checksum');
+        self::assertSame($identifier, $this->fetchFlexIdentifier(self::HARD_DELETE_TABLE, self::HARD_DELETE_COLUMN, $uid), 'An unchanged save keeps the identifier');
+
+        $rotated = 'flexform-rotated-' . bin2hex(random_bytes(8));
+        $save($rotated, 'checksum');
+        self::assertSame($rotated, $vault->retrieve($identifier), 'The rotate is stored');
+
+        $save('', '');
+        self::assertNull($vault->retrieve($identifier), 'The clear deletes the secret');
     }
 
     /**
@@ -295,6 +420,268 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
             $this->activeSecretIdentifiers(),
             'Five seeded secrets plus one clone for each of the three configured positions.',
         );
+    }
+
+    /**
+     * A rotate, a clear and an untouched save of the FlexForm field each
+     * submit an identifier. One that is another record's identifier rotates
+     * nothing, deletes nothing and is not written into this record's XML.
+     *
+     * @return iterable<string, array{array<string, string>}>
+     */
+    public static function foreignIdentifierSubmissions(): iterable
+    {
+        yield 'rotate' => [['value' => 'hijacked', '_vault_checksum' => 'checksum']];
+        yield 'clear' => [['value' => '', '_vault_checksum' => '']];
+        yield 'untouched save' => [['value' => '', '_vault_checksum' => 'checksum']];
+    }
+
+    /**
+     * @param array<string, string> $submission
+     */
+    #[Test]
+    #[DataProvider('foreignIdentifierSubmissions')]
+    public function aFlexFormWriteSubmittingAnotherRecordsIdentifierChangesNothing(array $submission): void
+    {
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $foreignUid   = $this->createContentElement($foreignValue);
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownUid       = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => $submission + ['_vault_identifier' => $foreignId]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is neither rotated nor deleted");
+        self::assertSame($foreignId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid), 'The other record keeps its identifier');
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId), 'Its own secret is not touched either');
+    }
+
+    /**
+     * The parent a translation shares its column with comes from the stored
+     * row. A pointer submitted with the write must not make another record's
+     * identifier pass the comparison.
+     */
+    #[Test]
+    public function aSubmittedParentPointerDoesNotChooseTheRecordTheIdentifierIsComparedWith(): void
+    {
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignUid   = $this->createContentElement($foreignValue);
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $ownUid       = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => [
+            'l18n_parent' => $foreignUid,
+            'pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+                'value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum',
+            ]]]]]],
+        ]]], []);
+        $dataHandler->process_datamap();
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId));
+    }
+
+    /**
+     * A stored parent pointer redirects the comparison only for a record in a
+     * translation language.
+     */
+    #[Test]
+    public function aStoredParentPointerOfADefaultLanguageRecordRedirectsNothing(): void
+    {
+        $foreignUid = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
+        $foreignId  = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $foreignUid);
+        $ownUid     = $this->createContentElement('own-' . bin2hex(random_bytes(8)));
+        $ownId      = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->update('tt_content', ['l18n_parent' => $foreignUid], ['uid' => $ownUid]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$ownUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertNotSame('hijacked', $this->get(VaultServiceInterface::class)->retrieve($foreignId));
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $ownUid));
+    }
+
+    /**
+     * A column whose stored XML cannot be read is left out of the write, and
+     * the editor is told: the DataHandler log gets an error entry (the flash
+     * message goes with it).
+     */
+    #[Test]
+    public function anUnreadableStoredFlexFormIsLoggedAndTheColumnIsNotWritten(): void
+    {
+        $uid        = $this->createContentElement('flexform-broken-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $broken     = '<T3FlexForms><data><sheet';
+        $connection->update('tt_content', ['pi_flexform' => $broken], ['uid' => $uid]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'rotated', '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($broken, $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$uid]), 'The column is not written');
+        $details = $this->getConnectionPool()->getConnectionForTable('sys_log')->fetchFirstColumn('SELECT details FROM sys_log WHERE error > 0');
+        self::assertNotSame([], array_filter($details, static fn ($line): bool => is_string($line) && str_contains($line, 'stored value could not be read')), 'The editor gets an error entry for the dropped column');
+    }
+
+    /**
+     * A first secret names no identifier, but the column is written back onto
+     * the stored XML: where that cannot be read, neither the column nor the
+     * vault changes.
+     */
+    #[Test]
+    public function aFirstSecretOnARecordWithUnreadableStoredXmlChangesNothing(): void
+    {
+        $uid        = $this->createContentElement('flexform-first-' . bin2hex(random_bytes(8)));
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $broken     = '<T3FlexForms><data><sheet';
+        $connection->update('tt_content', ['pi_flexform' => $broken], ['uid' => $uid]);
+        $secretsBefore = count($this->activeSecretIdentifiers());
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'first-' . bin2hex(random_bytes(8)), '_vault_identifier' => '', '_vault_checksum' => '',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($broken, $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$uid]), 'The column is not written');
+        self::assertCount($secretsBefore, $this->activeSecretIdentifiers(), 'No secret is created');
+    }
+
+    /**
+     * What the default records stored before their writes belongs to one data
+     * map run. A second run on the same DataHandler compares with the state
+     * that run finds.
+     */
+    #[Test]
+    public function aSecondRunOnTheSameDataHandlerComparesWithItsOwnStoredState(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+        $otherUid       = $this->createContentElement('flexform-other-' . bin2hex(random_bytes(8)));
+        $otherId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $otherUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'first-' . bin2hex(random_bytes(8)), '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        // Between the runs both records come to hold another secret.
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        foreach ([$uid, $translationUid] as $recordUid) {
+            $xml = $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$recordUid]);
+            self::assertIsString($xml);
+            $connection->update('tt_content', ['pi_flexform' => str_replace($identifier, $otherId, $xml)], ['uid' => $recordUid]);
+        }
+
+        $errorsBefore = $this->errorCount();
+        $second       = 'second-' . bin2hex(random_bytes(8));
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $second, '_vault_identifier' => $otherId, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($errorsBefore, $this->errorCount(), 'The translation is not refused against the first run state');
+        self::assertSame($second, $this->get(VaultServiceInterface::class)->retrieve($otherId));
+    }
+
+    /**
+     * In a workspace the default record is submitted by its version uid, while
+     * the translation's pointer names the live record: the clear pushed to the
+     * translation is compared with what the version held before the write.
+     */
+    #[Test]
+    public function aSharedClearSubmittedByTheDefaultRecordsVersionIsNotRefusedForTheTranslation(): void
+    {
+        $this->importCSVDataSet(__DIR__ . '/../Task/Fixtures/sys_workspace.csv');
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $this->findTranslationUid('tt_content', $uid);
+
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Draft']]], []);
+        $dataHandler->process_datamap();
+        $versionUid   = $this->versionUid($uid);
+        $errorsBefore = $this->errorCount();
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$versionUid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => '',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorCount(), 'The pushed clear is not refused for the translation');
+    }
+
+    /**
+     * In a workspace the identifier is compared with the XML of the record's
+     * own version: an untouched save of the version's own secret passes, and
+     * another record's identifier is refused.
+     */
+    #[Test]
+    public function aWorkspaceFlexFormWriteIsComparedWithTheRecordsOwnVersion(): void
+    {
+        $this->importCSVDataSet(__DIR__ . '/../Task/Fixtures/sys_workspace.csv');
+        $foreignValue = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignId    = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $this->createContentElement($foreignValue));
+        $ownValue     = 'own-' . bin2hex(random_bytes(8));
+        $liveUid      = $this->createContentElement($ownValue);
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $liveUid);
+        $ciphertext   = $this->ciphertextOf($ownId);
+
+        // The version created by this write carries the live XML, so it holds the live identifier.
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$liveUid => ['header' => 'Draft']]], []);
+        $dataHandler->process_datamap();
+        $versionUid = $this->versionUid($liveUid);
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $versionUid), 'The version holds the live identifier');
+
+        // Give the version a secret of its own, as a version that rotated one does.
+        $versionOwnId      = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $this->createContentElement('version-' . bin2hex(random_bytes(8))));
+        $versionCiphertext = $this->ciphertextOf($versionOwnId);
+        $connection        = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $versionXml        = $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$versionUid]);
+        self::assertIsString($versionXml);
+        $connection->update('tt_content', ['pi_flexform' => str_replace($ownId, $versionOwnId, $versionXml)], ['uid' => $versionUid]);
+        $errorsBefore = $this->errorCount();
+
+        $this->writeApiKey($liveUid, ['value' => '', '_vault_identifier' => $versionOwnId, '_vault_checksum' => 'checksum']);
+        self::assertSame($errorsBefore, $this->errorCount(), "An untouched save naming the version's own identifier is not refused");
+
+        $this->writeApiKey($liveUid, ['value' => 'hijacked', '_vault_identifier' => $ownId, '_vault_checksum' => 'checksum']);
+        self::assertSame($errorsBefore + 1, $this->errorCount(), "The live identifier is not the version's own and is refused");
+
+        $this->writeApiKey($liveUid, ['value' => 'hijacked', '_vault_identifier' => $foreignId, '_vault_checksum' => 'checksum']);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore + 2, $this->errorCount(), 'The foreign identifier is refused with an error');
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($versionOwnId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $versionUid), 'The version keeps the identifier it stores');
+        self::assertSame($ciphertext, $this->ciphertextOf($ownId), 'The live secret is not rotated');
+        self::assertSame($versionCiphertext, $this->ciphertextOf($versionOwnId), 'The version secret is not rotated');
     }
 
     /**
@@ -424,6 +811,53 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
                 locale: de_DE.UTF-8
                 flag: de
             YAML);
+    }
+
+    /**
+     * @param array<string, string> $value
+     */
+    private function writeApiKey(int $uid, array $value): void
+    {
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => $value]]]]]]]], []);
+        $dataHandler->process_datamap();
+    }
+
+    private function ciphertextOf(string $identifier): string
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('tx_nrvault_secret');
+        $queryBuilder->getRestrictions()->removeAll();
+        $value = $queryBuilder->select('encrypted_value')->from('tx_nrvault_secret')->where(
+            $queryBuilder->expr()->eq('identifier', $queryBuilder->createNamedParameter($identifier)),
+        )->executeQuery()->fetchOne();
+
+        if (is_resource($value)) {
+            return (string) stream_get_contents($value);
+        }
+
+        self::assertIsString($value, 'Secret ' . $identifier . ' not found');
+
+        return $value;
+    }
+
+    private function versionUid(int $liveUid): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('tt_content');
+        $queryBuilder->getRestrictions()->removeAll();
+        $uid = $queryBuilder->select('uid')->from('tt_content')->where(
+            $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
+            $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(1, Connection::PARAM_INT)),
+        )->executeQuery()->fetchOne();
+        self::assertNotFalse($uid, 'The workspace save must have created a version');
+
+        return (int) $uid;
+    }
+
+    private function errorCount(): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('sys_log');
+
+        return (int) $queryBuilder->count('uid')->from('sys_log')->where($queryBuilder->expr()->gt('error', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)))->executeQuery()->fetchOne();
     }
 
     private function createContentElement(string $plaintext): int
