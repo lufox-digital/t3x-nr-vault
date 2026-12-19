@@ -54,7 +54,7 @@ final class WorkspacePublishScopeTest extends TestCase
         $codes = [];
 
         try {
-            $subject->run(['live'], static function (): void {
+            $subject->run(['live'], static function (): never {
                 throw new RuntimeException('publish failed', 1795300001);
             });
         } catch (RuntimeException $e) {

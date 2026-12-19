@@ -165,6 +165,14 @@ final class DataHandlerHook
      */
     private array $publishedClears = [];
 
+    /**
+     * Discards whose record of staged secrets could not be dropped, logged
+     * when the command ends.
+     *
+     * @var list<array{error: Throwable, table: string, uid: int}>
+     */
+    private array $discardForgetFailures = [];
+
     public function __construct(
         private readonly ConnectionPool $connectionPool,
         private readonly VaultServiceInterface $vaultService,
@@ -626,9 +634,11 @@ final class DataHandlerHook
         if ($version !== null) {
             try {
                 $this->workspaceDrafts->forget($table, $version['live'], $version['workspace']);
-            } catch (Throwable) {
-                // The row is applied only to a version that holds exactly the
-                // draft it names; a version that is gone holds nothing.
+            } catch (Throwable $e) {
+                // Reported with the command's other vault errors, see
+                // logDiscardForgetFailures(). A row that stays is applied only
+                // to a publish of the version it names.
+                $this->discardForgetFailures[] = ['error' => $e, 'table' => $table, 'uid' => $uid];
             }
         }
     }
@@ -688,6 +698,7 @@ final class DataHandlerHook
     ): void {
         $this->workspaceDiscardCleanup->endCommand($dataHandler);
         $this->recordDeleteCleanup->endCommand($dataHandler);
+        $this->logDiscardForgetFailures($dataHandler);
         $isDuplication = in_array($command, self::DUPLICATION_COMMANDS, true);
 
         try {
@@ -762,6 +773,19 @@ final class DataHandlerHook
             $this->publishedVersions[$handlerId],
             $this->duplicationCommands[$handlerId],
         );
+    }
+
+    /**
+     * Tell the editor that the record of a discarded version's staged secrets
+     * could not be dropped.
+     */
+    private function logDiscardForgetFailures(DataHandler $dataHandler): void
+    {
+        $failures                    = $this->discardForgetFailures;
+        $this->discardForgetFailures = [];
+        foreach ($failures as $failure) {
+            $this->logVaultLookupFailure($dataHandler, $failure['error'], $failure['table'], $failure['uid'], 'workspace_draft_forget', 'The version was discarded, but what the workspace recorded for its staged secrets could not be dropped; a record that stays is never applied to another version.');
+        }
     }
 
     /**
@@ -1192,7 +1216,7 @@ final class DataHandlerHook
     private function recordDraft(string $table, string $fieldName, int $uid, array $draftWrite, string $identifier, DataHandler $dataHandler): void
     {
         try {
-            $this->workspaceDrafts->record($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $identifier);
+            $this->workspaceDrafts->record($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $identifier, $uid);
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_record', 'The change of field "' . $fieldName . '" was stored, but could not be recorded for the workspace; publishing the version keeps the live secret.');
         }
@@ -1204,8 +1228,8 @@ final class DataHandlerHook
      * Where the live record holds a secret and its version something else,
      * the version's field is set to the live identifier before core copies
      * the version onto the live row. Such a version was created before the
-     * live record got its secret, or still holds a former live identifier; a
-     * change made in the workspace itself is refused at the write.
+     * live record got its secret, or still holds a former live identifier. A
+     * change recorded for exactly this version is applied once core published it.
      *
      * A lookup that fails is logged as an error. It cannot stop the publish:
      * EXT:workspaces publishes in its own processCmdmap() hook and ignores
@@ -1254,7 +1278,7 @@ final class DataHandlerHook
                 // Only what the workspace recorded for exactly what this
                 // version holds is applied: a recorded draft the version still
                 // holds, or a recorded clear of a field the version has empty.
-                $recorded = $workspace > 0 && !$placeholder ? $this->workspaceDrafts->recorded($table, (int) $id, $fieldName, $workspace) : null;
+                $recorded = $workspace > 0 && !$placeholder ? $this->workspaceDrafts->recordedForVersion($table, (int) $id, $fieldName, $workspace, (int) $versionUid) : null;
                 $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
                 if ($recorded === '' && $draftId === '') {
                     $this->publishedClears[$handlerId][$table][(int) $versionUid][$fieldName] = $plan;
@@ -1350,6 +1374,7 @@ final class DataHandlerHook
                 $plan['liveUid'],
                 $fieldName,
                 $plan['workspace'],
+                $versionUid,
                 $plan['live'],
                 fn () => $this->workspaceDiscardCleanup->deleteUnlessHeld($dataHandler, $table, $versionUid, $fieldName, $plan['live'], 'Workspace version published with the secret cleared'),
             );
@@ -1367,10 +1392,10 @@ final class DataHandlerHook
      *
      * @param array{live: string, liveUid: int, workspace: int} $plan
      */
-    private function applyStagedSecret(DataHandler $dataHandler, string $table, string $fieldName, string $draft, array $plan): void
+    private function applyStagedSecret(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $draft, array $plan): void
     {
         try {
-            $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $plan['live'], $draft);
+            $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft);
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged; the change has to be entered again.');
 
@@ -1379,7 +1404,7 @@ final class DataHandlerHook
 
         try {
             $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
-            $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $draft);
+            $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft);
         } catch (SecretNotFoundException) {
             // Already gone, which is what applying asks for.
         } catch (Throwable $e) {
@@ -1428,7 +1453,7 @@ final class DataHandlerHook
         }
 
         if ($identifier !== '' && $stagedPlan !== null) {
-            $this->applyStagedSecret($dataHandler, $table, $fieldName, $identifier, $stagedPlan);
+            $this->applyStagedSecret($dataHandler, $table, $versionUid, $fieldName, $identifier, $stagedPlan);
 
             return;
         }

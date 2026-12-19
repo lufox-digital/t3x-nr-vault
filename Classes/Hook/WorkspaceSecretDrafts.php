@@ -58,40 +58,55 @@ final readonly class WorkspaceSecretDrafts
      * identifier, '' where it cleared the field, null where it recorded
      * nothing. A failing lookup throws.
      */
-    public function recorded(string $table, int $liveUid, string $fieldName, int $workspace): ?string
+    public function recorded(string $table, int $liveUid, string $fieldName, int $workspace, ?int $versionUid = null): ?string
     {
-        $queryBuilder = $this->connectionPool->getQueryBuilderForTable(self::TABLE);
-        $identifier   = $queryBuilder
-            ->select('draft_identifier')
-            ->from(self::TABLE)
-            ->where(
-                $queryBuilder->expr()->eq('tablename', $queryBuilder->createNamedParameter($table)),
-                $queryBuilder->expr()->eq('record_uid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
-                $queryBuilder->expr()->eq('fieldname', $queryBuilder->createNamedParameter($fieldName)),
-                $queryBuilder->expr()->eq('workspace', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
-            )
-            ->executeQuery()
-            ->fetchOne();
+        $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        if ($row === null || ($versionUid !== null && $row['version'] !== $versionUid)) {
+            return null;
+        }
 
-        return is_string($identifier) ? $identifier : null;
+        return $row['identifier'];
+    }
+
+    /**
+     * What the workspace recorded for the field, for the version being
+     * published. A row that names another version (one that was removed, or
+     * created again later) belongs to a change this version never made: it is
+     * ignored and deleted.
+     */
+    public function recordedForVersion(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid): ?string
+    {
+        $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        if ($row === null) {
+            return null;
+        }
+
+        if ($row['version'] !== $versionUid) {
+            $this->forget($table, $liveUid, $workspace, $fieldName);
+
+            return null;
+        }
+
+        return $row['identifier'];
     }
 
     /**
      * Record that the workspace changed the field: $identifier is the draft
-     * secret, '' a cleared field. Replaces what was recorded before.
+     * secret, '' a cleared field. $versionUid is the workspace version that
+     * holds the change. Replaces what was recorded before.
      */
-    public function record(string $table, int $liveUid, string $fieldName, int $workspace, string $identifier): void
+    public function record(string $table, int $liveUid, string $fieldName, int $workspace, string $identifier, int $versionUid): void
     {
         $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
         $key        = ['tablename' => $table, 'record_uid' => $liveUid, 'fieldname' => $fieldName, 'workspace' => $workspace];
 
         if ($connection->count('uid', self::TABLE, $key) > 0) {
-            $connection->update(self::TABLE, ['draft_identifier' => $identifier, 'tstamp' => time()], $key);
+            $connection->update(self::TABLE, ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'tstamp' => time()], $key);
 
             return;
         }
 
-        $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'crdate' => time(), 'tstamp' => time()]);
+        $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'crdate' => time(), 'tstamp' => time()]);
     }
 
     /**
@@ -145,9 +160,9 @@ final readonly class WorkspaceSecretDrafts
      *
      * @throws AccessDeniedException when the change is not recorded as given
      */
-    public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, string $liveIdentifier, string $draftIdentifier): void
+    public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): void
     {
-        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace) !== $draftIdentifier || $this->liveValueOf($table, $liveUid, $fieldName) !== $liveIdentifier) {
+        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier || $this->liveValueOf($table, $liveUid, $fieldName) !== $liveIdentifier) {
             throw AccessDeniedException::forIdentifier($liveIdentifier, 'no staged change recorded for this field');
         }
 
@@ -170,9 +185,9 @@ final readonly class WorkspaceSecretDrafts
      *
      * @throws AccessDeniedException when the change is not recorded as given
      */
-    public function deleteDraft(string $table, int $liveUid, string $fieldName, int $workspace, string $draftIdentifier): void
+    public function deleteDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $draftIdentifier): void
     {
-        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace) !== $draftIdentifier) {
+        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier) {
             throw AccessDeniedException::forIdentifier($draftIdentifier, 'no staged change recorded for this field');
         }
 
@@ -193,13 +208,38 @@ final readonly class WorkspaceSecretDrafts
      *
      * @throws AccessDeniedException when the workspace did not record a clear
      */
-    public function underClearScope(string $table, int $liveUid, string $fieldName, int $workspace, string $liveIdentifier, callable $fn): mixed
+    public function underClearScope(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, callable $fn): mixed
     {
-        if ($liveIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace) !== '') {
+        if ($liveIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== '') {
             throw AccessDeniedException::forIdentifier($liveIdentifier, 'no cleared field recorded');
         }
 
         return $this->publishScope->run([$liveIdentifier], $fn);
+    }
+
+    /**
+     * @return array{identifier: string, version: int}|null
+     */
+    private function rowOf(string $table, int $liveUid, string $fieldName, int $workspace): ?array
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable(self::TABLE);
+        $row          = $queryBuilder
+            ->select('draft_identifier', 'version_uid')
+            ->from(self::TABLE)
+            ->where(
+                $queryBuilder->expr()->eq('tablename', $queryBuilder->createNamedParameter($table)),
+                $queryBuilder->expr()->eq('record_uid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq('fieldname', $queryBuilder->createNamedParameter($fieldName)),
+                $queryBuilder->expr()->eq('workspace', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
+            )
+            ->executeQuery()
+            ->fetchAssociative();
+
+        if (!is_array($row) || !is_string($row['draft_identifier'] ?? null)) {
+            return null;
+        }
+
+        return ['identifier' => $row['draft_identifier'], 'version' => is_numeric($row['version_uid'] ?? null) ? (int) $row['version_uid'] : 0];
     }
 
     /**

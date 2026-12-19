@@ -63,6 +63,8 @@ database level once the audit-retention obligations below are satisfied:
     DROP TABLE tx_nrvault_secret;
     DROP TABLE tx_nrvault_secret_begroups_mm;
     DROP TABLE tx_nrvault_secret_writegroups_mm;
+    -- Staged workspace changes of secrets.
+    DROP TABLE tx_nrvault_workspace_draft;
     -- Audit chain. Check your retention obligations FIRST.
     DROP TABLE tx_nrvault_audit_log;
 

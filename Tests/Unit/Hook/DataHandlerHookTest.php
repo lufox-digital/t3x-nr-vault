@@ -118,6 +118,9 @@ final class DataHandlerHookTest extends TestCase
     /** @var array{BE_USER: mixed, TCA: mixed} */
     private array $savedGlobals;
 
+    /** Whether the editor of the staging tests may rotate the live secret. */
+    private bool $mayRotateLiveSecret = true;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -1372,6 +1375,29 @@ final class DataHandlerHookTest extends TestCase
         $this->vaultService->expects(self::never())->method('delete');
 
         $this->discardInCommand(self::LIVE_ROW, workspace: 1);
+    }
+
+    /**
+     * A discard whose record of staged secrets cannot be dropped is reported
+     * on the DataHandler, not swallowed.
+     */
+    #[Test]
+    public function aFailedDropOfTheRecordOfADiscardedVersionIsLogged(): void
+    {
+        $this->mockDiscard(holders: 1);
+        $connection = $this->createMock(Connection::class);
+        $connection->method('delete')->willThrowException(new RuntimeException('draft table unavailable'));
+        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            7,
+            2,
+            self::anything(),
+            1,
+            self::stringContains('what the workspace recorded for its staged secrets could not be dropped'),
+        );
+
+        $this->discardInCommand(['uid' => 7, 't3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID]);
     }
 
     /**
@@ -3224,6 +3250,71 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * The publish applies the staged change with system rights, so the right
+     * to rotate the live secret is checked where the change is staged: an
+     * editor without it has the field left out, with a visible error, and
+     * nothing is stored.
+     */
+    #[Test]
+    public function aChangeIsNotStagedForAnEditorWhoMayNotRotateTheLiveSecret(): void
+    {
+        $this->mayRotateLiveSecret = false;
+        $this->subject             = $this->hookWith(new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory));
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $this->vaultService->expects(self::never())->method('store');
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            7,
+            2,
+            self::anything(),
+            1,
+            self::stringContains('can only be changed by someone who may rotate it'),
+        );
+
+        $fieldArray = ['title' => 'Changed', 'api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+
+        self::assertSame(['title' => 'Changed'], $fieldArray, 'The field is left out, the others are saved');
+    }
+
+    /**
+     * What the workspace records is written only once the draft secret is
+     * stored: a failed store leaves no record behind that could name a draft
+     * that does not exist.
+     */
+    #[Test]
+    #[DataProvider('draftStoreOutcomeProvider')]
+    public function aStagedChangeIsRecordedOnlyWhenItsDraftWasStored(bool $storeFails, int $recordWrites): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $connection                 = $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $connection->method('count')->willReturn(0);
+        $connection->expects(self::exactly($recordWrites))->method('insert')->with('tx_nrvault_workspace_draft');
+        if ($storeFails) {
+            $this->vaultService->method('store')->willThrowException(new VaultException('store failed'));
+        }
+
+        $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+    }
+
+    /**
+     * @return iterable<string, array{bool, int}>
+     */
+    public static function draftStoreOutcomeProvider(): iterable
+    {
+        yield 'the draft was stored' => [false, 1];
+        yield 'the store failed' => [true, 0];
+    }
+
+    /**
      * A version whose live record holds no secret: a new secret is stored
      * for the version.
      */
@@ -3674,8 +3765,8 @@ final class DataHandlerHookTest extends TestCase
     private function accessControlGranting(): AccessControlServiceInterface
     {
         $accessControl = self::createStub(AccessControlServiceInterface::class);
-        $accessControl->method('canWrite')->willReturn(true);
-        $accessControl->method('isGranted')->willReturn(true);
+        $accessControl->method('canWrite')->willReturn($this->mayRotateLiveSecret);
+        $accessControl->method('isGranted')->willReturn($this->mayRotateLiveSecret);
 
         return $accessControl;
     }

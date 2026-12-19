@@ -449,6 +449,61 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Publishing a delete placeholder publishes the delete of the record:
+     * the staged change is not applied to a secret of a record that goes away.
+     */
+    #[Test]
+    public function publishingADeletePlaceholderAppliesNoStagedChange(): void
+    {
+        $actionService                   = new ActionService();
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $actionService->deleteRecord(self::TABLE, $liveUid);
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame(0, $this->auditCount($liveId, 'rotate'), 'The live secret is not rotated');
+    }
+
+    /**
+     * A row that outlived its version (a failed discard, versions removed by
+     * cleanup:versions, a version created again later) names another version
+     * uid: publishing the current version applies nothing from it, not even a
+     * recorded clear, and drops the row.
+     */
+    #[Test]
+    #[DataProvider('recordedChangeProvider')]
+    public function aRowOfAnotherVersionChangesNothingOnPublish(bool $clear): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $drafts                          = $this->get(WorkspaceSecretDrafts::class);
+        $drafts->record(self::TABLE, $liveUid, 'api_key', self::WORKSPACE, $clear ? '' : $this->generateUuidV7(), $versionUid + 1000);
+        if ($clear) {
+            $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => ''], ['uid' => $versionUid]);
+        }
+
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($liveValue, $vaultService->retrieve($liveId), self::LIVE_KEEPS_SECRET);
+        self::assertSame($liveId, $this->fieldOf($liveUid), self::LIVE_KEEPS_IDENTIFIER);
+        self::assertNull($this->recordedFor($liveUid), 'The row is dropped');
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function recordedChangeProvider(): iterable
+    {
+        yield 'a recorded clear' => [true];
+        yield 'a recorded draft' => [false];
+    }
+
+    /**
      * A translation that shares the field holds the draft too; after the
      * default record's draft is applied it holds the live identifier.
      */
@@ -1445,6 +1500,11 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     private function recordedFor(int $liveUid): ?string
     {
         return $this->get(WorkspaceSecretDrafts::class)->recorded(self::TABLE, $liveUid, 'api_key', self::WORKSPACE);
+    }
+
+    private function auditCount(string $identifier, string $action): int
+    {
+        return $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log')->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $identifier, 'action' => $action]);
     }
 
     private function recordCount(int $liveUid): int

@@ -59,6 +59,7 @@ This creates the following tables:
 -  :sql:`tx_nrvault_secret_begroups_mm` - Read-tier group relations.
 -  :sql:`tx_nrvault_secret_writegroups_mm` - Write-tier group relations.
 -  :sql:`tx_nrvault_audit_log` - Stores audit log entries with hash chain.
+-  :sql:`tx_nrvault_workspace_draft` - Records which secrets a workspace version changed, applied on publish.
 
 The chain tip anchor, the break-glass session and the per-sink delivery state
 live in core's :sql:`sys_registry` rather than in a table of their own.

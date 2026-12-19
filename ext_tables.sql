@@ -106,6 +106,9 @@ CREATE TABLE tx_nrvault_workspace_draft (
     fieldname varchar(64) DEFAULT '' NOT NULL,
     workspace int(11) unsigned DEFAULT 0 NOT NULL,
     draft_identifier varchar(255) DEFAULT '' NOT NULL,
+    -- uid of the workspace version that holds the change: a row is applied only
+    -- to a publish of exactly this version
+    version_uid int(11) unsigned DEFAULT 0 NOT NULL,
     crdate int(11) unsigned DEFAULT 0 NOT NULL,
     tstamp int(11) unsigned DEFAULT 0 NOT NULL,
 

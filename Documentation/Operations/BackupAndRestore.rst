@@ -33,7 +33,8 @@ What has to be backed up
 
     *   -   Secrets and audit chain
         -   ``tx_nrvault_secret``,
-            ``tx_nrvault_audit_log``
+            ``tx_nrvault_audit_log``,
+            ``tx_nrvault_workspace_draft``
         -   Ordinary database backup. Ciphertext, wrapped DEKs, nonces,
             algorithm markers, and the full chain including
             ``previous_hash`` / ``entry_hash`` / ``hmac_key_epoch``.
@@ -142,6 +143,7 @@ Restore procedure
         tx_nrvault_secret_begroups_mm      <- read tier, easily forgotten
         tx_nrvault_secret_writegroups_mm   <- write tier, easily forgotten
         tx_nrvault_audit_log
+        tx_nrvault_workspace_draft         <- staged workspace changes of secrets
         be_groups                          <- the tx_nrvault:* grants
         tx_scheduler_task                  <- verification + anchor schedules
         sys_registry                       <- namespaces tx_nrvault_audit_anchor
