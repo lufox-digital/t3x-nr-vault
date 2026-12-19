@@ -174,12 +174,15 @@ final class FlexFormVaultHookTest extends AbstractVaultFunctionalTestCase
 
         $hook = $this->get(FlexFormVaultHook::class);
 
-        $uid        = $this->insertContentElementStoring($this->generateUuidV7());
-        $fieldArray = $this->buildFieldArray('must-never-be-persisted', $this->generateUuidV7());
+        $stored     = $this->generateUuidV7();
+        $uid        = $this->insertContentElementStoring($stored);
+        $foreign    = $this->generateUuidV7();
+        $fieldArray = $this->buildFieldArray('must-never-be-persisted', $foreign);
 
         $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', $uid);
 
-        self::assertStringContainsString('"vDEF":""', (string) json_encode($fieldArray), 'An identifier the record does not store is not written into it');
+        self::assertStringContainsString('"vDEF":"' . $stored . '"', (string) json_encode($fieldArray), 'The identifier the record stores stays; the submitted one is not written into it');
+        self::assertStringNotContainsString($foreign, (string) json_encode($fieldArray));
     }
 
     /**
