@@ -439,6 +439,18 @@ final class SecretRepositoryTest extends TestCase
     }
 
     #[Test]
+    public function saveReturnsTheInsertedEntityAtTheRevisionTheRowHolds(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $secret     = $this->newEncryptedSecret('new-secret')->withRevision(5);
+
+        $connection->expects(self::once())->method('insert');
+        $connection->method('lastInsertId')->willReturn('1');
+
+        self::assertSame(0, $this->subject->save($secret)->getRevision());
+    }
+
+    #[Test]
     public function saveUpdatesExistingSecret(): void
     {
         $connection = $this->useStrictConnectionMock();

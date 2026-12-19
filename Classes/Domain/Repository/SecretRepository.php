@@ -703,7 +703,9 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             }
 
             $lastId = $connection->lastInsertId();
-            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0);
+            // The row holds revision 0 whatever the entity carried: the insert
+            // writes no revision.
+            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0)->withRevision(0);
         } else {
             // Update existing secret, but only the revision this entity was
             // read at. A write that was overtaken matches no row and is

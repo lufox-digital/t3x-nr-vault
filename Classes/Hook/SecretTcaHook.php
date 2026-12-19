@@ -490,8 +490,9 @@ final class SecretTcaHook
             return;
         }
 
-        $this->advanceRevision((int) $id);
-        $this->advancedBeforeWrite[(int) $id] = true;
+        if ($this->advanceRevisionOrLog((int) $id, $dataHandler)) {
+            $this->advancedBeforeWrite[(int) $id] = true;
+        }
     }
 
     /**
@@ -524,7 +525,7 @@ final class SecretTcaHook
         unset($this->advancedBeforeWrite[$uid]);
 
         if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
-            $this->advanceRevision($uid);
+            $this->advanceRevisionOrLog($uid, $dataHandler);
         }
 
         // Get the secret identifier for operations
@@ -1139,6 +1140,32 @@ final class SecretTcaHook
      * Done before the value of the same save is rotated, so that rotation reads
      * the row as the edit left it.
      */
+    /**
+     * The advance of a form edit must not stop the save before its audit
+     * entry: the edit goes on without the advance, which is how main treats
+     * it. A store that read the row before the edit is then not refused.
+     */
+    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler): bool
+    {
+        try {
+            $this->advanceRevision($uid);
+
+            return true;
+        } catch (Throwable) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                self::TABLE,
+                $uid,
+                2,
+                null,
+                1,
+                'The revision of the vault secret could not be advanced; the edit goes on without it.',
+            );
+
+            return false;
+        }
+    }
+
     private function advanceRevision(int $uid): void
     {
         if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {

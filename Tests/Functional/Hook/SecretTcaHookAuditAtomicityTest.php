@@ -182,6 +182,31 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     }
 
     #[Test]
+    public function aFailingRevisionUpdateDoesNotStopTheAclEditBeforeItsAuditEntry(): void
+    {
+        $identifier = 'atomic_rev_fail_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, 'Revision update fails');
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
+        $before = $this->countAuditEntries($identifier);
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
+        // The advance is `UPDATE ... SET revision = revision + 1`: without the
+        // column it fails, on every database.
+        $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision TO revision_off');
+
+        try {
+            $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['allowed_groups' => '11,10,12']]], []);
+            $updateHandler->process_datamap();
+        } finally {
+            $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+        }
+
+        self::assertEqualsCanonicalizing([10, 11, 12], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
+        self::assertGreaterThan($before, $this->countAuditEntries($identifier), 'the ACL edit that landed has its audit entry');
+    }
+
+    #[Test]
     public function aRevertedAclEditAdvancesTheRevisionAfterTheRelationsAreRestored(): void
     {
         $identifier = 'atomic_rev_acl_' . bin2hex(random_bytes(4));
@@ -515,6 +540,19 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         }
 
         return $groups;
+    }
+
+    private function countAuditEntries(string $identifier): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable(self::AUDIT_TABLE);
+        $queryBuilder->getRestrictions()->removeAll();
+
+        return (int) $queryBuilder
+            ->count('uid')
+            ->from(self::AUDIT_TABLE)
+            ->where($queryBuilder->expr()->eq('secret_identifier', $queryBuilder->createNamedParameter($identifier)))
+            ->executeQuery()
+            ->fetchOne();
     }
 
     private function readColumn(int $uid, string $column): string

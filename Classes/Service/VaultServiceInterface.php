@@ -52,7 +52,8 @@ interface VaultServiceInterface
      *
      * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
      * @throws EncryptionException             If encryption fails
-     * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it (nothing was written)
+     * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it. Nothing was written on the local adapter and on the
+     *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -140,7 +141,8 @@ interface VaultServiceInterface
      *
      * @throws SecretNotFoundException         If secret doesn't exist, or another process deleted it since it was read
      * @throws AccessDeniedException           If current user lacks permission
-     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803); nothing was deleted
+     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803). Nothing was deleted on the local adapter and on the
+     *                                         transactional external paths; a delete that races a store on an external adapter can remove the winner's value, see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function delete(string $identifier, string $reason = ''): void;
 
@@ -174,7 +176,8 @@ interface VaultServiceInterface
      * @throws SecretNotFoundException         If secret doesn't exist
      * @throws AccessDeniedException           If current user lacks permission
      * @throws EncryptionException             If encryption fails
-     * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it (nothing was written)
+     * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it. Nothing was written on the local adapter and on the
+     *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function rotate(string $identifier, #[SensitiveParameter] string $newSecret, string $reason = ''): void;
 

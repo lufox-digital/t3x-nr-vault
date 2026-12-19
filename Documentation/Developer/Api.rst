@@ -92,7 +92,7 @@ The main service for interacting with the vault.
       :throws ValidationException: If the identifier is invalid.
       :throws AccessDeniedException: If the per-secret ACL or the operation permission refuses the write — ``secret.create`` on a new secret, ``secret.rotate`` on an existing one, and additionally ``secret.manage_policy`` when the options change the owner or the group tiers.
       :throws EncryptionException: If encryption fails.
-      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). Nothing was written; read the secret again and repeat the write.
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split, or in a delete that races a store, the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). Read the secret again and repeat the write.
 
       Operation permissions and the per-secret ACL are two independent gates.
       Holding one never implies the other, and both are asserted before the
@@ -184,7 +184,7 @@ The main service for interacting with the vault.
       :param string $identifier: The secret identifier.
       :param string $reason: Optional reason for deletion (logged).
       :throws SecretNotFoundException: If secret doesn't exist, or another process deleted it since it was read.
-      :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). Nothing was deleted.
+      :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). On the local adapter and on the transactional external paths nothing was deleted; on an external adapter a delete that races a store can remove the winner's value and put the old one back (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__).
       :throws AccessDeniedException: If user lacks delete permission.
 
    .. php:method:: assertDeletable(string $identifier): void
@@ -217,7 +217,7 @@ The main service for interacting with the vault.
       :throws SecretNotFoundException: If the secret does not exist.
       :throws AccessDeniedException: If the per-secret ACL or the ``secret.rotate`` operation permission refuses it.
       :throws EncryptionException: If encryption fails.
-      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). Nothing was written.
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__).
 
    .. php:method:: setEnabled(string $identifier, bool $enabled, string $reason = ''): void
 
