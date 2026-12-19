@@ -27,6 +27,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
+use function array_map;
 use function implode;
 use function is_scalar;
 
@@ -53,6 +54,8 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     private const READ_GROUPS = '10,11';
 
     private const ORIGINAL_DESCRIPTION = 'Original description';
+
+    private const CHANGED_DESCRIPTION = 'Changed description';
 
     private const SECRET_TABLE = 'tx_nrvault_secret';
 
@@ -137,7 +140,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
                 $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
                 $updateHandler->start(
                     [
-                        self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description']],
+                        self::SECRET_TABLE => [$recordUid => ['description' => self::CHANGED_DESCRIPTION]],
                     ],
                     [],
                 );
@@ -175,7 +178,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $this->withBrokenAuditWrites(
             function () use ($recordUid, $before): void {
                 $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
-                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description']]], []);
+                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => self::CHANGED_DESCRIPTION]]], []);
                 $updateHandler->process_datamap();
 
                 self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
@@ -193,17 +196,16 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
         $before = $this->countAuditEntries($identifier);
 
-        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
         // The advance is `UPDATE ... SET revision = revision + 1`: without the
         // column it fails, on every database.
-        $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision TO revision_off');
+        $this->renameRevisionColumn('revision', 'revision_off');
 
         try {
             $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
             $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['allowed_groups' => '11,10,12']]], []);
             $updateHandler->process_datamap();
         } finally {
-            $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+            $this->renameRevisionColumn('revision_off', 'revision');
         }
 
         self::assertEqualsCanonicalizing([10, 11, 12], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
@@ -237,8 +239,6 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $GLOBALS['TYPO3_CONF_VARS']               = $original;
         GeneralUtility::addInstance(RevisionColumnToggleDataHandlerHook::class, new RevisionColumnToggleDataHandlerHook($this->get(ConnectionPool::class)));
 
-        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
-
         try {
             $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
             $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'No change']]], []);
@@ -248,7 +248,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
 
             // The hook renames the column back itself; this is for a failure before it ran.
             try {
-                $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+                $this->renameRevisionColumn('revision_off', 'revision');
             } catch (Throwable) {
                 // Already renamed back by the hook.
             }
@@ -269,26 +269,25 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
         $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
 
-        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
-        $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision TO revision_off');
+        $this->renameRevisionColumn('revision', 'revision_off');
 
         try {
             $this->withBrokenAuditWrites(
                 function () use ($recordUid): void {
                     $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
-                    $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description', 'allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
+                    $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => self::CHANGED_DESCRIPTION, 'allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
                     $updateHandler->process_datamap();
 
                     self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
                     self::assertSame([10, 11], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
 
                     /** @phpstan-ignore property.internal */
-                    $errorLog = implode("\n", $updateHandler->errorLog);
+                    $errorLog = implode("\n", array_map(static fn (mixed $entry): string => is_scalar($entry) ? (string) $entry : '', $updateHandler->errorLog));
                     self::assertStringContainsString('the metadata change was reverted', $errorLog);
                 },
             );
         } finally {
-            $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+            $this->renameRevisionColumn('revision_off', 'revision');
         }
     }
 
@@ -519,6 +518,13 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
      * Set both ACL group tiers through the real DataHandler while the audit
      * log is still healthy, so the edit is accepted and persisted.
      */
+    private function renameRevisionColumn(string $from, string $to): void
+    {
+        $this->getConnectionPool()
+            ->getConnectionForTable(self::SECRET_TABLE)
+            ->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN ' . $from . ' TO ' . $to);
+    }
+
     private function updateAclGroups(int $recordUid, string $allowedGroups, string $writeGroups): void
     {
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
