@@ -149,6 +149,11 @@ Restore procedure
         sys_registry                       <- namespaces tx_nrvault_audit_anchor
                                               and tx_nrvault
 
+    ``tx_nrvault_workspace_draft`` names workspace version rows of the content
+    tables by uid: restore the content tables, including the workspace version
+    rows, from the same backup point as the vault tables, or do a full database
+    restore. A draft row whose version is missing is not applied on publish.
+
     Restore the two MM tables **together with** ``tx_nrvault_secret``: an MM
     row points at a secret uid, so importing them against a secret table
     that was reloaded with different uids silently re-points the tiers. A

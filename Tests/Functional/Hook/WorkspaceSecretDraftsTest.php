@@ -233,6 +233,19 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
     }
 
     #[Test]
+    public function aRecordIsForgottenOnlyForTheVersionItNames(): void
+    {
+        [$liveUid] = $this->stagedChange();
+        $drafts    = $this->get(WorkspaceSecretDrafts::class);
+
+        $drafts->forget(self::TABLE, $liveUid, self::WORKSPACE, self::FIELD, self::VERSION + 1);
+        self::assertNotNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'The row of another version stays');
+
+        $drafts->forget(self::TABLE, $liveUid, self::WORKSPACE, self::FIELD, self::VERSION);
+        self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'The row of the version goes');
+    }
+
+    #[Test]
     public function aDraftTakesOwnerGroupsAndFrontendFlagOfTheLiveSecret(): void
     {
         $vault   = $this->get(VaultServiceInterface::class);

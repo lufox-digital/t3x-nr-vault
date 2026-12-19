@@ -622,6 +622,34 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * The record of a discarded version is dropped with that version only: the
+     * record of another version of the same record stays.
+     */
+    #[Test]
+    public function aDiscardLeavesTheRecordOfAnotherVersion(): void
+    {
+        $actionService                   = new ActionService();
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId    = $this->fieldOf($versionUid);
+        $hook       = $this->get(DataHandlerHook::class);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $row        = $connection->select(['*'], self::TABLE, ['uid' => $versionUid])->fetchAssociative();
+        self::assertIsArray($row);
+        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, 'api_key', self::WORKSPACE, $draftId, $versionUid + 1000, $liveId, 1);
+
+        $connection->delete(self::TABLE, ['uid' => $versionUid]);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook->processCmdmap_preProcess('version', self::TABLE, $liveUid, ['action' => 'clearWSID'], $dataHandler, false);
+        $hook->processCmdmap_discardAction(self::TABLE, $versionUid, $row);
+        $hook->processCmdmap_postProcess('version', self::TABLE, $liveUid, ['action' => 'clearWSID'], $dataHandler, false);
+
+        self::assertSame(1, $this->recordCount($liveUid), 'The record of the other version stays');
+    }
+
+    /**
      * A draft write never leaves its marker behind: a later write of the same
      * field that is not staged is not recorded as a draft.
      */
@@ -788,6 +816,76 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertSame($held, $vaultService->exists($ownId));
         self::assertSame('', $this->recordedFor($liveUid), 'The clear is recorded');
         self::assertTrue($vaultService->exists($liveId), 'The live secret stays');
+    }
+
+    /**
+     * The record of a published version is dropped with that version only: the
+     * record of another version of the same record stays.
+     */
+    #[Test]
+    public function aPublishDropsOnlyTheRecordOfThePublishedVersion(): void
+    {
+        $actionService = new ActionService();
+        $liveUid       = $this->createLiveRecord($actionService, []);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => 'first-' . bin2hex(random_bytes(8))]);
+        $versionUid = $this->versionUidOf($liveUid);
+        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, 'api_key', self::WORKSPACE, $this->generateUuidV7(), $versionUid + 1000, $this->generateUuidV7(), 1);
+
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame(1, $this->recordCount($liveUid), 'The record of the other version stays');
+    }
+
+    /**
+     * A clear over a recorded draft deletes the draft only when no other row
+     * holds it; the clear is recorded either way.
+     */
+    #[Test]
+    public function aClearKeepsARecordedDraftThatAnotherRowHolds(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId = $this->fieldOf($versionUid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->insert(self::TABLE, ['pid' => 0, 'title' => 'Holds the draft', 'api_key' => $draftId]);
+
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->clearValue($draftId)]);
+
+        self::assertTrue($vaultService->exists($draftId), 'The draft stays for the row that holds it');
+        self::assertSame('', $this->fieldOf($versionUid), 'The version is cleared');
+        self::assertSame('', $this->recordedFor($liveUid), 'The clear is recorded');
+    }
+
+    /**
+     * A draft staged over a live secret that was cleared in live meanwhile is
+     * not published as a new secret: the live field stays empty, the draft and
+     * its record are dropped.
+     */
+    #[Test]
+    public function aDraftOverALiveSecretClearedMeanwhileLeavesTheLiveFieldEmpty(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId = $this->fieldOf($versionUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+        self::assertSame($draftId, $this->fieldOf($versionUid), 'The version keeps its draft');
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->fieldOf($liveUid), 'The live field stays empty');
+        self::assertFalse($vaultService->exists($draftId), 'The draft is deleted');
+        self::assertSame(0, $this->recordCount($liveUid), 'and its record is dropped');
     }
 
     /**

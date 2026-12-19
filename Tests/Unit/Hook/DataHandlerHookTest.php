@@ -3325,7 +3325,7 @@ final class DataHandlerHookTest extends TestCase
         $connection->method('count')->willReturn(0);
         $connection->expects(self::once())->method('insert')->with('tx_nrvault_workspace_draft');
         $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 7]);
-        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft');
+        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', self::callback(static fn (array $key): bool => ($key['version_uid'] ?? null) === 7));
         $this->vaultService->expects(self::once())->method('delete');
 
         $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];

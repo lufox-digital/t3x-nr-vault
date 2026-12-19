@@ -97,7 +97,7 @@ final readonly class WorkspaceSecretDrafts
             return $row['identifier'];
         }
 
-        $this->forget($table, $liveUid, $workspace, $fieldName);
+        $this->forget($table, $liveUid, $workspace, $fieldName, $row['version']);
 
         return null;
     }
@@ -124,13 +124,18 @@ final readonly class WorkspaceSecretDrafts
 
     /**
      * Drop what the workspace recorded for the record: for one field, or for
-     * all of them.
+     * all of them. With $versionUid only rows that name that version go, so a
+     * newer version of the record that staged meanwhile keeps its row.
      */
-    public function forget(string $table, int $liveUid, int $workspace, ?string $fieldName = null): void
+    public function forget(string $table, int $liveUid, int $workspace, ?string $fieldName = null, ?int $versionUid = null): void
     {
         $key = ['tablename' => $table, 'record_uid' => $liveUid, 'workspace' => $workspace];
         if ($fieldName !== null) {
             $key['fieldname'] = $fieldName;
+        }
+
+        if ($versionUid !== null) {
+            $key['version_uid'] = $versionUid;
         }
 
         $this->connectionPool->getConnectionForTable(self::TABLE)->delete(self::TABLE, $key);
@@ -159,6 +164,40 @@ final readonly class WorkspaceSecretDrafts
         if (!$this->accessControlService->canWrite($secret) || !$this->accessControlService->isGranted(VaultPermission::SecretRotate)) {
             throw AccessDeniedException::forIdentifier($liveIdentifier, 'rotate permission denied');
         }
+    }
+
+    /**
+     * Run $fn, which stores the new draft secret $identifier of a change that
+     * passed assertMayStage(), with the publish scope open for exactly that
+     * identifier. Creating the draft then needs the right to rotate (or
+     * delete) the live secret, which assertMayStage() checked, and no
+     * separate right to create secrets.
+     *
+     * @template T
+     *
+     * @param callable(): T $fn
+     *
+     * @return T
+     */
+    public function stageScope(string $identifier, callable $fn): mixed
+    {
+        return $this->publishScope->run([$identifier], $fn);
+    }
+
+    /**
+     * The draft staged over a live secret that has been cleared in live since:
+     * the identifier of the recorded draft of exactly this version, or null
+     * where the row is not a draft staged over a live secret. A failing
+     * lookup throws.
+     */
+    public function draftOverClearedLive(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid): ?string
+    {
+        $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        if ($row === null || $row['version'] !== $versionUid || $row['live'] === '' || $row['identifier'] === '') {
+            return null;
+        }
+
+        return $row['identifier'];
     }
 
     /**

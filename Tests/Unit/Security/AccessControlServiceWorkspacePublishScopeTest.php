@@ -103,7 +103,7 @@ final class AccessControlServiceWorkspacePublishScopeTest extends TestCase
             $this->subject->isGranted(VaultPermission::MasterKeyRotate),
         ]);
 
-        self::assertSame([true, true, true, false, false, false, false, false], $result);
+        self::assertSame([true, true, true, false, true, false, false, false], $result);
     }
 
     #[Test]

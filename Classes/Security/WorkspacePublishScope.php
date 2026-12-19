@@ -21,7 +21,7 @@ use function in_array;
  * secret, rotates or deletes the live secret and deletes the draft. Inside a
  * scope the access checks of {@see AccessControlService} pass for exactly the
  * identifiers the scope names, and for the operations that publish needs
- * (read, rotate, delete). The actor stays the ambient backend user, so the
+ * (read, rotate, delete, and create for the draft of a staged change). The actor stays the ambient backend user, so the
  * audit entries name the publishing user. The scope never opens what a
  * technical actor, a frontend request, the CLI placeholder or a disabled user
  * is refused.
