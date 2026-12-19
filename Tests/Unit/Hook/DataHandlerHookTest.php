@@ -3555,6 +3555,7 @@ final class DataHandlerHookTest extends TestCase
                 $translationSharedSecretResolver,
                 $workspaceVersionLookup,
                 new VaultFailureReporter($this->failureLogger),
+                $vaultFieldResolver,
             ),
             $recordDeleteCleanup,
         );

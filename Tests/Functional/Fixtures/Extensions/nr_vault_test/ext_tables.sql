@@ -29,7 +29,23 @@ CREATE TABLE tx_nrvaulttest_mixed (
 
 CREATE TABLE tx_nrvaulttest_versioned (
     title varchar(255) DEFAULT '' NOT NULL,
-    api_key varchar(255) DEFAULT '' NOT NULL
+    api_key varchar(255) DEFAULT '' NOT NULL,
+    children int(11) unsigned DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE tx_nrvaulttest_versionedchild (
+    title varchar(255) DEFAULT '' NOT NULL,
+    api_key varchar(255) DEFAULT '' NOT NULL,
+    parent int(11) unsigned DEFAULT 0 NOT NULL,
+    subparent int(11) unsigned DEFAULT 0 NOT NULL,
+    keptparent int(11) unsigned DEFAULT 0 NOT NULL,
+    subchildren int(11) unsigned DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE tx_nrvaulttest_versionedplain (
+    title varchar(255) DEFAULT '' NOT NULL,
+    children int(11) unsigned DEFAULT 0 NOT NULL,
+    keptchildren int(11) unsigned DEFAULT 0 NOT NULL
 );
 
 CREATE TABLE tx_nrvaulttest_versionedl10n (

@@ -419,8 +419,10 @@ final class DataHandlerHook
             return;
         }
 
+        // A table without vault fields of its own can still have inline
+        // children that do, and a discard of its workspace version reaches them.
         $vaultFields = $this->getVaultFieldNames($table);
-        if ($vaultFields === []) {
+        if ($vaultFields === [] && ($this->workspaceVersionLookup->workspaceOf($dataHandler) <= 0 || !$this->workspaceVersionLookup->isWorkspaceAware($table))) {
             return;
         }
 
@@ -440,6 +442,13 @@ final class DataHandlerHook
         )->fetchAssociative();
 
         if ($record === false) {
+            return;
+        }
+
+        // Core discards the inline children of a discarded version with it and
+        // asks nobody about their secrets, so their delete gates are asserted
+        // here, before it discards anything (#615).
+        if (!$this->preflightSecretDeletions($table, (int) $id, $this->workspaceDiscardCleanup->secretsOfDiscardedChildren($table, $record, $dataHandler), $dataHandler)) {
             return;
         }
 

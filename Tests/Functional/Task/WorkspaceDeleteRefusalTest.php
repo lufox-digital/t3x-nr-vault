@@ -13,6 +13,7 @@ use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
+use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -35,6 +36,10 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
 {
     private const TABLE = 'tx_nrvaulttest_versioned';
+
+    private const CHILD_TABLE = 'tx_nrvaulttest_versionedchild';
+
+    private const PLAIN_TABLE = 'tx_nrvaulttest_versionedplain';
 
     private const WORKSPACE = 1;
 
@@ -178,12 +183,220 @@ final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
         self::assertSame(0, $secrets->count('*', 'tx_nrvault_secret', ['identifier' => $liveId, 'deleted' => 1]), 'The live secret must be kept');
     }
 
-    private function deleteInWorkspace(int $uid): void
+    /**
+     * Core discards the inline children of a discarded version with it, and
+     * runs only the discard hook for each one. A child's secret the user may
+     * not delete cancels the command before core discards anything: neither
+     * the placeholder, nor the child version, nor any secret goes (#615).
+     */
+    #[Test]
+    public function aDiscardedDeletePlaceholderKeepsAnInlineChildSecretTheUserMayNotDelete(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $connection  = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $connection->insert(self::TABLE, ['pid' => 1, 'title' => 'Live record', 'api_key' => '', 'children' => 1]);
+
+        $liveUid      = (int) $connection->lastInsertId();
+        $liveChildUid = $this->seedChild($liveUid, '', 0, 0, 0);
+        $connection->insert(self::TABLE, [
+            'pid'         => 1,
+            'title'       => self::WORKSPACE_TITLE,
+            'api_key'     => '',
+            'children'    => 1,
+            't3ver_wsid'  => self::WORKSPACE,
+            't3ver_oid'   => $liveUid,
+            't3ver_state' => 2,
+        ]);
+        $versionUid      = (int) $connection->lastInsertId();
+        $versionChildUid = $this->seedChild($liveUid, $childSecret, self::WORKSPACE, $liveChildUid, 0);
+
+        $this->deleteInWorkspace($liveUid);
+
+        self::assertSame(1, $connection->count('*', self::TABLE, ['uid' => $versionUid]), 'The placeholder must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $versionChildUid]), 'The child version must be kept');
+        self::assertSame(
+            0,
+            $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->count('*', 'tx_nrvault_secret', ['identifier' => $childSecret, 'deleted' => 1]),
+            'The secret of the child must be kept',
+        );
+    }
+
+    /**
+     * The same for a record that exists only in the workspace: its child
+     * goes with it, and so does the child's secret the user may not delete.
+     */
+    #[Test]
+    public function aRefusedInlineChildSecretKeepsTheWorkspaceOnlyRecord(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedWorkspaceOnlyRecord('');
+        $childUid    = $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $connection  = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $connection->update(self::TABLE, ['children' => 1], ['uid' => $uid]);
+
+        $this->deleteInWorkspace($uid);
+
+        self::assertSame(1, $connection->count('*', self::TABLE, ['uid' => $uid]), 'The record must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'The child must be kept');
+        self::assertSame(
+            0,
+            $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->count('*', 'tx_nrvault_secret', ['identifier' => $childSecret, 'deleted' => 1]),
+            'The secret of the child must be kept',
+        );
+    }
+
+    /**
+     * The grant side: a child secret the user may delete does not stop the
+     * discard, and goes with the child.
+     */
+    #[Test]
+    public function aDeletableInlineChildSecretGoesWithTheDiscardedWorkspaceOnlyRecord(): void
+    {
+        $this->grantDeleteOperation(withCreate: true);
+        $childSecret = $this->generateUuidV7();
+        $this->get(VaultServiceInterface::class)->store($childSecret, 'child-' . bin2hex(random_bytes(8)));
+        $uid        = $this->seedWorkspaceOnlyRecord('');
+        $childUid   = $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $connection->update(self::TABLE, ['children' => 1], ['uid' => $uid]);
+
+        $this->deleteInWorkspace($uid);
+
+        self::assertSame(0, $connection->count('*', self::TABLE, ['uid' => $uid]), 'The record must be discarded');
+        self::assertSame(0, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'The child must be discarded');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($childSecret), 'The secret of the child must be deleted');
+    }
+
+    /**
+     * A secret of a grandchild is reached through the child, and a secret
+     * that a row outside the discard holds is not the discard's to refuse:
+     * the version of the child shares the live child's secret here.
+     */
+    #[Test]
+    public function aRefusedGrandchildSecretKeepsTheWorkspaceOnlyRecord(): void
+    {
+        $this->grantDeleteOperation();
+        $grandchildSecret = $this->seedSecret(owner: 2);
+        $uid              = $this->seedWorkspaceOnlyRecord('');
+        $childUid         = $this->seedChild($uid, '', self::WORKSPACE, 0, 1);
+        $grandchildUid    = $this->seedChild(0, $grandchildSecret, self::WORKSPACE, 0, 1, $childUid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['children' => 1], ['uid' => $uid]);
+
+        $this->deleteInWorkspace($uid);
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        self::assertSame(1, $connection->count('*', self::TABLE, ['uid' => $uid]), 'The record must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $grandchildUid]), 'The grandchild must be kept');
+    }
+
+    #[Test]
+    public function aChildSecretThatTheLiveChildHoldsDoesNotStopTheDiscardOfAPlaceholder(): void
+    {
+        $this->grantDeleteOperation();
+        $shared     = $this->seedSecret(owner: 2);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $connection->insert(self::TABLE, ['pid' => 1, 'title' => 'Live record', 'api_key' => '', 'children' => 1]);
+
+        $liveUid      = (int) $connection->lastInsertId();
+        $liveChildUid = $this->seedChild($liveUid, $shared, 0, 0, 0);
+        $connection->insert(self::TABLE, [
+            'pid'         => 1,
+            'title'       => self::WORKSPACE_TITLE,
+            'api_key'     => '',
+            'children'    => 1,
+            't3ver_wsid'  => self::WORKSPACE,
+            't3ver_oid'   => $liveUid,
+            't3ver_state' => 2,
+        ]);
+        $versionUid = (int) $connection->lastInsertId();
+        $this->seedChild($liveUid, $shared, self::WORKSPACE, $liveChildUid, 0);
+
+        $this->deleteInWorkspace($liveUid);
+
+        self::assertSame(0, $connection->count('*', self::TABLE, ['uid' => $versionUid]), 'The placeholder must be discarded');
+        self::assertSame(
+            0,
+            $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->count('*', 'tx_nrvault_secret', ['identifier' => $shared, 'deleted' => 1]),
+            'The secret the live child holds must be kept',
+        );
+    }
+
+    /**
+     * A table without a vault field of its own is checked as well, and a
+     * relation with cascading delete off is not: core discards no child there.
+     */
+    #[Test]
+    public function aRefusedChildSecretKeepsAWorkspaceOnlyRecordOfATableWithoutVaultFields(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedPlainWorkspaceOnlyRecord();
+        $childUid    = $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+
+        $this->deleteInWorkspace($uid, self::PLAIN_TABLE);
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        self::assertSame(1, $connection->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'The child must be kept');
+    }
+
+    #[Test]
+    public function aRefusedSecretOfAChildCoreKeepsDoesNotStopTheDiscard(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedPlainWorkspaceOnlyRecord();
+        $childUid    = $this->seedChild(0, $childSecret, self::WORKSPACE, 0, 1, 0, $uid);
+
+        $this->deleteInWorkspace($uid, self::PLAIN_TABLE);
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        self::assertSame(0, $connection->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be discarded');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'Core keeps the child');
+    }
+
+    private function seedPlainWorkspaceOnlyRecord(): int
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE);
+        $connection->insert(self::PLAIN_TABLE, [
+            'pid'          => 1,
+            'title'        => self::WORKSPACE_TITLE,
+            'children'     => 1,
+            'keptchildren' => 1,
+            't3ver_wsid'   => self::WORKSPACE,
+            't3ver_oid'    => 0,
+            't3ver_state'  => 1,
+        ]);
+
+        return (int) $connection->lastInsertId();
+    }
+
+    private function seedChild(int $parentUid, string $identifier, int $workspace, int $liveUid, int $state, int $subparentUid = 0, int $keptParentUid = 0): int
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::CHILD_TABLE);
+        $connection->insert(self::CHILD_TABLE, [
+            'pid'         => 1,
+            'title'       => 'Child',
+            'api_key'     => $identifier,
+            'parent'      => $parentUid,
+            'subparent'   => $subparentUid,
+            'keptparent'  => $keptParentUid,
+            't3ver_wsid'  => $workspace,
+            't3ver_oid'   => $liveUid,
+            't3ver_state' => $state,
+        ]);
+
+        return (int) $connection->lastInsertId();
+    }
+
+    private function deleteInWorkspace(int $uid, string $table = self::TABLE): void
     {
         $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
         $GLOBALS['LANG'] = $this->get(LanguageServiceFactory::class)->createFromUserPreferences(null);
         $dataHandler     = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->start([], [self::TABLE => [$uid => ['delete' => 1]]]);
+        $dataHandler->start([], [$table => [$uid => ['delete' => 1]]]);
         $dataHandler->process_cmdmap();
         $GLOBALS['BE_USER']->setWorkspace(0);
     }
@@ -226,16 +439,17 @@ final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
 
     /**
      * The delete operation itself is granted, so the refusal comes from the
-     * secret's ownership, not from a missing permission.
+     * secret's ownership, not from a missing permission. A test that stores a
+     * secret as this user asks for the create operation as well.
      */
-    private function grantDeleteOperation(): void
+    private function grantDeleteOperation(bool $withCreate = false): void
     {
         $pool = $this->getConnectionPool();
         $pool->getConnectionForTable('be_groups')->insert('be_groups', [
             'uid'            => 21,
             'pid'            => 0,
             'title'          => 'Synthetic vault deleters',
-            'custom_options' => 'tx_nrvault:secret.delete',
+            'custom_options' => 'tx_nrvault:secret.delete' . ($withCreate ? ',tx_nrvault:secret.create' : ''),
         ]);
         $pool->getConnectionForTable('be_users')->update('be_users', ['usergroup' => '21'], ['uid' => 1]);
         $this->setUpBackendUser(1);

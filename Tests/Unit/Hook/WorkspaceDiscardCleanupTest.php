@@ -83,6 +83,11 @@ final class WorkspaceDiscardCleanupTest extends TestCase
             ),
             new WorkspaceVersionLookup($this->connectionPool),
             new VaultFailureReporter($this->createMock(LoggerInterface::class)),
+            new VaultFieldResolver(
+                $this->vaultService,
+                $this->createMock(TcaSchemaFactory::class),
+                $this->createMock(LoggerInterface::class),
+            ),
         );
     }
 

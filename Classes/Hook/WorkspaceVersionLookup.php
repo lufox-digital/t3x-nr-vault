@@ -192,6 +192,86 @@ final readonly class WorkspaceVersionLookup
     }
 
     /**
+     * The workspace versions core discards together with a discarded version
+     * through its inline relations: the rows of the workspace among the
+     * children that `foreign_field` points to the version's live record (or
+     * the version itself), and theirs in turn. `foreign_table_field` and
+     * `foreign_match_fields` are not applied, so a row of another parent in
+     * the same field is named too. A relation with
+     * `behaviour.enableCascadingDelete` off is not followed.
+     *
+     * Only the relations of the table's own TCA columns are read. Inline
+     * relations inside a FlexForm and relations without `foreign_field` are
+     * not followed, and neither is a localization overlay.
+     *
+     * @param array<string, mixed> $version the discarded version row
+     *
+     * @return iterable<array{table: string, row: array<string, mixed>}>
+     */
+    public function discardedInlineChildren(string $table, array $version, int $workspace): iterable
+    {
+        yield from $this->walkInlineChildren($table, $version, $workspace, []);
+    }
+
+    /**
+     * @param array<string, mixed> $version
+     * @param array<string, true>  $seen    "table:uid" of the versions already visited
+     *
+     * @return iterable<array{table: string, row: array<string, mixed>}>
+     */
+    private function walkInlineChildren(string $table, array $version, int $workspace, array $seen): iterable
+    {
+        $uid = $version['uid'] ?? null;
+        if (!is_numeric($uid) || isset($seen[$table . ':' . $uid])) {
+            return;
+        }
+
+        $seen[$table . ':' . $uid] = true;
+        $liveUid                   = is_numeric($version['t3ver_oid'] ?? null) && (int) $version['t3ver_oid'] > 0 ? (int) $version['t3ver_oid'] : (int) $uid;
+
+        /** @var array<string, array{columns?: array<string, array{config?: array<string, mixed>}>}> $tca */
+        $tca = $GLOBALS['TCA'] ?? [];
+        foreach ($tca[$table]['columns'] ?? [] as $column) {
+            $config       = $column['config'] ?? [];
+            $foreignTable = $config['foreign_table'] ?? '';
+            $foreignField = $config['foreign_field'] ?? '';
+            $behaviour    = $config['behaviour'] ?? [];
+            if (($config['type'] ?? '') !== 'inline'
+                || !is_string($foreignTable) || !is_string($foreignField) || $foreignField === ''
+                || !$this->isWorkspaceAware($foreignTable)
+                || (is_array($behaviour) && ($behaviour['enableCascadingDelete'] ?? true) === false)
+            ) {
+                continue;
+            }
+
+            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($foreignTable);
+            $queryBuilder->getRestrictions()->removeAll();
+            $queryBuilder
+                ->select('*')
+                ->from($foreignTable)
+                ->where($queryBuilder->expr()->in($foreignField, $queryBuilder->createNamedParameter([$liveUid, (int) $uid], Connection::PARAM_INT_ARRAY)));
+
+            foreach ($queryBuilder->orderBy('uid')->executeQuery()->fetchAllAssociative() as $child) {
+                $childWorkspace = $child['t3ver_wsid'] ?? 0;
+                $childUid       = $child['uid'] ?? null;
+                if (!is_numeric($childWorkspace) || !is_numeric($childUid)) {
+                    continue;
+                }
+
+                // A live child has no version row here, or its version row is
+                // listed itself, and core discards that one.
+                if ((int) $childWorkspace !== $workspace) {
+                    continue;
+                }
+
+                yield ['table' => $foreignTable, 'row' => $child];
+
+                yield from $this->walkInlineChildren($foreignTable, $child, $workspace, $seen);
+            }
+        }
+    }
+
+    /**
      * TYPO3 13.4's `bypassWorkspaceRestrictions` makes core write the live row
      * for a user in a workspace; TYPO3 14 removed the property.
      */
