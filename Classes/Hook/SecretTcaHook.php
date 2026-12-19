@@ -258,6 +258,16 @@ final class SecretTcaHook
      */
     private array $revertedCreations = [];
 
+    /**
+     * UIDs whose revision processDatamap_postProcessFieldArray() advanced
+     * before the write. The advance after the write depends on this, not on the
+     * field array: DataHandler can drop an unchanged column (an edit that only
+     * swaps one group for another), and the hook then sees an empty array.
+     *
+     * @var array<int, true>
+     */
+    private array $submittedBeforeWrite = [];
+
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
         private readonly AuditLogServiceInterface $auditService,
@@ -452,6 +462,42 @@ final class SecretTcaHook
     }
 
     /**
+     * A form edit of an existing row moves the revision before DataHandler
+     * writes it, so a store that read the row before the edit and writes while
+     * the edit is running is refused (#576). It runs here and not in
+     * processDatamap_preProcessFieldArray(): core has applied the page, table
+     * and edit-lock checks by now, so an edit it refused advances nothing
+     * (typo3/cms-core 14.3.14, DataHandler::process_datamap(): the checks end
+     * at line 949, this hook is called at line 1017, updateDB() at line 1031).
+     * The advance after the write stays.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    public function processDatamap_postProcessFieldArray(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+        string $status,
+        string $table,
+        string|int $id,
+        array &$fieldArray, // NOSONAR: part of the fixed DataHandler hook signature, unused here
+        DataHandler $dataHandler,
+    ): void {
+        if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {
+            return;
+        }
+
+        /** @phpstan-ignore property.internal */
+        $submitted = $dataHandler->datamap[self::TABLE][$id] ?? [];
+        if ($submitted === []) {
+            return;
+        }
+
+        // Recorded whatever the advance does: the advance after the write
+        // depends on the datamap having been submitted, not on this one
+        // having worked.
+        $this->submittedBeforeWrite[(int) $id] = true;
+        $this->advanceRevisionOrLog((int) $id, $dataHandler);
+    }
+
+    /**
      * Called after database operations.
      * Handles secret encryption and audit logging.
      *
@@ -476,6 +522,13 @@ final class SecretTcaHook
         }
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
+
+        $advancedBefore = isset($this->submittedBeforeWrite[$uid]);
+        unset($this->submittedBeforeWrite[$uid]);
+
+        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
+            $this->advanceRevisionOrLog($uid, $dataHandler);
+        }
 
         // Get the secret identifier for operations
         $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
@@ -603,6 +656,9 @@ final class SecretTcaHook
     {
         $revertedUids            = array_keys($this->revertedCreations);
         $this->revertedCreations = [];
+
+        // An edit that was refused after the advance leaves no flag behind.
+        $this->submittedBeforeWrite = [];
 
         foreach ($revertedUids as $uid) {
             if ($this->purgeMmRelations($uid)) {
@@ -949,8 +1005,14 @@ final class SecretTcaHook
             // Restore the relation rows even when the row revert failed, so
             // the effective ACL stops granting the unaudited widening either
             // way; $reverted stays false so the log reports the row half.
-            if ($originalMmRelations !== [] && !$this->restoreMmRelations($uid, $originalMmRelations)) {
-                $reverted = false;
+            if ($originalMmRelations !== []) {
+                if (!$this->restoreMmRelations($uid, $originalMmRelations)) {
+                    $reverted = false;
+                }
+
+                // The relation rows changed, so the revision moves again. A
+                // failing advance must not skip the reconciliation log below.
+                $this->tryAdvanceRevision($uid);
             }
 
             // A changed ACL column whose tier is absent from the snapshot
@@ -1075,6 +1137,67 @@ final class SecretTcaHook
     }
 
     /**
+     * The advance of a form edit must not stop the save before its audit
+     * entry: the edit goes on without the advance, as without the revision
+     * check. A store that read the row before the edit is then not refused.
+     */
+    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler): bool
+    {
+        try {
+            $this->advanceRevision($uid);
+
+            return true;
+        } catch (Throwable) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                self::TABLE,
+                $uid,
+                2,
+                null,
+                1,
+                'The revision of the vault secret could not be advanced; the edit goes on without it.',
+            );
+
+            return false;
+        }
+    }
+
+    /**
+     * Contained advance for a compensation path, where a failing advance must
+     * not change the result of the restore it follows.
+     */
+    private function tryAdvanceRevision(int $uid): bool
+    {
+        try {
+            $this->advanceRevision($uid);
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * A form edit changes the row without VaultService, so it has to advance the
+     * revision itself: a store, rotation or availability change that read the row
+     * before this edit is then refused instead of overwriting the edit (#576).
+     * Done before the value of the same save is rotated, so that rotation reads
+     * the row as the edit left it.
+     */
+    private function advanceRevision(int $uid): void
+    {
+        if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
+            return;
+        }
+
+        $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
+            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
+            [$uid],
+            [Connection::PARAM_INT],
+        );
+    }
+
+    /**
      * Write the compensating revert: `null` removes a new row without an external pointer,
      * a value map restores the captured pre-change column values.
      *
@@ -1100,6 +1223,9 @@ final class SecretTcaHook
             }
 
             $connection->update(self::TABLE, $originalValues, ['uid' => $uid]);
+            // The rollback is a write like the edit it undoes: a store that read
+            // the edited row must be refused, not bring the edit back.
+            $this->tryAdvanceRevision($uid);
 
             return true;
         } catch (Throwable) {

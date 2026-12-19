@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Adapter;
 
+use Closure;
 use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Configuration\Dto\VaultServerConfig;
@@ -16,8 +17,10 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\HashiCorp\AtomicKvStoreInterface;
@@ -38,6 +41,8 @@ use Stringable;
 #[AllowMockObjectsWithoutExpectations]
 final class HashiCorpAdapterTest extends TestCase
 {
+    private const REFUSED_STORE_MESSAGE = 'A refused valueless store must propagate.';
+
     private const BINARY_VALUE = "cipher\x00\xff\x10text";
 
     private const ROW_FAILURE_MUST_PROPAGATE = 'The row failure must propagate.';
@@ -55,7 +60,17 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $failRowWrite = false;
 
+    private bool $failRowWriteAsConflict = false;
+
     private bool $failRowDelete = false;
+
+    private bool $rowDeletedByAnotherProcess = false;
+
+    private ?int $rowReplacedByUid = null;
+
+    private bool $databaseDownDuringDelete = false;
+
+    private bool $rowReadsFail = false;
 
     private bool $rowAppearsBeforeFailure = false;
 
@@ -66,6 +81,9 @@ final class HashiCorpAdapterTest extends TestCase
     private ?array $concurrentWriterReplacesKey = null;
 
     private bool $readKeysSorted = false;
+
+    /** @var (Closure(): void)|null Runs once, after a read of the key has taken its answer: another writer commits at that moment */
+    private ?Closure $afterVaultRead = null;
 
     private ?int $vaultWritesAllowed = null;
 
@@ -91,9 +109,14 @@ final class HashiCorpAdapterTest extends TestCase
         $this->vaultCalls                  = [];
         $this->failRowWrite                = false;
         $this->failRowDelete               = false;
+        $this->rowDeletedByAnotherProcess  = false;
+        $this->rowReplacedByUid            = null;
+        $this->databaseDownDuringDelete    = false;
+        $this->rowReadsFail                = false;
         $this->rowAppearsBeforeFailure     = false;
         $this->versions                    = [];
         $this->concurrentWriterReplacesKey = null;
+        $this->afterVaultRead              = null;
         $this->readKeysSorted              = false;
         $this->createScript                = [];
         $this->readScript                  = [];
@@ -350,6 +373,198 @@ final class HashiCorpAdapterTest extends TestCase
         }
 
         self::assertSame($before, $this->vault['api_key']);
+    }
+
+    #[Test]
+    public function aValuelessStoreRefusedByTheRowDoesNotWriteTheOldValueOverTheWinners(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+
+        $winner                            = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+        $this->failRowWrite                = true;
+        $this->failRowWriteAsConflict      = true;
+        $this->concurrentWriterReplacesKey = $winner;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail(self::REFUSED_STORE_MESSAGE);
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->vault['api_key'], "the winner's value is not overwritten by the restore");
+    }
+
+    #[Test]
+    public function aRefusedRowDeleteDoesNotWriteTheOldValueOverAWinnerThatCreatedTheKey(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+
+        $winner                            = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+        $this->failRowDelete               = true;
+        $this->concurrentWriterReplacesKey = $winner;
+
+        try {
+            $adapter->delete('api_key');
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->vault['api_key'], 'a key that exists again is left as it is');
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreRestoresTheValueItDestroyedWhenTheKeyIsAbsent(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $before = $this->vault['api_key'];
+
+        $this->failRowWrite           = true;
+        $this->failRowWriteAsConflict = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail(self::REFUSED_STORE_MESSAGE);
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->vault['api_key'], 'the value is not destroyed for good');
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreDoesNotRestoreTheValueWhenTheIdentifierWasCreatedAgain(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $this->vaultCalls = [];
+
+        // Another writer created the identifier again as row 99 while this
+        // store, which read row 1, destroyed the value.
+        $this->failRowWrite            = true;
+        $this->failRowWriteAsConflict  = true;
+        $this->rowAppearsBeforeFailure = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail(self::REFUSED_STORE_MESSAGE);
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault, 'the value of the replaced row is not created again');
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aDeleteOfAStaleRevisionIsRefusedBeforeTheVaultObjectIsDestroyed(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->vault['api_key'];
+
+        try {
+            $adapter->deleteAtRevision('api_key', 5);
+            self::fail('A stale delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->vault['api_key']);
+        self::assertNotContains('destroy:api_key', $this->vaultCalls);
+        self::assertArrayHasKey('api_key', $this->rows);
+    }
+
+    #[Test]
+    public function aDeleteAtARevisionOfARowThatIsGoneIsRefusedAndTouchesNothing(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        unset($this->rows['api_key']);
+        $this->vaultCalls = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', 1);
+            self::fail('A delete of a row that is gone must be refused.');
+        } catch (SecretNotFoundException) {
+            // Expected.
+        }
+
+        self::assertSame([], $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aValueIsPutBackWhenTheRowReadAfterAFailedDeleteFailsToo(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->vault['api_key'];
+
+        // The database is what failed: the row delete and the re-read of the row.
+        $this->databaseDownDuringDelete = true;
+        $this->vaultCalls               = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+        } catch (RuntimeException) {
+            // Expected.
+        }
+
+        self::assertContains('create:api_key', $this->vaultCalls);
+        self::assertSame($before, $this->vault['api_key'], 'a row that may still exist keeps its value');
+    }
+
+    #[Test]
+    public function aDeleteRefusedBecauseAnotherDeleteFinishedDoesNotCreateTheValueAgain(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->vaultCalls = [];
+
+        // The other delete destroys the key and soft-deletes the row while this
+        // one is between its destroy and its row delete.
+        $this->rowDeletedByAnotherProcess = true;
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail('The slower delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault);
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+        self::assertNotContains('write:api_key', $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aDeleteRefusedBecauseTheIdentifierWasCreatedAgainDoesNotPutTheOldValueBack(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $this->vaultCalls      = [];
+
+        $this->rowReplacedByUid = 9;
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail('The slower delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault);
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+        self::assertNotContains('write:api_key', $this->vaultCalls);
     }
 
     #[Test]
@@ -918,6 +1133,32 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aStoreOvertakenAfterItsReadIsRefusedBeforeItWritesOverTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $winner = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+
+        // The writer reads the key, then another writer stores a new value and
+        // commits its row before this one writes. This store is custom-repository
+        // (mock), so Vault is written first and the row second.
+        $this->afterVaultRead = function () use ($winner): void {
+            $this->vaultWrite('api_key', $winner);
+            $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+        };
+
+        try {
+            $adapter->store($this->envelopeSecret('api_key', 'stale')->withUid(1));
+            self::fail('A store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->vault['api_key'], "the winner's value is still in Vault");
+        self::assertSame(1, array_count_values($this->vaultCalls)['write:api_key'], 'only the winner wrote; the seed was a create');
+    }
+
+    #[Test]
     public function aRollbackNeverOverwritesAConcurrentWritersVersion(): void
     {
         $adapter = $this->adapter();
@@ -991,6 +1232,56 @@ final class HashiCorpAdapterTest extends TestCase
         }
 
         self::assertEquals($orphan, $this->vault['api_key']);
+    }
+
+    #[Test]
+    public function aFailedRowWriteAfterThisCallsOwnWritePutsThePreviousValueBackOnAStoreWithoutAtomicWrites(): void
+    {
+        $adapter = $this->adapter(atomic: false);
+        $this->collectDeprecations(fn (): Secret => $adapter->store($this->envelopeSecret('api_key')));
+
+        $orphan = $this->vault['api_key'];
+        unset($this->rows['api_key']);
+        $this->failRowWrite = true;
+
+        $this->collectDeprecations(function () use ($adapter): void {
+            try {
+                $adapter->store($this->envelopeSecret('api_key', 'adopted'));
+                self::fail(self::ROW_FAILURE_MUST_PROPAGATE);
+            } catch (RuntimeException) {
+                // Expected.
+            }
+        });
+
+        self::assertEquals($orphan, $this->vault['api_key'], 'the key this call wrote is not left behind');
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreWhoseWinnerPutsAfterTheRestoreLeavesTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+
+        $this->failRowWrite           = true;
+        $this->failRowWriteAsConflict = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail(self::REFUSED_STORE_MESSAGE);
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        $this->failRowWrite           = false;
+        $this->failRowWriteAsConflict = false;
+        unset($this->rows['api_key']);
+        $adapter->store($this->envelopeSecret('api_key', 'winner'));
+        $winner = $this->vault['api_key'];
+
+        self::assertNotNull($winner);
+        self::assertSame('hashicorp', $this->rows['api_key']->getAdapter());
+        self::assertSame($winner, $this->vaultRead('api_key'), 'the winner put lands after the restore and stays');
     }
 
     #[Test]
@@ -1098,6 +1389,7 @@ final class HashiCorpAdapterTest extends TestCase
             self::fail('Foreign data' . self::REFUSAL_EXPECTED_SUFFIX);
         } catch (HashiCorpException) {
             self::assertSame([], $this->rows);
+            /** @phpstan-ignore staticMethod.alreadyNarrowedType (the property is narrowed by the assignment above, the adapter call may have changed it) */
             self::assertSame(['theirs' => 'value'], $this->vault['api_key']);
         }
     }
@@ -1160,6 +1452,12 @@ final class HashiCorpAdapterTest extends TestCase
         if ($data !== null && $this->readKeysSorted) {
             // Vault returns keys in its own order, not the one that was sent.
             ksort($data);
+        }
+
+        if ($this->afterVaultRead instanceof Closure) {
+            $run                  = $this->afterVaultRead;
+            $this->afterVaultRead = null;
+            $run();
         }
 
         return $data;
@@ -1288,45 +1586,101 @@ final class HashiCorpAdapterTest extends TestCase
         $repository->method('findByIdentifier')->willReturnCallback(
             fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
         );
-        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(
-            fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
-        );
+        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(fn (string $identifier): ?Secret => $this->readRowIncludingDisabled($identifier));
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
+        $repository->method('findRevisionByUid')->willReturnCallback(fn (int $uid): ?int => $this->revisionOfRow($uid));
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );
         $repository->method('findAllWithFilters')->willReturnCallback(
             fn (): array => array_values($this->rows),
         );
-        $repository->method('save')->willReturnCallback(function (Secret $secret): Secret {
-            if ($this->failRowWrite) {
-                if ($this->concurrentWriterReplacesKey !== null) {
-                    $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
-                }
-
-                if ($this->rowAppearsBeforeFailure) {
-                    $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
-                }
-
-                throw new SimulatedFailureException('row write failed', 4778462882);
-            }
-
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
-            $this->rows[$saved->getIdentifier()] = $saved;
-
-            return $saved;
-        });
+        $repository->method('save')->willReturnCallback(fn (Secret $secret): Secret => $this->saveRow($secret));
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
-            if ($this->failRowDelete) {
-                throw new SimulatedFailureException('row delete failed', 4778462883);
-            }
-
-            unset($this->rows[$secret->getIdentifier()]);
+            $this->deleteRow($secret);
         });
 
         return $repository;
+    }
+
+    private function readRowIncludingDisabled(string $identifier): ?Secret
+    {
+        if ($this->rowReadsFail) {
+            throw new SimulatedFailureException('row read failed', 4778462884);
+        }
+
+        return $this->rows[$identifier] ?? null;
+    }
+
+    private function revisionOfRow(int $uid): ?int
+    {
+        foreach ($this->rows as $row) {
+            if ($row->getUid() === $uid) {
+                return $row->getRevision();
+            }
+        }
+
+        return null;
+    }
+
+    private function saveRow(Secret $secret): Secret
+    {
+        if ($this->failRowWrite) {
+            if ($this->concurrentWriterReplacesKey !== null) {
+                $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
+            }
+
+            if ($this->rowAppearsBeforeFailure) {
+                $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
+            }
+
+            throw $this->failRowWriteAsConflict
+                ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
+                : new SimulatedFailureException('row write failed', 4778462882);
+        }
+
+        $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
+        $this->rows[$saved->getIdentifier()] = $saved;
+
+        return $saved;
+    }
+
+    private function deleteRow(Secret $secret): void
+    {
+        if ($this->databaseDownDuringDelete) {
+            $this->rowReadsFail = true;
+
+            throw new SimulatedFailureException('row delete failed', 4778462885);
+        }
+
+        if ($this->rowReplacedByUid !== null) {
+            // Another delete finished and another writer created the identifier again.
+            $this->rows[$secret->getIdentifier()] = $this->rows[$secret->getIdentifier()]->withUid($this->rowReplacedByUid)->withRevision(0);
+
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if ($this->rowDeletedByAnotherProcess) {
+            unset($this->rows[$secret->getIdentifier()]);
+
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if ($this->failRowDelete) {
+            if ($this->concurrentWriterReplacesKey !== null) {
+                $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
+            }
+
+            throw new SimulatedFailureException('row delete failed', 4778462883);
+        }
+
+        unset($this->rows[$secret->getIdentifier()]);
     }
 
     private function kvStore(bool $atomic): KvStoreInterface

@@ -9,10 +9,19 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Domain\Repository;
 
+use Doctrine\DBAL\Driver\Exception as DriverExceptionInterface;
+use Doctrine\DBAL\Exception\DeadlockException;
+use Doctrine\DBAL\Exception\DriverException;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\MySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -41,6 +50,8 @@ use function sprintf;
 #[CoversClass(SecretRepository::class)]
 final class SecretRepositoryTest extends TestCase
 {
+    private const FOR_UPDATE_SUFFIX = ' FOR UPDATE';
+
     private const EXPR_EQ = 'field = ?';
 
     private const EXPR_IN = 'field IN (?)';
@@ -431,6 +442,18 @@ final class SecretRepositoryTest extends TestCase
     }
 
     #[Test]
+    public function saveReturnsTheInsertedEntityAtTheRevisionTheRowHolds(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $secret     = $this->newEncryptedSecret('new-secret')->withRevision(5);
+
+        $connection->expects(self::once())->method('insert');
+        $connection->method('lastInsertId')->willReturn('1');
+
+        self::assertSame(0, $this->subject->save($secret)->getRevision());
+    }
+
+    #[Test]
     public function saveUpdatesExistingSecret(): void
     {
         $connection = $this->useStrictConnectionMock();
@@ -443,8 +466,9 @@ final class SecretRepositoryTest extends TestCase
             ->with(
                 'tx_nrvault_secret',
                 self::anything(),
-                ['uid' => 42],
-            );
+                ['uid' => 42, 'revision' => 0],
+            )
+            ->willReturn(1);
 
         // save() clears BOTH MM tiers (read + write) for the secret's uid,
         // so delete() is called once per MM table with the same criteria.
@@ -460,6 +484,59 @@ final class SecretRepositoryTest extends TestCase
             );
 
         $this->subject->save($secret);
+    }
+
+    #[Test]
+    public function saveRefusesAnUpdateThatMatchesNoRowAndWritesNoGroups(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+
+        $secret = $this->newEncryptedSecret('stale-secret', uid: 42, allowedGroups: [3]);
+
+        $connection
+            ->expects(self::once())
+            ->method('update')
+            ->with('tx_nrvault_secret', self::anything(), ['uid' => 42, 'revision' => 0])
+            ->willReturn(0);
+        $connection->expects(self::never())->method('delete');
+        $connection->expects(self::never())->method('insert');
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($secret);
+    }
+
+    #[Test]
+    public function saveWritesTheNextRevisionAndReturnsTheEntityAtIt(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+
+        $secret = new Secret(
+            identifier: 'revisioned',
+            uid: 42,
+            encryptedValue: 'encrypted',
+            encryptedDek: 'dek',
+            dekNonce: 'deknonce',
+            valueNonce: 'valuenonce',
+            encryptionVersion: 1,
+            valueChecksum: str_repeat('c', 64),
+            revision: 4,
+        );
+
+        $written = null;
+        $connection
+            ->expects(self::once())
+            ->method('update')
+            ->willReturnCallback(static function (string $table, array $data, array $criteria) use (&$written): int {
+                $written = [$data['revision'] ?? null, $criteria];
+
+                return 1;
+            });
+
+        $saved = $this->subject->save($secret);
+
+        self::assertSame([5, ['uid' => 42, 'revision' => 4]], $written);
+        self::assertSame(5, $saved->getRevision());
     }
 
     #[Test]
@@ -485,14 +562,24 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static fn (array $data): bool => $data['deleted'] === 1 && isset($data['tstamp'])),
-                ['uid' => 42],
-            );
+                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = revision + 1 WHERE uid = ? AND revision = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42 && $values[3] === 0),
+            )
+            ->willReturn(1);
 
         $this->subject->delete($secret);
+    }
+
+    #[Test]
+    public function deleteRefusesARowThatHasAnotherRevision(): void
+    {
+        $this->useStrictConnectionMock()->expects(self::once())->method('executeStatement')->willReturn(0);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->delete(new Secret(identifier: 'to-delete', uid: 42));
     }
 
     /**
@@ -509,16 +596,10 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static function (array $data): bool {
-                    $keys = array_keys($data);
-                    sort($keys);
-
-                    return $keys === ['hidden', 'tstamp'] && $data['hidden'] === 1;
-                }),
-                ['uid' => 42],
+                'UPDATE tx_nrvault_secret SET hidden = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42),
             );
 
         $this->subject->setHidden(42, true);
@@ -531,11 +612,10 @@ final class SecretRepositoryTest extends TestCase
 
         $connection
             ->expects(self::once())
-            ->method('update')
+            ->method('executeStatement')
             ->with(
-                'tx_nrvault_secret',
-                self::callback(static fn (array $data): bool => $data['hidden'] === 0),
-                ['uid' => 7],
+                'UPDATE tx_nrvault_secret SET hidden = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 0 && $values[2] === 7),
             );
 
         $this->subject->setHidden(7, false);
@@ -1128,7 +1208,7 @@ final class SecretRepositoryTest extends TestCase
 
         // 1 update on the secret row, 2 inserts on the read-tier MM table for
         // the 2 read groups. The write tier is empty, so it adds no inserts.
-        $connection->expects(self::once())->method('update');
+        $connection->expects(self::once())->method('update')->willReturn(1);
         $connection->expects(self::exactly(2))->method('insert')
             ->with(
                 'tx_nrvault_secret_begroups_mm',
@@ -1240,6 +1320,108 @@ final class SecretRepositoryTest extends TestCase
             $requestedTables,
             'MM-table groups lookup must route via tx_nrvault_secret_begroups_mm connection',
         );
+    }
+
+    /**
+     * @return array<string, array{AbstractPlatform, string}>
+     */
+    public static function revisionReadPlatforms(): array
+    {
+        $plain = 'SELECT revision FROM tx_nrvault_secret WHERE uid = ?';
+
+        return [
+            'MariaDB'    => [new MariaDBPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
+            'MySQL'      => [new MySQLPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
+            'PostgreSQL' => [new PostgreSQLPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
+            'SQLite'     => [new SQLitePlatform(), $plain],
+        ];
+    }
+
+    /**
+     * Inside a caller-owned REPEATABLE READ transaction a plain SELECT returns
+     * the snapshot revision, so the check that guards an external write would
+     * pass for a row that was changed after the snapshot. SQLite has no row
+     * locks and no FOR UPDATE.
+     */
+    #[Test]
+    #[DataProvider('revisionReadPlatforms')]
+    public function theRevisionIsReadWithALockingReadWhereThePlatformHasOne(AbstractPlatform $platform, string $expectedSql): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->expects(self::once())->method('fetchOne')->with($expectedSql, [42])->willReturn('7');
+
+        self::assertSame(7, $this->subject->findRevisionByUid(42));
+    }
+
+    /**
+     * A PostgreSQL REPEATABLE READ transaction that meets a row committed after
+     * its snapshot fails with SQLSTATE 40001: the overtaken write, not a driver
+     * error. (Translation unit-tested; the failure itself needs two concurrent
+     * PostgreSQL transactions and is not reproduced by the functional suite.).
+     */
+    #[Test]
+    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('40001'));
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
+    #[Test]
+    public function aSerializationFailureOfTheConditionalUpdateIsAnOvertakenWrite(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->expects(self::once())->method('update')->willThrowException($this->driverFailure('40001'));
+        $connection->expects(self::never())->method('insert');
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($this->newEncryptedSecret('overtaken', uid: 42));
+    }
+
+    #[Test]
+    public function aDriverErrorOfAnotherStateIsNotTranslated(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('23505'));
+
+        $this->expectException(DriverException::class);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
+    #[Test]
+    public function aMissingRowHasNoRevision(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new MariaDBPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willReturn(false);
+
+        self::assertNull($this->subject->findRevisionByUid(42));
+    }
+
+    private function driverFailure(string $sqlState): DeadlockException
+    {
+        $driver = new class ($sqlState) extends RuntimeException implements DriverExceptionInterface {
+            public function __construct(private readonly string $state)
+            {
+                parent::__construct('driver failure');
+            }
+
+            public function getSQLState(): string
+            {
+                return $this->state;
+            }
+        };
+
+        // The PostgreSQL driver converts SQLSTATE 40001 to a DeadlockException.
+        return new DeadlockException($driver, null);
     }
 
     /**

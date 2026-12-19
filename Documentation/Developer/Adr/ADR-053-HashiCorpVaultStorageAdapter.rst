@@ -63,12 +63,27 @@ envelope to Vault.
     stored locally before the switch stays local and keeps working; a new
     secret, and a row that exists without a value (the FormEngine creation
     path), goes to Vault. Nothing migrates existing secrets.
-*   **Order of writes.** On store, Vault is written first, then the row. A
-    failed first insert removes the Vault key it just wrote. A create-only
-    write (:php:`VaultService::create()`, #599) inserts the row first and
-    writes Vault only after the insert succeeded, so a create that loses the
-    identifier never touches the key; in the stock wiring the insert and the
-    Vault write share one database transaction. On delete, Vault is
+*   **Order of writes.** The row is written first and Vault second, in the
+    stock wiring inside one database transaction; the row write is the
+    decision. A create-only write (:php:`VaultService::create()`, #599) inserts
+    the row, so a create that loses the identifier never touches the key. An
+    update checks the row's ``revision`` column (#576): the row is updated only
+    if it still has the revision the writer read, and every write to the row
+    advances it, a backend form edit (DataHandler, :php:`SecretTcaHook`)
+    included: the hook advances the revision unconditionally, before DataHandler
+    writes the row and again after it, so a store that read the row before the
+    edit is refused. The hook does not compare, so a form edit can still
+    overwrite a concurrent store, and a store that reads between the two
+    advances can still overwrite the edit. A store that was overtaken by another store, rotation, disable
+    or delete is refused with a :php:`ConcurrentModificationException` before it
+    reaches Vault, and the caller reads the secret again. Without a transaction
+    this adapter controls (a custom repository, split connections, a transaction
+    the caller owns), Vault is written first and taken back when the row write
+    fails or is refused. The revision is compared again immediately before that
+    Vault write, so a store that was overtaken earlier is refused without
+    writing over the winner; a write landing between that comparison and the
+    Vault write is not detected, and the take-back, a check-and-set against the
+    version this call wrote, leaves the key alone if somebody wrote since. On delete, Vault is
     emptied first, then the row, so a half-finished delete can be repeated. KV
     v2 keeps versions; delete removes the key through the metadata path, so no
     version survives.

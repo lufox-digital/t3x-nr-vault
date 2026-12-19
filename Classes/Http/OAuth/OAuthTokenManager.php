@@ -17,6 +17,7 @@ use JsonException;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Audit\HttpCallContext;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\OAuthException;
 use Netresearch\NrVault\Exception\RequestCancelledException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -831,9 +832,18 @@ final class OAuthTokenManager
         }
 
         try {
-            $this->vaultService->store($config->refreshTokenSecret, $body['refresh_token'], [
-                'source' => 'oauth_refresh',
-            ]);
+            try {
+                $this->vaultService->store($config->refreshTokenSecret, $body['refresh_token'], [
+                    'source' => 'oauth_refresh',
+                ]);
+            } catch (ConcurrentModificationException) {
+                // Another writer changed the secret since store() read it. The
+                // rotated token is the newest value, so repeat once; store()
+                // reads the row again.
+                $this->vaultService->store($config->refreshTokenSecret, $body['refresh_token'], [
+                    'source' => 'oauth_refresh',
+                ]);
+            }
         } catch (Throwable $storeException) {
             $this->handleRefreshTokenStorageFailure($config, $storeException);
         }

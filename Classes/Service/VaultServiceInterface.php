@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Service;
 use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
@@ -49,8 +50,10 @@ interface VaultServiceInterface
      *                                         - description: string - Human-readable description
      *                                         - scopePid: int - Page ID for multi-site scoping
      *
-     * @throws ValidationException If identifier is invalid or a new namespace lacks its exact configured site
-     * @throws EncryptionException If encryption fails
+     * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws EncryptionException             If encryption fails
+     * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it. Nothing was written on the local adapter and on the
+     *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -136,8 +139,10 @@ interface VaultServiceInterface
      * wrapped under makes them unreadable. Disposal is described in
      * Documentation/Operations/Decommissioning.rst.
      *
-     * @throws SecretNotFoundException If secret doesn't exist
-     * @throws AccessDeniedException   If current user lacks permission
+     * @throws SecretNotFoundException         If secret doesn't exist, or another process deleted it since it was read
+     * @throws AccessDeniedException           If current user lacks permission
+     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803). Nothing was deleted when the conflict is detected before an external
+     *                                         value is destroyed (the local adapter, and a stale revision found at the first read); the HashiCorp and AWS adapters destroy the backing value before the registry's conditional delete, so a conflict found there gives no such guarantee and the backing state may need to be verified. A delete that races a store on an external adapter can remove the winner's value, see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function delete(string $identifier, string $reason = ''): void;
 
@@ -168,9 +173,11 @@ interface VaultServiceInterface
     /**
      * Rotate a secret.
      *
-     * @throws SecretNotFoundException If secret doesn't exist
-     * @throws AccessDeniedException   If current user lacks permission
-     * @throws EncryptionException     If encryption fails
+     * @throws SecretNotFoundException         If secret doesn't exist
+     * @throws AccessDeniedException           If current user lacks permission
+     * @throws EncryptionException             If encryption fails
+     * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it. Nothing was written on the local adapter and on the
+     *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function rotate(string $identifier, #[SensitiveParameter] string $newSecret, string $reason = ''): void;
 

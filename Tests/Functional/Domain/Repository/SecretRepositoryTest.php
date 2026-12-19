@@ -13,9 +13,11 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Tests\Functional\Traits\SecretRowTrait;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
 /**
@@ -259,7 +261,7 @@ final class SecretRepositoryTest extends FunctionalTestCase
         self::assertSame('{"source":"cron"}', $after['metadata'], 'The change itself must have landed.');
         // `tstamp` moves by design (the record changed); `metadata` is the
         // change and is asserted above.
-        foreach (['metadata', 'tstamp'] as $expected) {
+        foreach (['metadata', 'tstamp', 'revision'] as $expected) {
             unset($before[$expected], $after[$expected]);
         }
 
@@ -268,6 +270,152 @@ final class SecretRepositoryTest extends FunctionalTestCase
             $after,
             'A metadata change must leave every other column exactly as it found it.',
         );
+    }
+
+    #[Test]
+    public function aSecretIsInsertedAtRevisionZeroAndEveryUpdateAdvancesIt(): void
+    {
+        $inserted = $this->subject->save($this->newSecret('revision_advance'));
+        self::assertSame(0, $inserted->getRevision());
+
+        $first = $this->subject->save($inserted);
+        self::assertSame(1, $first->getRevision(), 'the saved entity carries the revision it wrote');
+        self::assertSame(1, (int) $this->readSecretRow('revision_advance')['revision']);
+
+        $second = $this->subject->save($first);
+        self::assertSame(2, $second->getRevision());
+        self::assertSame(2, (int) $this->readSecretRow('revision_advance')['revision']);
+    }
+
+    #[Test]
+    public function aSaveOfAnEntityThatWasReadBeforeAnotherSaveIsRefusedAndWritesNothing(): void
+    {
+        $inserted = $this->subject->save($this->newSecret('revision_stale', encryptedValue: 'original'));
+        $stale    = $this->subject->findByIdentifier('revision_stale');
+        self::assertNotNull($stale);
+
+        $this->subject->save($inserted->withRevision(0));
+
+        $failure = null;
+
+        try {
+            $this->subject->save(new Secret(
+                identifier: 'revision_stale',
+                uid: $stale->getUid(),
+                encryptedValue: 'from the stale reader',
+                encryptedDek: 'dek',
+                dekNonce: 'n1',
+                valueNonce: 'n2',
+                valueChecksum: str_repeat('c', 64),
+                cruserId: 1,
+                revision: $stale->getRevision(),
+            ));
+        } catch (ConcurrentModificationException $e) {
+            $failure = $e;
+        }
+
+        self::assertNotNull($failure, 'a stale revision must be refused');
+        self::assertSame('original', $this->readSecretRow('revision_stale')['encrypted_value']);
+        self::assertSame(1, (int) $this->readSecretRow('revision_stale')['revision'], 'the refused write did not advance the revision');
+    }
+
+    #[Test]
+    public function theRevisionCanBeReadWithTheLockingReadInsideATransaction(): void
+    {
+        $saved      = $this->subject->save($this->newSecret('revision_locking_read'));
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
+        $connection->beginTransaction();
+
+        try {
+            $revision = $this->subject->findRevisionByUid($saved->getUid() ?? 0);
+        } finally {
+            $connection->rollBack();
+        }
+
+        self::assertSame(0, $revision);
+        self::assertNull($this->subject->findRevisionByUid(999999));
+    }
+
+    /**
+     * The service restores a failed delete audit entry at the revision plus one,
+     * so delete() must advance by exactly one, as the contract says.
+     */
+    #[Test]
+    public function aDeleteOfAnEntityThatWasReadBeforeAnotherWriteIsRefusedAndLeavesTheRow(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_delete_stale'));
+        $uid   = $saved->getUid() ?? 0;
+        $this->subject->setHidden($uid, true);
+
+        $failure = null;
+
+        try {
+            $this->subject->delete($saved);
+        } catch (ConcurrentModificationException $failure) {
+            // Expected.
+        }
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'a stale delete must be refused');
+        self::assertSame(0, (int) ($this->readSecretRow('revision_delete_stale')['deleted'] ?? -1));
+        self::assertSame($saved->getRevision() + 1, $this->subject->findRevisionByUid($uid), 'only the hide moved the revision');
+    }
+
+    #[Test]
+    public function aDeleteAdvancesTheRevisionByExactlyOne(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_delete_step'));
+        $uid   = $saved->getUid() ?? 0;
+        $read  = $this->subject->findRevisionByUid($uid);
+
+        $this->subject->delete($saved);
+
+        self::assertSame(($read ?? -1) + 1, $this->subject->findRevisionByUid($uid));
+    }
+
+    #[Test]
+    public function aSaveOfAnEntityThatWasReadBeforeADeleteIsRefused(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_deleted'));
+        $this->subject->delete($saved);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($saved);
+    }
+
+    #[Test]
+    public function aSaveOfAnEntityThatWasReadBeforeADisableIsRefused(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_disabled'));
+        $this->subject->setHidden($saved->getUid() ?? 0, true);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($saved);
+    }
+
+    #[Test]
+    public function aSaveOfAnEntityThatWasReadBeforeAMetadataChangeIsRefused(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_metadata'));
+        $this->subject->setMetadata($saved->getUid() ?? 0, ['k' => 'v']);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($saved);
+    }
+
+    #[Test]
+    public function countingAReadDoesNotAdvanceTheRevision(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_read'));
+        $uid   = $saved->getUid() ?? 0;
+
+        $this->subject->incrementReadCount($uid);
+
+        self::assertSame(0, (int) $this->readSecretRow('revision_read')['revision']);
+        $this->subject->save($saved);
+        self::assertSame(1, (int) $this->readSecretRow('revision_read')['revision'], 'a write that read before the count still lands');
     }
 
     /**

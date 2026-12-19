@@ -59,6 +59,9 @@ Same as ADR-053
     exists without a value, goes to AWS. Nothing migrates existing secrets.
 *   **Order of writes.** The stock registry saves the pointer and both group
     tiers in a database transaction before publishing the envelope (#587).
+    The update names the revision the writer read (the ``revision`` column,
+    #576): a store that was overtaken by another write is refused with a
+    :php:`ConcurrentModificationException` and never publishes a version.
     A rejected statement leaves the current AWS version untouched, even if
     the role cannot move staging labels. An AWS refusal rolls the database
     transaction back. The row stays locked during the remote write. The
@@ -72,7 +75,10 @@ Same as ADR-053
     identifier never reaches AWS.
 *   **Compensating writes.** A custom repository, database connections split
     across the registry tables or a caller-owned transaction prevents the
-    adapter from owning that commit. It writes AWS first. A failed first
+    adapter from owning that commit. It writes AWS first, after comparing the
+    revision again immediately before the write, so a store that was overtaken
+    earlier is refused without writing over the winner; a write landing between
+    that comparison and the AWS write is not detected. A failed first
     insert removes the AWS secret it just created, unless a row for the
     identifier exists by now. A failed row update moves ``AWSCURRENT`` back to
     the version it replaced when the store implements

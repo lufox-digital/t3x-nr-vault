@@ -237,15 +237,16 @@ try {
         $configuration,
         new AuditChainAnchorStore($pool, $keyProvider, $configuration),
     );
-    $registry = new LocalEncryptionAdapter(new SecretRepository($pool));
-    $adapter  = $settings['kvFile'] === '' ? $registry : new HashiCorpAdapter(
+    $registry              = new LocalEncryptionAdapter(new SecretRepository($pool));
+    $pauseBeforePublishing = static function () use ($settings): void {
+        if ($settings['mode'] === 'pause') {
+            atomicVaultSignal($settings['signal'] . '.publishing', $settings['operation']);
+            atomicVaultAwaitRelease($settings['release']);
+        }
+    };
+    $adapter = $settings['kvFile'] === '' ? $registry : new HashiCorpAdapter(
         $registry,
-        new FileKvStore($settings['kvFile'], $settings['mode'], static function () use ($settings): void {
-            if ($settings['mode'] === 'pause') {
-                atomicVaultSignal($settings['signal'] . '.publishing', $settings['operation']);
-                atomicVaultAwaitRelease($settings['release']);
-            }
-        }),
+        new FileKvStore($settings['kvFile'], $settings['mode'], $pauseBeforePublishing, beforeWrite: $pauseBeforePublishing),
         $configuration,
         new InstallationMarker($keyProvider),
         // A worker process has no container to take the per-request journal from.
@@ -278,6 +279,9 @@ try {
                 'store' => $vault->store(
                     $settings['identifier'],
                     'synthetic-' . $settings['mode'],
+                    // A row that differs per writer: an UPDATE that matched a row it
+                    // did not change would report no affected row either way.
+                    ['description' => 'written by ' . $settings['mode']],
                 ),
                 'create' => $vault->create(
                     $settings['identifier'],
@@ -287,8 +291,9 @@ try {
                     $settings['identifier'],
                     'synthetic-' . $settings['mode'],
                 ),
-                'delete' => $vault->delete($settings['identifier']),
-                default  => throw new LogicException('Unknown test mutation.', 1595025539),
+                'delete'   => $vault->delete($settings['identifier']),
+                'retrieve' => atomicVaultSignal($settings['signal'] . '.value', (string) $vault->retrieve($settings['identifier'])),
+                default    => throw new LogicException('Unknown test mutation.', 1595025539),
             };
             atomicVaultSignal(
                 $settings['signal'] . '.completed',

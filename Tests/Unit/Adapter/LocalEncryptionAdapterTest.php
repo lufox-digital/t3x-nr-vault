@@ -15,6 +15,7 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -199,6 +200,21 @@ final class LocalEncryptionAdapterTest extends TestCase
 
         $adapter = new LocalEncryptionAdapter($repository);
         $adapter->delete('nonexistent');
+    }
+
+    #[Test]
+    public function deleteAtRevisionRefusesASecretThatIsGoneOrSoftDeleted(): void
+    {
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        // The lookup skips soft-deleted rows, so both cases arrive as null.
+        $repository->method('findByIdentifierIncludingDisabled')->willReturn(null);
+        $repository->expects(self::never())->method('delete');
+
+        $adapter = new LocalEncryptionAdapter($repository);
+
+        $this->expectException(SecretNotFoundException::class);
+
+        $adapter->deleteAtRevision('deleted_elsewhere', 3);
     }
 
     #[Test]

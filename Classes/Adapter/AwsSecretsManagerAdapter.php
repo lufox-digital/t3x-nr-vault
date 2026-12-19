@@ -13,7 +13,9 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Storage\Aws\AwsRestoreOutcome;
 use Netresearch\NrVault\Storage\Aws\AwsSecretsEndpoint;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
@@ -53,7 +55,7 @@ use function is_string;
  * compensate an unsuccessful registry write as described in ADR-054.
  * A delete removes the AWS secret first so it can be repeated.
  */
-final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'aws';
 
@@ -186,49 +188,12 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
     public function delete(string $identifier): void
     {
-        $row = $this->registry->retrieveIncludingDisabled($identifier);
-        $this->assertNotBoundElsewhere($row);
+        $this->removeAtRevision($identifier, null);
+    }
 
-        $previous = null;
-        $kept     = false;
-        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
-            $this->assertOwnsLocation($row);
-
-            try {
-                $previous = $this->readOwned($identifier);
-            } catch (AwsSecretsManagerException $e) {
-                // nr-vault writes JSON objects only, so a value that is none was
-                // not written by this installation: it must not make the row
-                // undeletable, and it must not be destroyed either.
-                if ($e->getCode() !== 1794500008) {
-                    throw $e;
-                }
-
-                $kept = true;
-            }
-
-            if (!$kept) {
-                $this->store->destroy($identifier);
-            }
-        }
-
-        try {
-            $this->registry->delete($identifier);
-        } catch (Throwable $e) {
-            // The row stays, so the value it points at must stay too.
-            if ($previous !== null) {
-                $this->restore($identifier, $previous);
-            }
-
-            throw $e;
-        }
-
-        if ($kept) {
-            $this->logger->warning(
-                'nr-vault: the AWS secret under this name is not an nr-vault secret, so it was kept; only the registry row was deleted.',
-                ['secret' => $identifier],
-            );
-        }
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        $this->removeAtRevision($identifier, $expectedRevision);
     }
 
     public function exists(string $identifier): bool
@@ -259,6 +224,105 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     public function incrementReadCount(int $uid): void
     {
         $this->registry->incrementReadCount($uid);
+    }
+
+    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
+    {
+        $row = $this->registry->retrieveIncludingDisabled($identifier);
+        $this->assertNotBoundElsewhere($row);
+
+        // Before anything in AWS is touched. The row delete below compares the
+        // revision read here, so the check holds until the row is written.
+        $expectedRevision = $this->assertRevisionRead($identifier, $row, $expectedRevision);
+
+        $previous = null;
+        $kept     = false;
+        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
+            $this->assertOwnsLocation($row);
+            [$previous, $kept] = $this->destroyOwnedValue($identifier);
+        }
+
+        $this->deleteRowRestoring($identifier, $expectedRevision, $previous, $row instanceof Secret ? $row->getUid() : null);
+
+        if ($kept) {
+            $this->logger->warning(
+                'nr-vault: the AWS secret under this name is not an nr-vault secret, so it was kept; only the registry row was deleted.',
+                ['secret' => $identifier],
+            );
+        }
+    }
+
+    /**
+     * A missing row (the lookup skips soft-deleted rows) is the `already gone`
+     * case; a row at another revision is a stale read.
+     *
+     * @return int|null The revision the row delete compares: the expected one, or the row's own
+     *
+     * @throws SecretNotFoundException
+     * @throws ConcurrentModificationException
+     */
+    private function assertRevisionRead(string $identifier, ?Secret $row, ?int $expectedRevision): ?int
+    {
+        if ($expectedRevision === null) {
+            return $row instanceof Secret ? $row->getRevision() : null;
+        }
+
+        if (!$row instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        if ($row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        return $expectedRevision;
+    }
+
+    /**
+     * @return array{0: array<string, mixed>|null, 1: bool} The previous document and whether the
+     *                                                      secret was kept because it is not one of ours
+     *
+     * @throws AwsSecretsManagerException
+     */
+    private function destroyOwnedValue(string $identifier): array
+    {
+        try {
+            $previous = $this->readOwned($identifier);
+        } catch (AwsSecretsManagerException $e) {
+            // nr-vault writes JSON objects only, so a value that is none was
+            // not written by this installation: it must not make the row
+            // undeletable, and it must not be destroyed either.
+            if ($e->getCode() !== 1794500008) {
+                throw $e;
+            }
+
+            return [null, true];
+        }
+
+        $this->store->destroy($identifier);
+
+        return [$previous, false];
+    }
+
+    /**
+     * @param array<string, mixed>|null $previous
+     */
+    private function deleteRowRestoring(string $identifier, ?int $expectedRevision, #[SensitiveParameter] ?array $previous, ?int $uid): void
+    {
+        try {
+            if ($expectedRevision === null) {
+                $this->registry->delete($identifier);
+            } else {
+                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+            }
+        } catch (Throwable $e) {
+            // The row stays, so the value it points at must stay too.
+            if ($previous !== null) {
+                $this->restore($identifier, $previous, $uid);
+            }
+
+            throw $e;
+        }
     }
 
     private function storeInAws(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret
@@ -317,6 +381,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         // Custom repositories, split connections and caller-owned transactions
         // have no commit boundary we can control.
+        $this->assertRowNotOvertaken($secret);
         [$read, $version] = $this->publish($identifier, $payload, $read);
         $previous         = $read['data'] ?? null;
         $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
@@ -328,6 +393,30 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             $this->undoRegistryWrite($identifier, $previous, $version, $read['versionId'] ?? null);
 
             throw $e;
+        }
+    }
+
+    /**
+     * The fallback writes AWS before the row, so a writer that was overtaken
+     * would overwrite the winner's value there and only learn of it when the
+     * row write is refused; the take-back that follows cannot tell what the
+     * winner wrote. The row is therefore compared again immediately before the
+     * external write, and a stale one is refused before anything is changed.
+     * The window between this check and the write remains, and the take-back
+     * stays conditional on the version this call wrote (ADR-054).
+     *
+     * @throws ConcurrentModificationException
+     */
+    private function assertRowNotOvertaken(Secret $secret): void
+    {
+        if ($secret->getUid() === null) {
+            return;
+        }
+
+        // By uid, read with a lock where the platform has one, so a caller-owned
+        // REPEATABLE READ transaction does not answer from an older snapshot.
+        if ($this->registry->currentRevision($secret->getUid()) !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
         }
     }
 
@@ -366,6 +455,8 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         $previous = null;
         $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+        // Before the journal is taken and the secret is destroyed.
+        $this->assertRowNotOvertaken($secret);
         // This is also the compensation of a failed audit write on the
         // FormEngine completion path. A store recorded in this request is
         // taken back exactly: a secret it created is destroyed, one it
@@ -394,7 +485,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             return $this->registry->store($secret, $persistGroupRelations);
         } catch (Throwable $e) {
             if ($previous !== null) {
-                $this->restore($identifier, $previous);
+                $this->restore($identifier, $previous, $secret->getUid());
             }
 
             throw $e;
@@ -494,6 +585,24 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     }
 
     /**
+     * True only when the row was read and is gone, soft-deleted, or another row
+     * than the one the call read (deleted and created again under the same
+     * identifier: a new owner of the name). A failed read says nothing about the
+     * row (the database is what failed), so the value is put back as it was
+     * before the row was read again.
+     */
+    private function rowIsGone(string $identifier, ?int $uid): bool
+    {
+        try {
+            $row = $this->registry->retrieveIncludingDisabled($identifier);
+
+            return !$row instanceof Secret || ($uid !== null && $row->getUid() !== $uid);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * Put a value back that this call destroyed a moment ago. It is a create,
      * not a write: AWS deletes asynchronously, and the store's create waits out
      * that deletion (#539). A name that exists again is not written into: it
@@ -502,9 +611,21 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
      *
      * @param array<string, mixed> $payload
      */
-    private function restore(string $identifier, #[SensitiveParameter] array $payload): void
+    private function restore(string $identifier, #[SensitiveParameter] array $payload, ?int $uid): void
     {
         try {
+            // The row is read again: a row that is gone or soft-deleted means
+            // another delete finished while this one was refused, and the value
+            // must stay destroyed, not be created again with no row (#576).
+            if ($this->rowIsGone($identifier, $uid)) {
+                $this->logger->info(
+                    'nr-vault: the previous AWS Secrets Manager value was not put back because the row is gone or was replaced (another delete finished).',
+                    ['secret' => $identifier],
+                );
+
+                return;
+            }
+
             $this->store->create($identifier, $payload);
         } catch (AwsSecretsManagerException $e) {
             // The original failure is the one to report.

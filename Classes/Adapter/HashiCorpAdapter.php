@@ -12,8 +12,10 @@ namespace Netresearch\NrVault\Adapter;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Storage\ExternalEnvelopeCodec;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\HashiCorp\AtomicKvStoreInterface;
@@ -24,6 +26,7 @@ use Netresearch\NrVault\Storage\InstallationMarker;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
 use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
 
 use function array_key_exists;
 use function in_array;
@@ -45,13 +48,17 @@ use function is_int;
  * not exist yet (or exists without a value, the FormEngine creation path) goes
  * to Vault.
  *
- * Write order is Vault first, then the row. A crash between the two leaves an
- * unreferenced Vault object, which the next store of the same identifier
- * overwrites. {@see create()} inserts the row first, so that an identifier that
- * is taken never reaches Vault. Delete order is the reverse of what would be convenient: Vault
- * first, then the row, so a delete that fails half-way can be repeated.
+ * A write goes to the row first, in a transaction this adapter owns, and then
+ * to Vault, so that an identifier that is taken ({@see create()}) or a store
+ * that was overtaken by another write (the row carries a revision, #576) never
+ * reaches Vault. Without such a transaction (a custom repository, split
+ * connections, a caller-owned transaction) the order is Vault first, then the
+ * row: a crash between the two leaves an unreferenced Vault object, which the
+ * next store of the same identifier overwrites, and a failed row write takes the
+ * Vault write back. Delete order is the reverse of what would be convenient:
+ * Vault first, then the row, so a delete that fails half-way can be repeated.
  */
-final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterface, CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public const IDENTIFIER = 'hashicorp';
 
@@ -97,33 +104,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // value written since, so the restore is complete; the previous object
         // is put back if the row write fails.
         if (($secret->getEncryptedValue() ?? '') === '') {
-            $boundToVault = $secret->getAdapter() === self::IDENTIFIER
-                || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
-            $previous = null;
-            if ($boundToVault) {
-                $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
-                // This is also the compensation of a failed audit write on the
-                // FormEngine completion path. A store recorded in this request is
-                // taken back exactly: a key it created is destroyed, one it took
-                // over is put back.
-                $entry = $this->journal->take(self::IDENTIFIER, $identifier);
-                if ($entry !== null) {
-                    $this->undoVaultWrite($identifier, $entry['previous'], is_int($entry['version']) ? $entry['version'] : null, true);
-                } else {
-                    $previous = $this->readOwned($identifier);
-                    $this->kv->destroy($identifier);
-                }
-            }
-
-            try {
-                return $this->registry->store($secret, $persistGroupRelations);
-            } catch (Throwable $e) {
-                if ($previous !== null) {
-                    $this->restore($identifier, $previous);
-                }
-
-                throw $e;
-            }
+            return $this->storeWithoutValue($secret, $existing, $persistGroupRelations);
         }
 
         if (!$this->belongsInVault($existing)) {
@@ -136,25 +117,19 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // unreferenced one left by a crash). Only a key this call created is
         // destroyed again on failure; an adopted one is put back.
         $payload = ExternalEnvelopeCodec::encode($secret, $this->installation->value());
-        if ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER) {
+        $bound   = $existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER;
+        $read    = null;
+        if ($bound) {
             $this->assertOwnsLocation($existing);
-            $previous = $this->readOwned($identifier);
-            $version  = $this->put($identifier, $payload);
-        } else {
-            [$previous, $version] = $this->claimPath($identifier, $payload);
+            $read = $this->readOwned($identifier);
         }
 
-        $row = $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier));
-        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+        $row        = $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier));
+        $connection = $this->registry->standaloneWriteConnection();
 
-        try {
-            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
-        } catch (Throwable $e) {
-            $this->journal->forget(self::IDENTIFIER, $identifier);
-            $this->undoVaultWrite($identifier, $previous, $version);
-
-            throw $e;
-        }
+        return $connection instanceof Connection
+            ? $this->updateThenPublish($connection, $row, $secret, $persistGroupRelations, $payload, $bound, $read)
+            : $this->storeVaultFirst($row, $secret, $persistGroupRelations, $payload, $bound, $read);
     }
 
     /**
@@ -253,26 +228,12 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
 
     public function delete(string $identifier): void
     {
-        $row = $this->registry->retrieveIncludingDisabled($identifier);
-        $this->assertNotBoundElsewhere($row);
+        $this->removeAtRevision($identifier, null);
+    }
 
-        $previous = null;
-        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
-            $this->assertOwnsLocation($row);
-            $previous = $this->readOwned($identifier);
-            $this->kv->destroy($identifier);
-        }
-
-        try {
-            $this->registry->delete($identifier);
-        } catch (Throwable $e) {
-            // The row stays, so the value it points at must stay too.
-            if ($previous !== null) {
-                $this->restore($identifier, $previous);
-            }
-
-            throw $e;
-        }
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        $this->removeAtRevision($identifier, $expectedRevision);
     }
 
     public function exists(string $identifier): bool
@@ -303,6 +264,207 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     public function incrementReadCount(int $uid): void
     {
         $this->registry->incrementReadCount($uid);
+    }
+
+    private function storeWithoutValue(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret
+    {
+        $identifier   = $secret->getIdentifier();
+        $boundToVault = $secret->getAdapter() === self::IDENTIFIER
+            || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
+        $previous = null;
+        if ($boundToVault) {
+            $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+            // Before the journal is taken and the key is destroyed.
+            $this->assertRowNotOvertaken($secret);
+            // This is also the compensation of a failed audit write on the
+            // FormEngine completion path. A store recorded in this request is
+            // taken back exactly: a key it created is destroyed, one it took
+            // over is put back.
+            $entry = $this->journal->take(self::IDENTIFIER, $identifier);
+            if ($entry !== null) {
+                $this->undoVaultWrite($identifier, $entry['previous'], is_int($entry['version']) ? $entry['version'] : null, true);
+            } else {
+                $previous = $this->readOwned($identifier);
+                $this->kv->destroy($identifier);
+            }
+        }
+
+        try {
+            return $this->registry->store($secret, $persistGroupRelations);
+        } catch (Throwable $e) {
+            if ($previous !== null) {
+                $this->restore($identifier, $previous, $secret->getUid());
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed>      $payload
+     * @param array<string, mixed>|null $read    The earlier write of a row that is bound to Vault
+     */
+    private function storeVaultFirst(
+        Secret $row,
+        Secret $secret,
+        bool $persistGroupRelations,
+        #[SensitiveParameter]
+        array $payload,
+        bool $bound,
+        #[SensitiveParameter]
+        ?array $read,
+    ): Secret {
+        $identifier = $secret->getIdentifier();
+
+        // Custom repositories, split connections and caller-owned transactions
+        // have no commit boundary this adapter controls: Vault is written first
+        // and taken back if the row write fails, which includes a row write
+        // that was overtaken (#576).
+        $this->assertRowNotOvertaken($secret);
+        if ($bound) {
+            $previous = $read;
+            $version  = $this->put($identifier, $payload);
+        } else {
+            [$previous, $version] = $this->claimPath($identifier, $payload);
+        }
+
+        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+
+        try {
+            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+        } catch (Throwable $e) {
+            $this->journal->forget(self::IDENTIFIER, $identifier);
+            $this->undoVaultWrite($identifier, $previous, $version);
+
+            throw $e;
+        }
+    }
+
+    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
+    {
+        $row = $this->registry->retrieveIncludingDisabled($identifier);
+        $this->assertNotBoundElsewhere($row);
+
+        // Before anything in Vault is touched. The row delete below compares
+        // the revision read here, so the check holds until the row is written.
+        // A missing row (the lookup skips soft-deleted rows) is the `already gone`
+        // case; a row at another revision is a stale read.
+        if ($expectedRevision !== null && !$row instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        if ($expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
+
+        $previous = null;
+        if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
+            $this->assertOwnsLocation($row);
+            $previous = $this->readOwned($identifier);
+            $this->kv->destroy($identifier);
+        }
+
+        try {
+            if ($expectedRevision === null) {
+                $this->registry->delete($identifier);
+            } else {
+                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+            }
+        } catch (Throwable $e) {
+            // The row stays, so the value it points at must stay too.
+            if ($previous !== null) {
+                $this->restore($identifier, $previous, $row instanceof Secret ? $row->getUid() : null);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * The row is written before Vault, in the transaction this adapter owns:
+     * a write that was overtaken fails at the row, so it never reaches Vault,
+     * and of two writers that overlap, the second waits for the row lock of
+     * the first and then finds the revision it read replaced (#576). A Vault
+     * failure rolls the row back.
+     *
+     * Once Vault was written, a failure of the commit leaves the key as it is:
+     * the commit may have succeeded.
+     *
+     * @param array<string, mixed>      $payload
+     * @param array<string, mixed>|null $read    The earlier write of a row that is bound to Vault
+     */
+    private function updateThenPublish(
+        Connection $connection,
+        Secret $row,
+        Secret $secret,
+        bool $persistGroupRelations,
+        #[SensitiveParameter]
+        array $payload,
+        bool $bound,
+        #[SensitiveParameter]
+        ?array $read,
+    ): Secret {
+        $identifier = $row->getIdentifier();
+        $published  = false;
+
+        try {
+            $saved = $connection->transactional(function () use ($row, $persistGroupRelations, $identifier, $payload, $bound, $read, &$published): Secret {
+                $saved = $this->registry->store($row, $persistGroupRelations);
+                if ($bound) {
+                    $previous = $read;
+                    $version  = $this->put($identifier, $payload);
+                } else {
+                    [$previous, $version] = $this->claimPath($identifier, $payload);
+                }
+
+                $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+                $published = true;
+
+                return $saved;
+            });
+        } catch (Throwable $e) {
+            if ($published) {
+                // The row may have landed although the commit reported a
+                // failure, so the Vault key stays. SQLite may still hold the
+                // native transaction although DBAL reset its nesting level.
+                $connection->close();
+                $this->journal->forget(self::IDENTIFIER, $identifier);
+                $this->logger->critical(
+                    'nr-vault: registry commit uncertain after a HashiCorp Vault write. Check the secret before writing it again.',
+                    ['secret' => $identifier],
+                );
+            }
+
+            throw $e;
+        }
+
+        return $saved->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+    }
+
+    /**
+     * The fallback writes Vault before the row, so a writer that was overtaken
+     * would overwrite the winner's value there and only learn of it when the
+     * row write is refused; the take-back that follows cannot tell what the
+     * winner wrote. The row is therefore compared again immediately before the
+     * external write, and a stale one is refused before anything is changed.
+     * The window between this check and the write remains, and the take-back
+     * stays conditional on the version this call wrote (ADR-054).
+     *
+     * @throws ConcurrentModificationException
+     */
+    private function assertRowNotOvertaken(Secret $secret): void
+    {
+        if ($secret->getUid() === null) {
+            return;
+        }
+
+        // By uid, read with a lock where the platform has one, so a caller-owned
+        // REPEATABLE READ transaction does not answer from an older snapshot.
+        if ($this->registry->currentRevision($secret->getUid()) !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
     }
 
     /**
@@ -340,6 +502,8 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
                 return $applied;
             }
 
+            // Unconditional on purpose: the key exists because this call wrote
+            // it, so an absent-only restore would leave that unaudited value.
             if ($previous !== null) {
                 $this->kv->write($identifier, $previous);
             } elseif ($rowIsBeingRemoved || !$this->registry->exists($identifier)) {
@@ -401,12 +565,68 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     }
 
     /**
-     * @param array<string, mixed> $payload
+     * True only when the row was read and is gone, soft-deleted, or another row
+     * than the one the call read (deleted and created again under the same
+     * identifier: a new owner of the name). A failed read says nothing about the
+     * row (the database is what failed), so the value is put back as it was
+     * before the row was read again.
      */
-    private function restore(string $identifier, #[SensitiveParameter] array $payload): void
+    private function rowIsGone(string $identifier, ?int $uid): bool
     {
         try {
-            $this->kv->write($identifier, $payload);
+            $row = $this->registry->retrieveIncludingDisabled($identifier);
+
+            return !$row instanceof Secret || ($uid !== null && $row->getUid() !== $uid);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $payload
+     */
+    private function restore(string $identifier, #[SensitiveParameter] array $payload, ?int $uid): void
+    {
+        try {
+            // The row is read again: a row that is gone or soft-deleted means
+            // another delete finished while this one was refused, and the value
+            // must stay destroyed, not be created again with no row (#576).
+            if ($this->rowIsGone($identifier, $uid)) {
+                $this->logger->info(
+                    'nr-vault: the previous HashiCorp Vault value was not put back because the row is gone or was replaced (another delete finished).',
+                    ['secret' => $identifier],
+                );
+
+                return;
+            }
+
+            // For the paths where this call destroyed the key (delete, valueless
+            // store): the previous value goes back only if the key is absent.
+            // A key that exists was written by somebody since, whatever made
+            // this call fail, and is left as it is. The undo of this call's own
+            // write does not use this.
+            //
+            // Known limit (#671): the revision check, the read and the destroy
+            // of a delete run without a row lock held over the remote call. A
+            // delete that races a store can therefore destroy the winner's new
+            // value and put the old one back here. Closing it needs a lock held
+            // during the remote call.
+            if ($this->kv instanceof AtomicKvStoreInterface) {
+                try {
+                    $this->kv->create($identifier, $payload);
+                } catch (HashiCorpException $e) {
+                    if ($e->getCode() !== 1794400013) {
+                        throw $e;
+                    }
+
+                    $this->logger->warning(
+                        'nr-vault: the previous HashiCorp Vault value was not put back because the key exists again (somebody wrote since). The key was left as it is.',
+                        ['secret' => $identifier],
+                    );
+                }
+            } elseif ($this->kv->read($identifier) === null) {
+                $this->kv->write($identifier, $payload);
+            }
         } catch (Throwable $e) {
             // The original failure is the one to report.
             $this->warnRollbackFailed($identifier, $e);

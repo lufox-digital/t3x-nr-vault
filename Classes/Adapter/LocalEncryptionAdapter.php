@@ -14,6 +14,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -23,7 +24,7 @@ use function sprintf;
 /**
  * Local database adapter with envelope encryption.
  */
-final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, VaultAdapterInterface
+final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterface, RevisionAwareDeleteInterface, VaultAdapterInterface
 {
     public function __construct(
         private SecretRepositoryInterface $secretRepository,
@@ -159,6 +160,27 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
         if ($secret instanceof Secret) {
             $this->secretRepository->delete($secret);
         }
+    }
+
+    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    {
+        // The lookup skips soft-deleted rows: a null here means the row is gone
+        // or another process deleted it since the caller read it, and a delete
+        // that did nothing must not be audited as one.
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        $this->secretRepository->delete($secret->withRevision($expectedRevision));
+    }
+
+    /**
+     * The revision the row has now, a disabled or soft-deleted row included.
+     */
+    public function currentRevision(int $uid): ?int
+    {
+        return $this->secretRepository->findRevisionByUid($uid);
     }
 
     public function exists(string $identifier): bool

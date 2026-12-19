@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Adapter;
 
+use Closure;
 use LogicException;
 use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
@@ -22,6 +23,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
@@ -66,11 +68,15 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $failRowWrite = false;
 
+    private bool $failRowWriteAsConflict = false;
+
     private bool $failAwsDestroy = false;
 
     private bool $failRowDelete = false;
 
     private bool $rowAppearsBeforeFailure = false;
+
+    private ?int $rowReplacedByUid = null;
 
     /** @var array<string, int> */
     private array $versions = [];
@@ -79,6 +85,9 @@ final class AwsSecretsManagerAdapterTest extends TestCase
     private ?array $concurrentWriterReplacesSecret = null;
 
     private bool $readKeysSorted = false;
+
+    /** @var (Closure(): void)|null Runs once, after a read of the secret has taken its answer: another writer commits at that moment */
+    private ?Closure $afterAwsRead = null;
 
     private ?int $awsWritesAllowed = null;
 
@@ -116,8 +125,10 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->failRowWrite                   = false;
         $this->failRowDelete                  = false;
         $this->rowAppearsBeforeFailure        = false;
+        $this->rowReplacedByUid               = null;
         $this->versions                       = [];
         $this->concurrentWriterReplacesSecret = null;
+        $this->afterAwsRead                   = null;
         $this->readKeysSorted                 = false;
         $this->createScript                   = [];
         $this->readScript                     = [];
@@ -455,7 +466,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $valueless = $dangling->withExternalStorage('aws', 'eu-central-1:typo3/api_key');
         $adapter->store($this->envelopeSecret('api_key', 'written-since')->withUid(1));
 
-        $adapter->store($valueless);
+        $adapter->store($valueless->withRevision(1));
 
         self::assertArrayNotHasKey('api_key', $this->aws);
     }
@@ -468,7 +479,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $adapter->store($this->envelopeSecret('form_field')->withUid(5));
         self::assertArrayHasKey('form_field', $this->aws);
 
-        $adapter->store(new Secret(identifier: 'form_field', uid: 5));
+        $adapter->store(new Secret(identifier: 'form_field', uid: 5, revision: 1));
 
         self::assertArrayNotHasKey('form_field', $this->aws);
         self::assertSame('local', $this->rows['form_field']->getAdapter());
@@ -493,6 +504,93 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertSame($before, $this->aws['api_key']);
         self::assertSame(['destroy:api_key', 'create:api_key'], $this->callsAfterLastStore('api_key'));
+    }
+
+    #[Test]
+    public function aDeleteRefusedBecauseTheIdentifierWasCreatedAgainDoesNotPutTheOldValueBack(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $this->awsCalls        = [];
+
+        $this->rowReplacedByUid = 9;
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail('The slower delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->aws);
+        self::assertNotContains('create:api_key', $this->awsCalls);
+    }
+
+    #[Test]
+    public function aRefusedValuelessStoreDoesNotRestoreTheValueWhenTheIdentifierWasCreatedAgain(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $this->awsCalls = [];
+
+        // Another writer created the identifier again as row 99 while this
+        // store, which read row 1, destroyed the value.
+        $this->failRowWrite            = true;
+        $this->failRowWriteAsConflict  = true;
+        $this->rowAppearsBeforeFailure = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('A refused valueless store must propagate.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->aws, 'the value of the replaced row is not created again');
+        self::assertNotContains('create:api_key', $this->awsCalls);
+    }
+
+    #[Test]
+    public function aValuelessStoreRefusedByTheRowDoesNotWriteTheOldValueOverTheWinners(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+
+        $winner                               = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+        $this->failRowWrite                   = true;
+        $this->failRowWriteAsConflict         = true;
+        $this->concurrentWriterReplacesSecret = $winner;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('A refused valueless store must propagate.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->aws['api_key'], "the winner's value is not overwritten by the restore");
+    }
+
+    #[Test]
+    public function aDeleteOfAStaleRevisionIsRefusedBeforeTheAwsObjectIsDestroyed(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->aws['api_key'];
+
+        try {
+            $adapter->deleteAtRevision('api_key', 5);
+            self::fail('A stale delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->aws['api_key']);
+        self::assertNotContains('destroy:api_key', $this->awsCalls);
+        self::assertArrayHasKey('api_key', $this->rows);
     }
 
     #[Test]
@@ -1035,7 +1133,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         $adapter->store($this->envelopeSecret('api_key', 'adopted')->withUid(1));
         // VaultService compensates a failed audit write with the prior row.
-        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+        $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
 
         self::assertEquals($orphan, $this->aws['api_key'], 'the adopted secret is back, not destroyed');
         self::assertSame([], $this->restoredToVersions, 'an audit-failure compensation is not conditional (#567 covers only the row-write rollback)');
@@ -1051,7 +1149,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->awsWrite('api_key', ['somebody' => 'else']);
 
         try {
-            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
             self::fail('An unconfirmed completion rollback must be reported.');
         } catch (AwsSecretsManagerException $e) {
             self::assertSame(1794500015, $e->getCode());
@@ -1068,7 +1166,7 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $this->rows['api_key'] = new Secret(identifier: 'api_key', uid: 1);
 
         $adapter->store($this->envelopeSecret('api_key')->withUid(1));
-        $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+        $adapter->store(new Secret(identifier: 'api_key', uid: 1, revision: 1));
 
         self::assertArrayNotHasKey('api_key', $this->aws);
     }
@@ -1140,6 +1238,50 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertCount(1, $this->warnings);
         self::assertStringNotContainsString('newer', $this->warnings[0]);
+    }
+
+    #[Test]
+    public function aStoreOvertakenAfterItsReadIsRefusedBeforeItWritesOverTheWinnersValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $winner = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+
+        // The writer reads the secret, then another writer stores a new value
+        // and commits its row before this one writes. This store is
+        // custom-repository (mock), so AWS is written first and the row second.
+        $this->afterAwsRead = function () use ($winner): void {
+            $this->awsWrite('api_key', $winner);
+            $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+        };
+
+        try {
+            $adapter->store($this->envelopeSecret('api_key', 'stale')->withUid(1));
+            self::fail('A store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->aws['api_key'], "the winner's value is still in AWS");
+        self::assertSame(1, array_count_values($this->awsCalls)['write:api_key'], 'only the winner wrote; the seed was a create');
+    }
+
+    #[Test]
+    public function aValuelessStoreThatWasOvertakenIsRefusedBeforeItDestroysTheValue(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $kept                  = $this->aws['api_key'];
+        $this->rows['api_key'] = $this->rows['api_key']->withRevision(1);
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1, adapter: 'aws'));
+            self::fail('A valueless store that was overtaken must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($kept, $this->aws['api_key'] ?? null, 'the value in AWS stays');
     }
 
     #[Test]
@@ -1313,6 +1455,12 @@ final class AwsSecretsManagerAdapterTest extends TestCase
             ksort($data);
         }
 
+        if ($this->afterAwsRead instanceof Closure) {
+            $run                = $this->afterAwsRead;
+            $this->afterAwsRead = null;
+            $run();
+        }
+
         return $data;
     }
 
@@ -1476,39 +1624,73 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
+        $repository->method('findRevisionByUid')->willReturnCallback(fn (int $uid): ?int => $this->revisionOfRow($uid));
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );
         $repository->method('findAllWithFilters')->willReturnCallback(
             fn (): array => array_values($this->rows),
         );
-        $repository->method('save')->willReturnCallback(function (Secret $secret): Secret {
-            if ($this->failRowWrite) {
-                if ($this->concurrentWriterReplacesSecret !== null) {
-                    $this->awsWrite($secret->getIdentifier(), $this->concurrentWriterReplacesSecret);
-                }
-
-                if ($this->rowAppearsBeforeFailure) {
-                    $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
-                }
-
-                throw new SimulatedFailureException('row write failed', 4778462882);
-            }
-
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
-            $this->rows[$saved->getIdentifier()] = $saved;
-
-            return $saved;
-        });
+        $repository->method('save')->willReturnCallback(fn (Secret $secret): Secret => $this->saveRow($secret));
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
-            if ($this->failRowDelete) {
-                throw new SimulatedFailureException('row delete failed', 4778462883);
-            }
-
-            unset($this->rows[$secret->getIdentifier()]);
+            $this->deleteRow($secret);
         });
 
         return $repository;
+    }
+
+    private function revisionOfRow(int $uid): ?int
+    {
+        foreach ($this->rows as $row) {
+            if ($row->getUid() === $uid) {
+                return $row->getRevision();
+            }
+        }
+
+        return null;
+    }
+
+    private function saveRow(Secret $secret): Secret
+    {
+        if ($this->failRowWrite) {
+            if ($this->concurrentWriterReplacesSecret !== null) {
+                $this->awsWrite($secret->getIdentifier(), $this->concurrentWriterReplacesSecret);
+            }
+
+            if ($this->rowAppearsBeforeFailure) {
+                $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
+            }
+
+            throw $this->failRowWriteAsConflict
+                ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
+                : new SimulatedFailureException('row write failed', 4778462882);
+        }
+
+        // An update advances the revision by one and returns it, as the contract says.
+        $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret->withRevision($secret->getRevision() + 1);
+        $this->rows[$saved->getIdentifier()] = $saved;
+
+        return $saved;
+    }
+
+    private function deleteRow(Secret $secret): void
+    {
+        if ($this->rowReplacedByUid !== null) {
+            // Another delete finished and another writer created the identifier again.
+            $this->rows[$secret->getIdentifier()] = $this->rows[$secret->getIdentifier()]->withUid($this->rowReplacedByUid)->withRevision(0);
+
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if ($this->failRowDelete) {
+            throw new SimulatedFailureException('row delete failed', 4778462883);
+        }
+
+        unset($this->rows[$secret->getIdentifier()]);
     }
 
     private function versionedStore(bool $sdkInstalled): AwsSecretStoreInterface&AwsVersionedSecretStoreInterface

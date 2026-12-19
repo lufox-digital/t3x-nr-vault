@@ -5,6 +5,9 @@ Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface (interface)
 Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface (interface)
   method create(Netresearch\NrVault\Domain\Model\Secret $secret): Netresearch\NrVault\Domain\Model\Secret
 
+Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface (interface)
+  method deleteAtRevision(string $identifier, int $expectedRevision): void
+
 Netresearch\NrVault\Adapter\VaultAdapterInterface (interface, extension point)
   method delete(string $identifier): void
   method exists(string $identifier): bool
@@ -660,7 +663,7 @@ Netresearch\NrVault\Domain\Dto\VaultUsageStats (class)
   property readonly windowDays: int
 
 Netresearch\NrVault\Domain\Model\Secret (class)
-  constructor(string $identifier, ?int $uid = …, int $scopePid = …, string $description = …, ?string $encryptedValue = …, string $encryptedDek = …, string $dekNonce = …, string $valueNonce = …, int $encryptionVersion = …, string $encryptionAlgorithm = …, string $valueChecksum = …, int $ownerUid = …, array $allowedGroups = …, array $writeGroups = …, string $context = …, bool $frontendAccessible = …, int $version = …, int $expiresAt = …, int $lastRotatedAt = …, array $metadata = …, string $adapter = …, string $externalReference = …, int $tstamp = …, int $crdate = …, int $cruserId = …, bool $deleted = …, bool $hidden = …, int $readCount = …, int $lastReadAt = …)
+  constructor(string $identifier, ?int $uid = …, int $scopePid = …, string $description = …, ?string $encryptedValue = …, string $encryptedDek = …, string $dekNonce = …, string $valueNonce = …, int $encryptionVersion = …, string $encryptionAlgorithm = …, string $valueChecksum = …, int $ownerUid = …, array $allowedGroups = …, array $writeGroups = …, string $context = …, bool $frontendAccessible = …, int $version = …, int $expiresAt = …, int $lastRotatedAt = …, array $metadata = …, string $adapter = …, string $externalReference = …, int $tstamp = …, int $crdate = …, int $cruserId = …, bool $deleted = …, bool $hidden = …, int $readCount = …, int $lastReadAt = …, int $revision = …)
   method cloneWithGroups(array $allowedGroups): self
   method cloneWithWriteGroups(array $writeGroups): self
   method getAdapter(): string
@@ -682,6 +685,7 @@ Netresearch\NrVault\Domain\Model\Secret (class)
   method getMetadata(): array
   method getOwnerUid(): int
   method getReadCount(): int
+  method getRevision(): int
   method getScopePid(): int
   method getTstamp(): int
   method getUid(): ?int
@@ -699,6 +703,7 @@ Netresearch\NrVault\Domain\Model\Secret (class)
   method withExternalStorage(string $adapter, string $externalReference): self
   method withMetadata(array $metadata): self
   method withReEncryptedDek(string $encryptedDek, string $dekNonce): self
+  method withRevision(int $revision): self
   method withUid(?int $uid): self
   method withValueRotation(Netresearch\NrVault\Crypto\EncryptedData $encrypted, int $rotatedAt): self
   property readonly adapter: string
@@ -723,6 +728,7 @@ Netresearch\NrVault\Domain\Model\Secret (class)
   property readonly metadata: array
   property readonly ownerUid: int
   property readonly readCount: int
+  property readonly revision: int
   property readonly scopePid: int
   property readonly tstamp: int
   property readonly uid: ?int
@@ -745,6 +751,7 @@ Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface (interface)
   method findExpiringSoon(int $days): array
   method findIdentifiers(?Netresearch\NrVault\Domain\Dto\SecretFilters $filters = …): array
   method findPaginatedAfterUid(int $afterUid, int $limit): array
+  method findRevisionByUid(int $uid): ?int
   method incrementReadCount(int $uid): void
   method save(Netresearch\NrVault\Domain\Model\Secret $secret, bool $persistGroupRelations = …): Netresearch\NrVault\Domain\Model\Secret
   method setHidden(int $uid, bool $hidden): void
@@ -794,6 +801,9 @@ Netresearch\NrVault\Exception\AwsSecretsManagerException (class)
   method static rollbackUnconfirmed(): self
   method static transportFailure(string $operation, string $detail): self
   method static unsafeName(string $what): self
+
+Netresearch\NrVault\Exception\ConcurrentModificationException (class)
+  method static forIdentifier(string $identifier, ?Throwable $previous = …): self
 
 Netresearch\NrVault\Exception\ConfigurationException (class)
   method static awsSdkMissing(): self

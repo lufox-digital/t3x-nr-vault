@@ -297,7 +297,7 @@ final class SecretAvailabilityTest extends AbstractVaultFunctionalTestCase
 
         // `tstamp` moves by design (the record changed), `last_read_at` and
         // `read_count` were moved by the concurrent read and asserted above.
-        foreach (['hidden', 'tstamp', 'read_count', 'last_read_at'] as $expected) {
+        foreach (['hidden', 'tstamp', 'revision', 'read_count', 'last_read_at'] as $expected) {
             unset($before[$expected], $after[$expected]);
         }
 

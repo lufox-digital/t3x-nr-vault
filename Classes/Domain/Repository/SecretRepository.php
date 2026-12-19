@@ -9,15 +9,21 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Domain\Repository;
 
+use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
 
+use function implode;
+use function is_int;
 use function is_string;
 
 /**
@@ -172,6 +178,37 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         );
     }
 
+    public function findRevisionByUid(int $uid): ?int
+    {
+        $connection = $this->getConnection();
+        $platform   = $connection->getDatabasePlatform();
+
+        // A locking read. Inside a caller-owned REPEATABLE READ transaction a
+        // plain SELECT answers from the snapshot taken at the first read, so
+        // a row changed since then would pass the check that guards an
+        // external write. FOR UPDATE reads the latest committed row and holds
+        // it until the transaction ends. SQLite has no row locks and no FOR
+        // UPDATE; a transaction that read an older snapshot cannot upgrade to
+        // a write there (SQLITE_BUSY_SNAPSHOT in WAL mode, a blocked writer
+        // behind the reader's shared lock otherwise, as documented by SQLite),
+        // so a plain read is safe.
+        //
+        // Raw SQL by design: the QueryBuilder cannot express the platform-specific
+        // lock clause (nor the atomic increment in advance()), which is the scoped
+        // exception the coding guidelines allow for.
+        $lock     = $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform ? ' FOR UPDATE' : '';
+        $revision = $this->refusingSerializationFailure(
+            static fn (): mixed => $connection->fetchOne(
+                'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
+                [$uid],
+                [Connection::PARAM_INT],
+            ),
+            'uid ' . $uid,
+        );
+
+        return is_numeric($revision) ? (int) $revision : null;
+    }
+
     public function exists(string $identifier): bool
     {
         $queryBuilder = $this->getConnection()->createQueryBuilder();
@@ -267,11 +304,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function setHidden(int $uid, bool $hidden): void
     {
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['hidden' => $hidden ? 1 : 0, 'tstamp' => time()],
-            ['uid' => $uid],
-        );
+        $this->advance($uid, ['hidden' => $hidden ? 1 : 0]);
     }
 
     /**
@@ -286,25 +319,22 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function setMetadata(int $uid, array $metadata): void
     {
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['metadata' => json_encode($metadata), 'tstamp' => time()],
-            ['uid' => $uid],
-        );
+        $this->advance($uid, ['metadata' => json_encode($metadata)]);
     }
 
     public function delete(Secret $secret): void
     {
-        if ($secret->getUid() === null) {
+        $uid = $secret->getUid();
+        if ($uid === null) {
             return;
         }
 
-        // Soft delete
-        $this->getConnection()->update(
-            self::TABLE_NAME,
-            ['deleted' => 1, 'tstamp' => time()],
-            ['uid' => $secret->getUid()],
-        );
+        // Soft delete. It advances the revision, so a write that read the
+        // secret before this delete is refused instead of undoing it, and a
+        // delete of a secret that changed since it was read is refused too.
+        if ($this->advance($uid, ['deleted' => 1], $secret->getRevision()) === 0) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
     }
 
     /**
@@ -623,6 +653,73 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         return $this->getConnection() === $connection && $this->getMmConnection(self::MM_TABLE_NAME) === $connection && $this->getMmConnection(self::MM_WRITE_TABLE_NAME) === $connection;
     }
 
+    /**
+     * Change single columns of a row and advance its revision, which makes any
+     * write that read the row earlier stale. The revision is not compared:
+     * these writes do not depend on what they read.
+     *
+     * @param array<string, int|string|false> $columns column => value
+     */
+    private function advance(int $uid, array $columns, ?int $expectedRevision = null): int
+    {
+        $assignments = [];
+        $values      = [];
+        $types       = [];
+        foreach ($columns as $column => $value) {
+            $assignments[] = $column . ' = ?';
+            $values[]      = $value;
+            $types[]       = is_int($value) ? Connection::PARAM_INT : Connection::PARAM_STR;
+        }
+
+        $where = 'uid = ?';
+        $args  = [...$values, time(), $uid];
+        $kinds = [...$types, Connection::PARAM_INT, Connection::PARAM_INT];
+        if ($expectedRevision !== null) {
+            $where .= ' AND revision = ?';
+            $args[]  = $expectedRevision;
+            $kinds[] = Connection::PARAM_INT;
+        }
+
+        // Raw SQL by design: the atomic `revision = revision + 1` is not
+        // expressible through the QueryBuilder's value binding.
+        $connection = $this->getConnection();
+
+        return (int) $this->refusingSerializationFailure(
+            static fn (): int|string => $connection->executeStatement(
+                'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE ' . $where,
+                $args,
+                $kinds,
+            ),
+            'uid ' . $uid,
+        );
+    }
+
+    /**
+     * A PostgreSQL REPEATABLE READ transaction that touches a row another
+     * transaction committed since its snapshot fails with SQLSTATE 40001. That is
+     * the same overtaken write the revision check reports, so it surfaces as the
+     * same exception instead of a driver error (a deadlock on MySQL shares the
+     * state and is retryable the same way).
+     *
+     * @template T
+     *
+     * @param callable(): T $operation
+     *
+     * @return T
+     */
+    private function refusingSerializationFailure(callable $operation, string $identifier): mixed
+    {
+        try {
+            return $operation();
+        } catch (DriverException $e) {
+            if ($e->getSQLState() === '40001') {
+                throw ConcurrentModificationException::forIdentifier($identifier, $e);
+            }
+
+            throw $e;
+        }
+    }
+
     private function write(Secret $secret, bool $persistGroupRelations, bool $refuseTakenIdentifier): Secret
     {
         $connection = $this->getConnection();
@@ -647,14 +744,29 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             }
 
             $lastId = $connection->lastInsertId();
-            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0);
+            // The row holds revision 0 whatever the entity carried: the insert
+            // writes no revision.
+            $secret = $secret->withUid(is_numeric($lastId) ? (int) $lastId : 0)->withRevision(0);
         } else {
-            // Update existing secret
-            $connection->update(
-                self::TABLE_NAME,
-                $data,
-                ['uid' => $secret->getUid()],
+            // Update existing secret, but only the revision this entity was
+            // read at. A write that was overtaken matches no row and is
+            // refused, so a concurrent store, rotation, disable or delete is
+            // never overwritten by a state derived from before it (#576).
+            $expected         = $secret->getRevision();
+            $data['revision'] = $expected + 1;
+            $affected         = $this->refusingSerializationFailure(
+                static fn (): int => $connection->update(
+                    self::TABLE_NAME,
+                    $data,
+                    ['uid' => $secret->getUid(), 'revision' => $expected],
+                ),
+                $secret->getIdentifier(),
             );
+            if ($affected === 0) {
+                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+            }
+
+            $secret = $secret->withRevision($expected + 1);
         }
 
         // Update MM tables for the read-tier and write-tier groups.

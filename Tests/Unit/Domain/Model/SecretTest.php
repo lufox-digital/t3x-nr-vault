@@ -1211,6 +1211,41 @@ final class SecretTest extends TestCase
     }
 
     #[Test]
+    public function revisionStartsAtZeroAndComesFromTheRow(): void
+    {
+        self::assertSame(0, (new Secret(identifier: 't'))->getRevision());
+        self::assertSame(0, Secret::fromDatabaseRow(['uid' => 1, 'identifier' => 't'])->getRevision());
+        self::assertSame(7, Secret::fromDatabaseRow(['uid' => 1, 'identifier' => 't', 'revision' => '7'])->getRevision());
+    }
+
+    #[Test]
+    public function everyWithMethodKeepsTheRevisionItWasReadAt(): void
+    {
+        $secret = Secret::fromDatabaseRow(['uid' => 1, 'identifier' => 't', 'revision' => 7]);
+
+        self::assertSame(7, $secret->withUid(9)->getRevision());
+        self::assertSame(7, $secret->withExternalStorage('hashicorp', 'ref')->getRevision());
+    }
+
+    #[Test]
+    public function withRevisionChangesOnlyTheRevision(): void
+    {
+        $secret = new Secret(identifier: 't', version: 3, revision: 1);
+
+        $other = $secret->withRevision(5);
+
+        self::assertSame(5, $other->getRevision());
+        self::assertSame(3, $other->getVersion());
+        self::assertSame(1, $secret->getRevision(), 'the original is unchanged');
+    }
+
+    #[Test]
+    public function theRevisionIsNeverWrittenWithTheRow(): void
+    {
+        self::assertArrayNotHasKey('revision', (new Secret(identifier: 't', revision: 4))->toDatabaseRow());
+    }
+
+    #[Test]
     public function toDatabaseRowHasStrictIntegerTypesOnScalarFields(): void
     {
         $secret = new Secret(
