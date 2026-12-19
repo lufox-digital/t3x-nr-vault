@@ -20,6 +20,7 @@ use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
@@ -1023,6 +1024,7 @@ final class FlexFormDeletePreflightTest extends TestCase
             $resolver,
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
             $this->recordDeleteCleanup,
+            new WorkspaceVersionLookup($this->connectionPool),
         );
     }
 }

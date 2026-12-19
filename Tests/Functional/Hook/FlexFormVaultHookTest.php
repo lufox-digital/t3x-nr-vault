@@ -149,10 +149,11 @@ final class FlexFormVaultHookTest extends AbstractVaultFunctionalTestCase
         $hook = $this->get(FlexFormVaultHook::class);
 
         $existingIdentifier = $this->generateUuidV7();
+        $uid                = $this->insertContentElementStoring($existingIdentifier);
         $secretValue        = 'must-never-be-persisted';
         $fieldArray         = $this->buildFieldArray($secretValue, $existingIdentifier);
 
-        $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1');
+        $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', $uid);
 
         self::assertStringNotContainsString(
             $secretValue,
@@ -164,6 +165,36 @@ final class FlexFormVaultHookTest extends AbstractVaultFunctionalTestCase
             $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['apiKey']['vDEF'],
             'The already stored secret must stay referenced instead of being orphaned',
         );
+    }
+
+    #[Test]
+    public function hookDoesNotWriteAnIdentifierTheRecordDoesNotStoreWhenDiscardingSubmittedSecret(): void
+    {
+        $this->registerDataStructure('FILE:EXT:nr_vault/Tests/Functional/Hook/Fixtures/non-vault-data-structure.xml');
+
+        $hook = $this->get(FlexFormVaultHook::class);
+
+        $uid        = $this->insertContentElementStoring($this->generateUuidV7());
+        $fieldArray = $this->buildFieldArray('must-never-be-persisted', $this->generateUuidV7());
+
+        $hook->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', $uid);
+
+        self::assertStringContainsString('"vDEF":""', (string) json_encode($fieldArray), 'An identifier the record does not store is not written into it');
+    }
+
+    /**
+     * A content element whose FlexForm stores $identifier at sheet sDEF, field apiKey.
+     */
+    private function insertContentElementStoring(string $identifier): int
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $connection->insert('tt_content', [
+            'pid'         => 1,
+            'CType'       => 'text',
+            'pi_flexform' => '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="apiKey"><value index="vDEF">' . $identifier . '</value></field></language></sheet></data></T3FlexForms>',
+        ]);
+
+        return (int) $connection->lastInsertId();
     }
 
     /**

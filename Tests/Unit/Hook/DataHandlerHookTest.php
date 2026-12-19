@@ -3143,6 +3143,7 @@ final class DataHandlerHookTest extends TestCase
             new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver),
             $recordLinkFactory,
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
+            $workspaceVersionLookup,
         );
 
         return new DataHandlerHook(

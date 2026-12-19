@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Closure;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -33,11 +34,15 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function array_key_exists;
 use function array_keys;
+use function array_map;
+use function array_splice;
+use function count;
 use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
 use function sprintf;
+use function strval;
 
 /**
  * DataHandler hook for vault secrets in FlexForm fields.
@@ -90,6 +95,7 @@ final class FlexFormVaultHook
         private readonly TranslationSharedSecretResolver $translationSharedSecretResolver,
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
+        private readonly WorkspaceVersionLookup $workspaceVersionLookup,
     ) {}
 
     /**
@@ -117,7 +123,7 @@ final class FlexFormVaultHook
             && $dataHandler->dontProcessTransformations;
 
         try {
-            $this->processFlexFields($fieldArray, $table, $id, $schema);
+            $this->processFlexFields($fieldArray, $table, $id, $schema, $dataHandler);
         } finally {
             $this->inDuplicationPass = false;
         }
@@ -479,6 +485,7 @@ final class FlexFormVaultHook
         string $table,
         string|int $id,
         TcaSchema $schema,
+        ?DataHandler $dataHandler = null,
     ): void {
         /** @var array<string, mixed>|null $recordRow */
         $recordRow = null;
@@ -513,7 +520,7 @@ final class FlexFormVaultHook
             // field is actually part of the current save.
             $recordRow ??= $this->resolveRecordRow($table, $id, $fieldArray);
             // Process the FlexForm data array
-            $this->processFlexFormData(
+            $unreadable = $this->processFlexFormData(
                 $flexData,
                 $table,
                 $id,
@@ -521,7 +528,16 @@ final class FlexFormVaultHook
                 ['config' => $fieldConfig],
                 $schema,
                 $recordRow,
+                $dataHandler,
             );
+            if ($unreadable) {
+                // The stored XML could not be read, so no submitted identifier can
+                // be checked: leave the column out of the write and keep what is stored.
+                unset($fieldArray[$fieldName]);
+
+                continue;
+            }
+
             $fieldArray[$fieldName] = $flexData;
         }
     }
@@ -1017,6 +1033,8 @@ final class FlexFormVaultHook
      * @param array<string, mixed> $data
      * @param array<string, mixed> $flexFieldConfig
      * @param array<string, mixed> $recordRow
+     *
+     * @return bool True when the stored XML could not be read and the column must stay out of the write
      */
     private function processFlexFormData(
         array &$data,
@@ -1026,7 +1044,25 @@ final class FlexFormVaultHook
         array $flexFieldConfig,
         TcaSchema $schema,
         array $recordRow,
-    ): void {
+        ?DataHandler $dataHandler = null,
+    ): bool {
+        // The XML the record itself stores, read once and only when a position
+        // submits an identifier to compare with it. `$unreadable` records that
+        // the read failed.
+        $stored     = false;
+        $unreadable = false;
+        $storedAt   = function (array $path) use (&$stored, &$unreadable, $table, $id, $flexFieldName, $dataHandler, $recordRow): ?string {
+            $stored = $stored === false ? $this->storedFlexArray($table, $id, $flexFieldName, $dataHandler, $recordRow) : $stored;
+            if ($stored === null) {
+                $unreadable = true;
+
+                return null;
+            }
+
+            return $this->valueAtPath($stored, array_map(strval(...), $path));
+        };
+        $pendingBefore = count($this->pendingFlexSecrets[$table][$id] ?? []);
+
         $dataStructure = $this->getFlexFormDataStructure(
             $flexFieldConfig,
             $table,
@@ -1035,19 +1071,19 @@ final class FlexFormVaultHook
             $schema,
         );
         if ($dataStructure === null) {
-            $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName);
+            $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
 
-            return;
+            return $unreadable;
         }
 
         if (!is_array($data['data'] ?? null)) {
-            return;
+            return false;
         }
 
         $this->walkVaultSecretElements(
             $data,
             $dataStructure,
-            function (array &$fieldData, string $sheetName, string $fieldPath) use ($table, $id, $flexFieldName): void {
+            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt): void {
                 $this->processVaultSecretValue(
                     $fieldData,
                     $table,
@@ -1055,11 +1091,21 @@ final class FlexFormVaultHook
                     $flexFieldName,
                     $sheetName,
                     $fieldPath,
+                    static fn (): ?string => $storedAt([...$keyPath, 'vDEF']),
+                    $dataHandler,
                 );
             },
         );
 
-        $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName);
+        $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
+
+        if ($unreadable && isset($this->pendingFlexSecrets[$table][$id])) {
+            // Secrets queued by this pass would be stored with identifiers the
+            // XML never receives.
+            array_splice($this->pendingFlexSecrets[$table][$id], $pendingBefore);
+        }
+
+        return $unreadable;
     }
 
     /**
@@ -1149,6 +1195,7 @@ final class FlexFormVaultHook
      * Process a single vault secret value from FlexForm data.
      *
      * @param array<mixed, mixed> $fieldData
+     * @param Closure(): ?string  $storedIdentifier the identifier the record stores at this position, null when unreadable
      */
     private function processVaultSecretValue(
         array &$fieldData,
@@ -1157,6 +1204,8 @@ final class FlexFormVaultHook
         string $flexFieldName,
         string $sheetName,
         string $fieldPath,
+        Closure $storedIdentifier,
+        ?DataHandler $dataHandler = null,
     ): void {
         $value = $fieldData['vDEF'] ?? '';
 
@@ -1181,6 +1230,31 @@ final class FlexFormVaultHook
             $secretValue        = is_string($value) || is_int($value) ? (string) $value : '';
             $existingIdentifier = '';
             $originalChecksum   = '';
+        }
+
+        // A rotate, an untouched save and a clear name an identifier the form
+        // carried. Only the identifier this position stores in the record's
+        // own XML counts: a foreign one would rotate or delete another
+        // record's secret, or be written into this record's XML.
+        $updatesExisting = $existingIdentifier !== '' && ($secretValue === '' || $originalChecksum !== '');
+        if ($updatesExisting) {
+            $stored = $storedIdentifier();
+            if ($stored !== $existingIdentifier) {
+                $fieldData['vDEF'] = $stored ?? '';
+                if ($dataHandler instanceof DataHandler) {
+                    /** @phpstan-ignore method.internal */
+                    $dataHandler->log(
+                        $table,
+                        is_numeric($id) ? (int) $id : 0,
+                        2,
+                        null,
+                        1,
+                        'Vault field "' . $fieldPath . '" of "' . $flexFieldName . '" was not saved: the identifier submitted does not belong to this record. Nothing was changed.',
+                    );
+                }
+
+                return;
+            }
         }
 
         // A new plaintext value was entered: store it as a new secret or rotate
@@ -1490,6 +1564,54 @@ final class FlexFormVaultHook
     }
 
     /**
+     * The FlexForm value the record itself stores, as an array: in a
+     * workspace its own version, or the live row where there is none. A
+     * translation that shares the column with its default-language record
+     * (`l10n_mode = exclude`) stores the default record's value: core pushes
+     * that value into the translation's data map, so it is the default
+     * record's identifier that is compared. An empty array for a record that
+     * does not exist yet or holds no value. Null when the stored value cannot
+     * be read, which refuses every identifier a form submits.
+     *
+     * @param array<string, mixed> $recordRow
+     *
+     * @return array<array-key, mixed>|null
+     */
+    private function storedFlexArray(string $table, string|int $id, string $flexFieldName, ?DataHandler $dataHandler, array $recordRow): ?array
+    {
+        if (!is_numeric($id) || (int) $id <= 0) {
+            return [];
+        }
+
+        try {
+            $uid = (int) $id;
+            if ($this->translationSharedSecretResolver->isSharedColumn($table, $flexFieldName)) {
+                $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, $recordRow);
+                $uid       = $parentUid > 0 ? $parentUid : $uid;
+            }
+
+            $xml       = $this->translationSharedSecretResolver->readColumn($table, $uid, $flexFieldName);
+            $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
+            if ($workspace > 0) {
+                $versionXml = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace)[$flexFieldName] ?? null;
+                $xml        = is_string($versionXml) ? $versionXml : $xml;
+            }
+
+            if ($xml === null || $xml === '') {
+                return [];
+            }
+
+            // xml2arrayProcess() rather than xml2array(): the latter memoizes
+            // through the runtime cache, which a hook must not depend on.
+            $array = GeneralUtility::xml2arrayProcess($xml);
+
+            return is_array($array) ? $array : null;
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /**
      * Discard vault plaintext the data-structure driven pass did not convert
      * into a vault identifier.
      *
@@ -1497,15 +1619,17 @@ final class FlexFormVaultHook
      * stored FlexForm XML — the secret would end up unencrypted in the record,
      * with no vault entry, no access control and no audit trail.
      *
-     * @param array<string, mixed> $data
+     * @param array<string, mixed>              $data
+     * @param Closure(list<array-key>): ?string $storedAt the identifier the record stores at a path of keys
      */
     private function discardUnprocessedVaultPlaintext(
         array &$data,
         string $table,
         string|int $id,
         string $flexFieldName,
+        Closure $storedAt,
     ): void {
-        if (!$this->stripVaultPlaintext($data)) {
+        if (!$this->stripVaultPlaintext($data, $storedAt)) {
             return;
         }
 
@@ -1530,17 +1654,19 @@ final class FlexFormVaultHook
      *
      * @template TKey of array-key
      *
-     * @param array<TKey, mixed> $node
+     * @param array<TKey, mixed>                $node
+     * @param Closure(list<array-key>): ?string $storedAt the identifier the record stores at a path of keys
+     * @param list<array-key>                   $path     the keys from the FlexForm value to $node
      *
      * @param-out array<TKey, mixed> $node
      *
      * @return bool True if at least one plaintext value was removed
      */
-    private function stripVaultPlaintext(array &$node): bool
+    private function stripVaultPlaintext(array &$node, Closure $storedAt, array $path = []): bool
     {
         $stripped = false;
 
-        foreach ($node as &$value) {
+        foreach ($node as $key => &$value) {
             if (!is_array($value)) {
                 continue;
             }
@@ -1548,7 +1674,10 @@ final class FlexFormVaultHook
             if ($this->carriesVaultPlaintext($value)) {
                 /** @var mixed $rawIdentifier */
                 $rawIdentifier = $value['_vault_identifier'] ?? '';
-                $value         = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier)
+                // The submitted identifier is written only where the stored XML
+                // holds the same one: any other would put a foreign identifier
+                // into this record.
+                $value = is_string($rawIdentifier) && IdentifierValidator::looksLikeVaultIdentifier($rawIdentifier) && $storedAt([...$path, $key]) === $rawIdentifier
                     ? $rawIdentifier
                     : '';
                 $stripped = true;
@@ -1556,7 +1685,7 @@ final class FlexFormVaultHook
                 continue;
             }
 
-            if ($this->stripVaultPlaintext($value)) {
+            if ($this->stripVaultPlaintext($value, $storedAt, [...$path, $key])) {
                 $stripped = true;
             }
         }
