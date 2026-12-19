@@ -705,20 +705,41 @@ final class DataHandlerHook
      */
     private function storedValueOf(string $table, string $fieldName, int $uid, int $workspace): string
     {
-        $connection = $this->connectionPool->getConnectionForTable($table);
         if ($workspace > 0) {
-            $row = $connection->select(['t3ver_wsid', $fieldName], $table, ['uid' => $uid])->fetchAssociative();
+            $row = $this->unrestrictedRow($table, ['t3ver_wsid', $fieldName], ['uid' => $uid]);
             if (is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
                 $version = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace);
                 $row     = $version ?? $row;
             }
         } else {
-            $row = $connection->select([$fieldName], $table, ['uid' => $uid])->fetchAssociative();
+            $row = $this->unrestrictedRow($table, [$fieldName], ['uid' => $uid]);
         }
 
         $value = is_array($row) ? ($row[$fieldName] ?? '') : '';
 
         return is_string($value) ? $value : '';
+    }
+
+    /**
+     * One row by equality conditions, read without the frontend restrictions
+     * (hidden, starttime, endtime, deleted): a record the backend can edit
+     * is a record the hook must see. A failing lookup throws.
+     *
+     * @param list<string>              $columns
+     * @param array<string, int|string> $identifiers
+     *
+     * @return array<string, mixed>|false
+     */
+    private function unrestrictedRow(string $table, array $columns, array $identifiers): array|false
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder->select(...$columns)->from($table);
+        foreach ($identifiers as $column => $value) {
+            $queryBuilder->andWhere($queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($value)));
+        }
+
+        return $queryBuilder->executeQuery()->fetchAssociative();
     }
 
     /**
@@ -734,7 +755,18 @@ final class DataHandlerHook
         $tca     = $GLOBALS['TCA'] ?? [];
         $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
         if (is_string($pointer) && $pointer !== '') {
-            foreach ($this->connectionPool->getConnectionForTable($table)->select(['uid'], $table, [$pointer => $uid, 't3ver_wsid' => 0])->fetchFirstColumn() as $translation) {
+            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+            $queryBuilder->getRestrictions()->removeAll();
+            $translations = $queryBuilder
+                ->select('uid')
+                ->from($table)
+                ->where(
+                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+                )
+                ->executeQuery()
+                ->fetchFirstColumn();
+            foreach ($translations as $translation) {
                 if (is_numeric($translation)) {
                     $uids[] = (int) $translation;
                 }
@@ -892,13 +924,12 @@ final class DataHandlerHook
      */
     private function liveValueOf(string $table, string $fieldName, int $uid): string
     {
-        $connection = $this->connectionPool->getConnectionForTable($table);
-        $row        = $connection->select(['t3ver_wsid', 't3ver_oid', $fieldName], $table, ['uid' => $uid])->fetchAssociative();
-        $workspace  = is_array($row) ? ($row['t3ver_wsid'] ?? 0) : 0;
-        $liveUid    = is_array($row) ? ($row['t3ver_oid'] ?? 0) : 0;
+        $row       = $this->unrestrictedRow($table, ['t3ver_wsid', 't3ver_oid', $fieldName], ['uid' => $uid]);
+        $workspace = is_array($row) ? ($row['t3ver_wsid'] ?? 0) : 0;
+        $liveUid   = is_array($row) ? ($row['t3ver_oid'] ?? 0) : 0;
         if (is_numeric($workspace) && (int) $workspace > 0) {
             $row = is_numeric($liveUid) && (int) $liveUid > 0
-                ? $connection->select([$fieldName], $table, ['uid' => (int) $liveUid])->fetchAssociative()
+                ? $this->unrestrictedRow($table, [$fieldName], ['uid' => (int) $liveUid])
                 : false;
         }
 
@@ -937,8 +968,8 @@ final class DataHandlerHook
 
         try {
             $connection = $this->connectionPool->getConnectionForTable($table);
-            $live       = $connection->select($vaultFields, $table, ['uid' => (int) $id])->fetchAssociative();
-            $version    = $connection->select(['t3ver_oid', ...$vaultFields], $table, ['uid' => (int) $versionUid])->fetchAssociative();
+            $live       = $this->unrestrictedRow($table, $vaultFields, ['uid' => (int) $id]);
+            $version    = $this->unrestrictedRow($table, ['t3ver_oid', ...$vaultFields], ['uid' => (int) $versionUid]);
             $versionOf  = is_array($version) ? ($version['t3ver_oid'] ?? 0) : 0;
             if (!is_numeric($versionOf) || (int) $versionOf !== (int) $id) {
                 return;

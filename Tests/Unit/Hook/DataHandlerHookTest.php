@@ -45,7 +45,9 @@ use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Database\Query\Expression\ExpressionBuilder;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
+use TYPO3\CMS\Core\Database\Query\Restriction\QueryRestrictionContainerInterface;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Messaging\FlashMessage;
@@ -684,9 +686,8 @@ final class DataHandlerHookTest extends TestCase
     public function aLiveClearWhoseVersionLookupFailsIsLogged(): void
     {
         $this->mockVersionedTable();
-        $this->stubConnection();
+        $this->stubConnection(null, false, new RuntimeException('Database down', 1797571302));
         $this->dataHandler->BE_USER = $this->backendUserIn(0);
-        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('Database down', 1797571302));
         $this->dataHandler->expects(self::once())->method('log')->with(
             'tx_test',
             42,
@@ -1013,6 +1014,7 @@ final class DataHandlerHookTest extends TestCase
         $stored->method('fetchAssociative')->willReturn(['api_key' => $existingUuid]);
         $connection->method('select')->willReturn($stored);
         $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $this->stubRowQueryBuilder($stored);
 
         // Mock flash message queue
         $flashMessageQueue = $this->createMock(FlashMessageQueue::class);
@@ -3154,7 +3156,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->connectionPool->method('getConnectionForTable')->willThrowException(new RuntimeException('db down', 1795200001));
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('db down', 1795200001));
         $this->dataHandler->expects(self::once())->method('log')->with(
             'tx_test',
             7,
@@ -3326,7 +3328,7 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function aSecretThePublishDidNotHandOverIsDeleted(): void
     {
-        $this->mockDiscard(holders: 0);
+        $this->mockDiscard(holders: 0, rows: [['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]]);
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
         $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]);
         $connection->method('count')->willReturn(0);
@@ -3424,17 +3426,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
 
-        $queryResult = $this->createMock(Result::class);
-        $queryResult->method('fetchAllAssociative')->willReturn($versions);
-        $queryBuilder = $this->createMock(QueryBuilder::class);
-        $queryBuilder->method('select')->willReturnSelf();
-        $queryBuilder->method('from')->willReturnSelf();
-        $queryBuilder->method('where')->willReturnSelf();
-        $queryBuilder->method('orderBy')->willReturnSelf();
-        $queryBuilder->method('executeQuery')->willReturn($queryResult);
-        $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
-
-        $this->stubConnection($row, $titleLookupFails);
+        $this->stubConnection($row, $titleLookupFails, $versions);
     }
 
     /**
@@ -3443,9 +3435,20 @@ final class DataHandlerHookTest extends TestCase
      * holds the identifier the live row stores.
      *
      * @param array<string, mixed>|null $row
+     * @param list<array<string, int>>  $versions
      */
-    private function stubConnection(?array $row = null, bool $titleLookupFails = false): void
+    private function stubConnection(?array $row = null, bool $titleLookupFails = false, array|Throwable $versions = []): void
     {
+        $queryResult = $this->createMock(Result::class);
+        if ($versions instanceof Throwable) {
+            $queryResult->method('fetchAllAssociative')->willThrowException($versions);
+        } else {
+            $queryResult->method('fetchAllAssociative')->willReturn($versions);
+        }
+
+        $queryResult->method('fetchAssociative')->willReturn($row ?? ['api_key' => self::EXISTING_UUID, 't3ver_wsid' => 0, 't3ver_oid' => 0]);
+        $this->stubRowQueryBuilder($queryResult);
+
         $workspace = $this->createMock(Result::class);
         if ($titleLookupFails) {
             $workspace->method('fetchOne')->willThrowException(new RuntimeException('Title lookup down', 1797571303));
@@ -3461,6 +3464,25 @@ final class DataHandlerHookTest extends TestCase
             static fn (array $columns, string $table): Result => $table === 'sys_workspace' ? $workspace : $stored,
         );
         $this->connectionPool->method('getConnectionForTable')->willReturn($this->connection);
+    }
+
+    /**
+     * The query builder the hook reads rows through, without restrictions,
+     * answering with $result. It has no translations.
+     */
+    private function stubRowQueryBuilder(Result&MockObject $result): void
+    {
+        $result->method('fetchFirstColumn')->willReturn([]);
+        $queryBuilder = $this->createMock(QueryBuilder::class);
+        $queryBuilder->method('getRestrictions')->willReturn($this->createMock(QueryRestrictionContainerInterface::class));
+        $queryBuilder->method('expr')->willReturn($this->createMock(ExpressionBuilder::class));
+        $queryBuilder->method('createNamedParameter')->willReturn(':value');
+        foreach (['select', 'from', 'where', 'andWhere', 'orderBy'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('executeQuery')->willReturn($result);
+        $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
     }
 
     /**
@@ -3486,6 +3508,9 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $connection->method('select')->willReturn($result);
         $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $queryResult = $this->createMock(Result::class);
+        $queryResult->method('fetchAssociative')->willReturnOnConsecutiveCalls(...array_values($rows));
+        $this->stubRowQueryBuilder($queryResult);
 
         return $connection;
     }
@@ -3539,9 +3564,10 @@ final class DataHandlerHookTest extends TestCase
      * of the identifier returns, and the workspace version a live-uid lookup
      * returns.
      *
-     * @param array<string, mixed>|null $version
+     * @param array<string, mixed>|null  $version
+     * @param list<array<string, mixed>> $rows    rows the hook reads in turn instead of $version
      */
-    private function mockDiscard(int|false $holders, ?array $version = null): void
+    private function mockDiscard(int|false $holders, ?array $version = null, array $rows = []): void
     {
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
@@ -3550,9 +3576,16 @@ final class DataHandlerHookTest extends TestCase
 
         $result = $this->createMock(Result::class);
         $result->method('fetchOne')->willReturn($holders);
-        $result->method('fetchAssociative')->willReturn($version ?? false);
+        if ($rows !== []) {
+            $result->method('fetchAssociative')->willReturnOnConsecutiveCalls(...$rows);
+        } else {
+            $result->method('fetchAssociative')->willReturn($version ?? false);
+        }
 
         $queryBuilder = $this->createMock(QueryBuilder::class);
+        $queryBuilder->method('getRestrictions')->willReturn($this->createMock(QueryRestrictionContainerInterface::class));
+        $queryBuilder->method('expr')->willReturn($this->createMock(ExpressionBuilder::class));
+        $queryBuilder->method('createNamedParameter')->willReturn(':value');
         $queryBuilder->method('count')->willReturnSelf();
         $queryBuilder->method('select')->willReturnSelf();
         $queryBuilder->method('from')->willReturnSelf();

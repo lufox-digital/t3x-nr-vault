@@ -20,6 +20,7 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ReflectionProperty;
 use TYPO3\CMS\Core\Database\Connection;
@@ -581,6 +582,59 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
 
         self::assertSame('', $this->tokenOf($translationUid), 'The published translation is empty');
         self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The old secret does not come back');
+    }
+
+    /**
+     * @return iterable<string, array{array<string, int>}>
+     */
+    public static function recordsOutsideTheFrontendRestrictions(): iterable
+    {
+        yield 'hidden' => [['hidden' => 1]];
+        yield 'past its endtime' => [['endtime' => 1]];
+    }
+
+    /**
+     * A hidden record, or one past its endtime, is an ordinary record to the
+     * backend: a rotate of its secret acts on the identifier it stores.
+     *
+     * @param array<string, int> $restriction
+     */
+    #[Test]
+    #[DataProvider('recordsOutsideTheFrontendRestrictions')]
+    public function aRotateOfARecordOutsideTheFrontendRestrictionsIsNotRefused(array $restriction): void
+    {
+        $actionService = new ActionService();
+        $value         = 'own-' . bin2hex(random_bytes(8));
+        $uid           = $this->createLiveRecord($actionService, ['api_key' => $value]);
+        $id            = $this->fieldOf($uid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, $restriction, ['uid' => $uid]);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $uid, ['api_key' => $this->changedValue('rotated', $id, $value)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The rotate is not refused');
+        self::assertSame($id, $this->fieldOf($uid));
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($id));
+    }
+
+    /**
+     * @param array<string, int> $restriction
+     */
+    #[Test]
+    #[DataProvider('recordsOutsideTheFrontendRestrictions')]
+    public function aClearOfARecordOutsideTheFrontendRestrictionsIsNotRefused(array $restriction): void
+    {
+        $actionService = new ActionService();
+        $uid           = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $id            = $this->fieldOf($uid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, $restriction, ['uid' => $uid]);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $uid, ['api_key' => $this->clearValue($id)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The clear is not refused');
+        self::assertSame('', $this->fieldOf($uid));
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($id));
     }
 
     /**
