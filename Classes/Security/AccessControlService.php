@@ -71,6 +71,11 @@ final class AccessControlService implements AccessControlServiceInterface
          * open", which is the fail-closed answer.
          */
         private readonly ?BreakGlassStateInterface $breakGlassState = null,
+        /**
+         * The scope a workspace publish opens for the identifiers it applies
+         * (#614). Optional for the same reason as the break-glass state.
+         */
+        private readonly ?WorkspacePublishScopeInterface $workspacePublishScope = null,
     ) {}
 
     public function canRead(Secret $secret): bool
@@ -125,6 +130,15 @@ final class AccessControlService implements AccessControlServiceInterface
 
     public function isGranted(VaultPermission $permission): bool
     {
+        // A workspace publish applies a staged change: it reads, rotates and
+        // deletes. The per-secret check that precedes each operation binds the
+        // scope to its identifiers (see hasAccess()).
+        if ($this->workspacePublishScope?->isActive() === true
+            && in_array($permission, [VaultPermission::SecretUse, VaultPermission::SecretRotate, VaultPermission::SecretDelete], true)
+        ) {
+            return true;
+        }
+
         // An active TechnicalActorContext::runAs() scope supersedes every
         // ambient branch below — same precedence as hasAccess().
         $technicalActor = $this->getTechnicalActor();
@@ -378,6 +392,12 @@ final class AccessControlService implements AccessControlServiceInterface
      */
     private function hasAccess(Secret $secret, string $permission): bool
     {
+        // The identifiers a workspace publish applies pass, for every tier.
+        // The actor is not replaced: the audit names the publishing user.
+        if ($this->workspacePublishScope?->covers($secret->getIdentifier()) === true) {
+            return true;
+        }
+
         // An active TechnicalActorContext::runAs() scope supersedes every
         // ambient branch below (the unauthenticated CLI placeholder, a
         // hypothetical $GLOBALS['BE_USER'], the frontend fallback): the
