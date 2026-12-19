@@ -58,7 +58,6 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     /** Workspace-aware and translated, with an `l10n_mode = exclude` vault field. */
     private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
 
-    /** Language aware, with a vault field that follows the default record (`allowLanguageSynchronization`). */
     private const SYNCED_TABLE = 'tx_nrvaulttest_synced';
 
     private const WORKSPACE = 1;
@@ -715,100 +714,6 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
-     * The clear control blanks only the checksum, so clearing a field and then
-     * typing a new value submits the old identifier with an empty checksum and
-     * the new value. The old secret is deleted and no version keeps it.
-     */
-    #[Test]
-    public function aClearFollowedByATypedValueDeletesTheOldSecretAndEmptiesTheVersion(): void
-    {
-        $actionService                  = new ActionService();
-        [$liveUid, $versionUid, $oldId] = $this->createSharingVersion($actionService, 'old-' . bin2hex(random_bytes(8)));
-        $GLOBALS['BE_USER']->setWorkspace(0);
-        $typed = 'new-' . bin2hex(random_bytes(8));
-
-        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => ['value' => $typed, '_vault_identifier' => $oldId, '_vault_checksum' => '']]);
-
-        $vault = $this->get(VaultServiceInterface::class);
-        $newId = $this->fieldOf($liveUid);
-        self::assertNotSame('', $newId, 'The live record holds a secret');
-        self::assertNotSame($oldId, $newId, 'The live record holds a new identifier');
-        self::assertSame($typed, $vault->retrieve($newId), 'The typed value is stored');
-        self::assertFalse($vault->exists($oldId), 'The old secret is deleted');
-        self::assertSame('', $this->fieldOf($versionUid), 'The version no longer holds the old identifier');
-    }
-
-    /**
-     * A field with `allowLanguageSynchronization` gets the default record's
-     * submitted value pushed into every translation that follows it. That is
-     * not an identifier the translation stores, and it is not refused: the
-     * translation takes the default record's identifier.
-     */
-    #[Test]
-    public function aRotateOnTheDefaultRecordReachesASynchronizedTranslation(): void
-    {
-        $actionService                 = new ActionService();
-        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
-        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
-        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
-        self::assertNotSame('', $identifier);
-        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
-        // A translation that never got the identifier (it was created before the default record had a secret).
-        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)->update(self::SYNCED_TABLE, ['api_token' => ''], ['uid' => $translationUid]);
-        $errorsBefore = $this->errorLogEntries();
-
-        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
-
-        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
-        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
-        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation follows the default record');
-    }
-
-    /**
-     * Localizing a record whose field follows the default record leaves the
-     * translation on the default record's secret: a clone would fork it.
-     */
-    #[Test]
-    public function aLocalizedSynchronizedTranslationSharesTheDefaultRecordsSecret(): void
-    {
-        [$defaultUid, $translationUid] = $this->createSynchronizedPair(new ActionService(), 'default-' . bin2hex(random_bytes(8)));
-
-        self::assertSame(
-            $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'),
-            $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'),
-            "The translation holds the default record's identifier, not a clone",
-        );
-    }
-
-    /**
-     * A translation that was switched to its own value (language state
-     * `custom`) still stores the identifier it shared. Retyping it must leave
-     * the secret the default record still holds.
-     */
-    #[Test]
-    public function aRetypeOnATranslationKeepsTheSecretTheDefaultRecordStillHolds(): void
-    {
-        $actionService                 = new ActionService();
-        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, 'default-' . bin2hex(random_bytes(8)));
-        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
-        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)->update(
-            self::SYNCED_TABLE,
-            ['api_token' => $identifier, 'l10n_state' => '{"api_token":"custom"}'],
-            ['uid' => $translationUid],
-        );
-        $typed = 'own-' . bin2hex(random_bytes(8));
-
-        $actionService->modifyRecord(self::SYNCED_TABLE, $translationUid, ['api_token' => ['value' => $typed, '_vault_identifier' => $identifier, '_vault_checksum' => '']]);
-
-        $vault = $this->get(VaultServiceInterface::class);
-        self::assertTrue($vault->exists($identifier), "The default record's secret is not deleted");
-        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'));
-        $own = $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token');
-        self::assertNotSame($identifier, $own, 'The translation holds a secret of its own');
-        self::assertSame($typed, $vault->retrieve($own));
-    }
-
-    /**
      * A soft-deleted version row next to the current one must not win the
      * comparison, whichever has the lower uid, and of several remaining rows
      * the highest uid is the current version.
@@ -967,6 +872,33 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * A field with `allowLanguageSynchronization` gets the default record's
+     * submitted value pushed into every translation that follows it (TYPO3
+     * 14.3.14, DataMapProcessor::synchronizeFieldValues(), lines 497-515). The
+     * identifier it carries is the default record's, not one the translation
+     * stores: it is not refused, and nothing is written or rotated for the
+     * translation.
+     */
+    #[Test]
+    public function aRotateOnTheDefaultRecordIsNotRefusedForASynchronizedTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        self::assertNotSame('', $identifier);
+        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        $translationBefore = $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token');
+        $errorsBefore      = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
+        self::assertSame($translationBefore, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'Nothing is written for the translation');
+    }
+
+    /**
      * @param array<string, mixed> $values
      */
     private function createLiveRecord(ActionService $actionService, array $values): int
@@ -981,15 +913,6 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
-     * A live default record, with a secret when $plaintext is given, and its
-     * translation, which shares the `l10n_mode = exclude` field.
-     *
-     * @return array{int, int} default uid, translation uid
-     */
-    /**
-     * A default record with a secret and its translation in the synchronized
-     * table.
-     *
      * @return array{int, int} default uid, translation uid
      */
     private function createSynchronizedPair(ActionService $actionService, string $plaintext): array

@@ -75,14 +75,6 @@ final class DataHandlerHook
     private array $pendingSecrets = [];
 
     /**
-     * The identifier a field's clear control emptied before the editor typed a
-     * new value: the old secret is deleted after the write, next to the new one.
-     *
-     * @var array<string, array<string|int, array<string, string>>>
-     */
-    private array $pendingRetypes = [];
-
-    /**
      * The DataHandler instances that are currently between the
      * `processCmdmap_preProcess()` and `processCmdmap_postProcess()` call of a
      * duplicating command, each with the number of such commands in flight.
@@ -256,20 +248,6 @@ final class DataHandlerHook
                 continue;
             }
 
-            // The clear control blanks only the checksum, so a retyped field
-            // arrives as a new secret that still names the old identifier. The
-            // old secret is cleared as well, or it would stay in the vault and
-            // in the workspace versions.
-            $retyped = $pending->isNew ? $this->retypedIdentifier($fieldArray[$fieldName]) : '';
-            if ($retyped !== '') {
-                if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, PendingSecret::createUpdate('', $retyped, ''), $id, $dataHandler)) {
-                    unset($fieldArray[$fieldName]);
-                    continue;
-                }
-
-                $this->pendingRetypes[$table][$id][$fieldName] = $retyped;
-            }
-
             // Store pending secret for post-processing
             $this->pendingSecrets[$table][$id][$fieldName] = $pending;
 
@@ -305,36 +283,13 @@ final class DataHandlerHook
         $pendingKey       = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler);
         $pendingForRecord = $this->pendingSecrets[$table][$pendingKey] ?? [];
 
-        // The old secret of a retyped field goes first: the new one is stored
-        // only where its clear succeeded.
-        $work       = [];
-        $retyped    = $this->pendingRetypes[$table][$pendingKey] ?? [];
-        $clearFails = [];
-        foreach ($retyped as $fieldName => $oldIdentifier) {
-            $work[] = [$fieldName, PendingSecret::createUpdate('', $oldIdentifier, ''), true];
-        }
-
         foreach ($pendingForRecord as $fieldName => $pending) {
-            $work[] = [$fieldName, $pending, false];
-        }
-
-        foreach ($work as [$fieldName, $pending, $isRetypeClear]) {
-            if (!$isRetypeClear && isset($clearFails[$fieldName])) {
-                continue;
-            }
-
-            // A record that shares the old secret (a translation, a synchronized
-            // one above all) keeps it: only this record's reference is replaced.
-            if ($isRetypeClear && $this->isHeldByAnotherRecord($table, $fieldName, $pending->identifier, $uid)) {
-                continue;
-            }
-
             // Roll back the dangling UUID - clear the field so no orphan
             // reference remains. New records always clear (no prior value);
             // updates keep the prior identifier IFF a prior checksum was
             // captured (i.e. the old secret actually existed).
             $rollbackValue = '';
-            if ($isRetypeClear || (!$pending->isNew && $pending->originalChecksum !== '')) {
+            if (!$pending->isNew && $pending->originalChecksum !== '') {
                 $rollbackValue = $pending->identifier;
             }
 
@@ -390,7 +345,6 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
-                $clearFails[$fieldName] = $isRetypeClear;
 
                 continue;
             }
@@ -401,7 +355,7 @@ final class DataHandlerHook
         }
 
         // Clean up pending secrets
-        unset($this->pendingSecrets[$table][$pendingKey], $this->pendingRetypes[$table][$pendingKey]);
+        unset($this->pendingSecrets[$table][$pendingKey]);
     }
 
     /**
@@ -728,6 +682,12 @@ final class DataHandlerHook
             return true;
         }
 
+        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id)) {
+            // Not an error: the field is dropped from the data map, so nothing
+            // is written or rotated for this translation.
+            return false;
+        }
+
         if ($dataHandler instanceof DataHandler) {
             /** @phpstan-ignore method.internal */
             $dataHandler->log(
@@ -744,58 +704,33 @@ final class DataHandlerHook
     }
 
     /**
-     * Does a record other than $uid, and other than one of its workspace
-     * versions, still hold this identifier in the field? A failing lookup
-     * counts as held: nothing is deleted on a guess.
+     * Is the submitted identifier the one core pushed from the default
+     * record? With `allowLanguageSynchronization` core copies the default
+     * record's submitted value into each translation whose stored state for
+     * the field is `parent` (TYPO3 14.3.14, DataMapProcessor.php lines
+     * 497-515). That identifier is the default record's, so it is neither an
+     * error nor something to write for the translation.
      */
-    private function isHeldByAnotherRecord(string $table, string $fieldName, string $identifier, int $uid): bool
+    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id): bool
     {
+        if (!is_numeric($id) || (int) $id <= 0) {
+            return false;
+        }
+
         try {
-            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
-            $queryBuilder->getRestrictions()->removeAll();
-            $queryBuilder
-                ->count('uid')
-                ->from($table)
-                ->where(
-                    $queryBuilder->expr()->eq($fieldName, $queryBuilder->createNamedParameter($identifier)),
-                    $queryBuilder->expr()->neq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
-                );
-
-            /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
-            $tca         = $GLOBALS['TCA'] ?? [];
-            $deleteField = $tca[$table]['ctrl']['delete'] ?? '';
-            if ($deleteField !== '') {
-                $queryBuilder->andWhere($queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)));
+            $uid   = (int) $id;
+            $row   = $this->unrestrictedRow($table, ['l10n_state'], ['uid' => $uid]);
+            $state = is_array($row) && is_string($row['l10n_state'] ?? null) ? json_decode($row['l10n_state'], true) : null;
+            if (!is_array($state) || ($state[$fieldName] ?? null) !== 'parent') {
+                return false;
             }
 
-            if ($this->workspaceVersionLookup->isWorkspaceAware($table)) {
-                $queryBuilder->andWhere($queryBuilder->expr()->neq('t3ver_oid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)));
-            }
+            $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, []);
 
-            $count = $queryBuilder->executeQuery()->fetchOne();
-
-            return !is_numeric($count) || (int) $count > 0;
+            return $parentUid > 0 && $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName) === $identifier;
         } catch (Throwable) {
-            return true;
+            return false;
         }
-    }
-
-    /**
-     * The identifier a retyped field still names: the form carries it with a
-     * blanked checksum when the editor cleared the field and then typed a new
-     * value (vault-secret-element.js `clearSecret()` blanks the checksum only).
-     * '' for every other submission.
-     */
-    private function retypedIdentifier(mixed $submitted): string
-    {
-        if (!is_array($submitted)) {
-            return '';
-        }
-
-        $identifier = $submitted['_vault_identifier'] ?? '';
-        $checksum   = $submitted['_vault_checksum'] ?? '';
-
-        return is_string($identifier) && $checksum === '' ? $identifier : '';
     }
 
     /**
@@ -1256,16 +1191,6 @@ final class DataHandlerHook
             // rotating the default record's credential would leave the
             // translation on the old one.
             if ($this->isSharedTranslationField($table, $fieldName, $newId)) {
-                // A synchronized field follows the source record: the copy
-                // took the field empty, so it gets the source's identifier.
-                if (!in_array($fieldName, $this->getTranslationSharedFields($table), true)) {
-                    try {
-                        $connection->update($table, [$fieldName => $sourceIdentifier], ['uid' => $newId]);
-                    } catch (Throwable) {
-                        // The field stays empty and the next write of the source record fills it.
-                    }
-                }
-
                 continue;
             }
 
@@ -1531,8 +1456,7 @@ final class DataHandlerHook
         array $fieldArray,
         ?DataHandler $dataHandler,
     ): ?string {
-        $isShared = in_array($fieldName, $this->getTranslationSharedFields($table), true);
-        if (!$isShared && !$this->followsDefaultRecord($table, $fieldName, $id)) {
+        if (!in_array($fieldName, $this->getTranslationSharedFields($table), true)) {
             return null;
         }
 
@@ -1551,47 +1475,13 @@ final class DataHandlerHook
     }
 
     /**
-     * Does a translation of a field with `allowLanguageSynchronization` follow
-     * its default-language record (language state `parent`)? Core's
-     * DataMapProcessor::synchronizeFieldValues() copies the default record's
-     * submitted value into the translation's data map for such a field (TYPO3
-     * 14.3.14, DataMapProcessor.php lines 497-515), where it names an
-     * identifier the translation does not store. The translation then takes the
-     * default record's identifier, as for a shared field. Only the state the
-     * translation persists counts, never a submitted one.
-     *
-     * The path only assigns the identifier read from the database and queues no
-     * secret operation, so a translation cannot rotate or delete the default
-     * record's secret through it. A value submitted for such a field directly is
-     * removed from the data map before this hook runs
-     * (DataMapProcessor::sanitizeTranslationItem(), lines 386-404).
-     */
-    private function followsDefaultRecord(string $table, string $fieldName, string|int $id): bool
-    {
-        /** @var array<string, array{columns?: array<string, array{config?: array{behaviour?: array{allowLanguageSynchronization?: bool}}}>}> $tca */
-        $tca = $GLOBALS['TCA'] ?? [];
-        if (($tca[$table]['columns'][$fieldName]['config']['behaviour']['allowLanguageSynchronization'] ?? false) !== true || !is_numeric($id)) {
-            return false;
-        }
-
-        try {
-            $row   = $this->unrestrictedRow($table, ['l10n_state'], ['uid' => (int) $id]);
-            $state = is_array($row) && is_string($row['l10n_state'] ?? null) ? json_decode($row['l10n_state'], true) : null;
-        } catch (Throwable) {
-            return false;
-        }
-
-        return is_array($state) && ($state[$fieldName] ?? null) === 'parent';
-    }
-
-    /**
      * A shared field of a translated record keeps the default-language
      * record's identifier, so a duplication must not clone it: the clone would
      * fork the shared secret.
      */
     private function isSharedTranslationField(string $table, string $fieldName, int $uid): bool
     {
-        return (in_array($fieldName, $this->getTranslationSharedFields($table), true) || $this->followsDefaultRecord($table, $fieldName, $uid))
+        return in_array($fieldName, $this->getTranslationSharedFields($table), true)
             && $this->translationSharedSecretResolver->isTranslation($table, $uid);
     }
 
