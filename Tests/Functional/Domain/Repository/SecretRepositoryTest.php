@@ -341,6 +341,26 @@ final class SecretRepositoryTest extends FunctionalTestCase
      * so delete() must advance by exactly one, as the contract says.
      */
     #[Test]
+    public function aDeleteOfAnEntityThatWasReadBeforeAnotherWriteIsRefusedAndLeavesTheRow(): void
+    {
+        $saved = $this->subject->save($this->newSecret('revision_delete_stale'));
+        $uid   = $saved->getUid() ?? 0;
+        $this->subject->setHidden($uid, true);
+
+        $failure = null;
+
+        try {
+            $this->subject->delete($saved);
+        } catch (ConcurrentModificationException $failure) {
+            // Expected.
+        }
+
+        self::assertInstanceOf(ConcurrentModificationException::class, $failure, 'a stale delete must be refused');
+        self::assertSame(0, (int) ($this->readSecretRow('revision_delete_stale')['deleted'] ?? -1));
+        self::assertSame($saved->getRevision() + 1, $this->subject->findRevisionByUid($uid), 'only the hide moved the revision');
+    }
+
+    #[Test]
     public function aDeleteAdvancesTheRevisionByExactlyOne(): void
     {
         $saved = $this->subject->save($this->newSecret('revision_delete_step'));

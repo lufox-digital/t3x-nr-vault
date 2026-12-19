@@ -961,8 +961,13 @@ final class SecretTcaHook
             // Restore the relation rows even when the row revert failed, so
             // the effective ACL stops granting the unaudited widening either
             // way; $reverted stays false so the log reports the row half.
-            if ($originalMmRelations !== [] && !$this->restoreMmRelations($uid, $originalMmRelations)) {
-                $reverted = false;
+            if ($originalMmRelations !== []) {
+                if (!$this->restoreMmRelations($uid, $originalMmRelations)) {
+                    $reverted = false;
+                }
+
+                // The relation rows changed, so the revision moves again.
+                $this->advanceRevision($uid);
             }
 
             // A changed ACL column whose tier is absent from the snapshot
@@ -1132,6 +1137,9 @@ final class SecretTcaHook
             }
 
             $connection->update(self::TABLE, $originalValues, ['uid' => $uid]);
+            // The rollback is a write like the edit it undoes: a store that read
+            // the edited row must be refused, not bring the edit back.
+            $this->advanceRevision($uid);
 
             return true;
         } catch (Throwable) {

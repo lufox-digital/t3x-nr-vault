@@ -126,7 +126,9 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             try {
                 return $this->registry->store($secret, $persistGroupRelations);
             } catch (Throwable $e) {
-                if ($previous !== null) {
+                // A refused row means another writer owns the key now: the
+                // old value must not be written over it.
+                if ($previous !== null && !$e instanceof ConcurrentModificationException) {
                     $this->restore($identifier, $previous);
                 }
 
@@ -275,10 +277,18 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         $this->registry->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier): void
+    public function delete(string $identifier, ?int $expectedRevision = null): void
     {
         $row = $this->registry->retrieveIncludingDisabled($identifier);
         $this->assertNotBoundElsewhere($row);
+
+        // Before anything in Vault is touched. The row delete below compares
+        // the revision read here, so the check holds until the row is written.
+        if ($row instanceof Secret && $expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
 
         $previous = null;
         if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
@@ -288,7 +298,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         }
 
         try {
-            $this->registry->delete($identifier);
+            $this->registry->delete($identifier, $expectedRevision);
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.
             if ($previous !== null) {

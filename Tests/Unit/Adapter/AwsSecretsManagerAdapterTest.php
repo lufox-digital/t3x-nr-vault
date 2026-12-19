@@ -68,6 +68,8 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
     private bool $failRowWrite = false;
 
+    private bool $failRowWriteAsConflict = false;
+
     private bool $failAwsDestroy = false;
 
     private bool $failRowDelete = false;
@@ -499,6 +501,47 @@ final class AwsSecretsManagerAdapterTest extends TestCase
 
         self::assertSame($before, $this->aws['api_key']);
         self::assertSame(['destroy:api_key', 'create:api_key'], $this->callsAfterLastStore('api_key'));
+    }
+
+    #[Test]
+    public function aValuelessStoreRefusedByTheRowDoesNotWriteTheOldValueOverTheWinners(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+
+        $winner                               = ['identifier' => 'api_key', 'format' => 1, 'winner' => true];
+        $this->failRowWrite                   = true;
+        $this->failRowWriteAsConflict         = true;
+        $this->concurrentWriterReplacesSecret = $winner;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail('A refused valueless store must propagate.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($winner, $this->aws['api_key'], "the winner's value is not overwritten by the restore");
+    }
+
+    #[Test]
+    public function aDeleteOfAStaleRevisionIsRefusedBeforeTheAwsObjectIsDestroyed(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $before = $this->aws['api_key'];
+
+        try {
+            $adapter->delete('api_key', 5);
+            self::fail('A stale delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->aws['api_key']);
+        self::assertNotContains('destroy:api_key', $this->awsCalls);
+        self::assertArrayHasKey('api_key', $this->rows);
     }
 
     #[Test]
@@ -1557,7 +1600,9 @@ final class AwsSecretsManagerAdapterTest extends TestCase
                     $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
                 }
 
-                throw new SimulatedFailureException('row write failed', 4778462882);
+                throw $this->failRowWriteAsConflict
+                    ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
+                    : new SimulatedFailureException('row write failed', 4778462882);
             }
 
             // An update advances the revision by one and returns it, as the contract says.
@@ -1567,6 +1612,10 @@ final class AwsSecretsManagerAdapterTest extends TestCase
             return $saved;
         });
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
+                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+            }
+
             if ($this->failRowDelete) {
                 throw new SimulatedFailureException('row delete failed', 4778462883);
             }

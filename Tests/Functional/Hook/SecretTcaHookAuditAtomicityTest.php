@@ -153,6 +153,51 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         );
     }
 
+    /**
+     * A rolled-back form edit changes the row again, so a store that read the
+     * edited row must be refused: the revision moves once more.
+     */
+    #[Test]
+    public function aRevertedFormEditAdvancesTheRevisionAgain(): void
+    {
+        $identifier = 'atomic_rev_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, 'Original description');
+        $before     = (int) $this->readColumn($recordUid, 'revision');
+
+        $this->withBrokenAuditWrites(
+            function () use ($recordUid, $before): void {
+                $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
+                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description']]], []);
+                $updateHandler->process_datamap();
+
+                self::assertSame('Original description', $this->readColumn($recordUid, 'description'));
+                // before the write, after the write, after the rollback
+                self::assertSame($before + 3, (int) $this->readColumn($recordUid, 'revision'));
+            },
+        );
+    }
+
+    #[Test]
+    public function aRevertedAclEditAdvancesTheRevisionAfterTheRelationsAreRestored(): void
+    {
+        $identifier = 'atomic_rev_acl_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, 'ACL revision');
+        $this->updateAclGroups($recordUid, '10,11', '20');
+        $before = (int) $this->readColumn($recordUid, 'revision');
+
+        $this->withBrokenAuditWrites(
+            function () use ($recordUid, $before): void {
+                $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
+                $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
+                $updateHandler->process_datamap();
+
+                self::assertSame([10, 11], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
+                // before the write, after the write, after the row rollback, after the relation restore
+                self::assertSame($before + 4, (int) $this->readColumn($recordUid, 'revision'));
+            },
+        );
+    }
+
     #[Test]
     public function formEngineDeleteIsRevertedWhenAuditWriteFails(): void
     {

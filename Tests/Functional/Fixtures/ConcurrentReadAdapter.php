@@ -75,9 +75,9 @@ final readonly class ConcurrentReadAdapter implements VaultAdapterInterface
         $this->inner->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier): void
+    public function delete(string $identifier, ?int $expectedRevision = null): void
     {
-        $this->inner->delete($identifier);
+        $this->inner->delete($identifier, $expectedRevision);
     }
 
     public function exists(string $identifier): bool

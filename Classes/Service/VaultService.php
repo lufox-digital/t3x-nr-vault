@@ -1129,8 +1129,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         $hashBefore = $secret->getValueChecksum();
 
-        // Delete
-        $this->adapter->delete($identifier);
+        // Delete the row that was read: a write since then refuses the delete.
+        $this->adapter->delete($identifier, $secret->getRevision());
 
         // The coordinated stock path rolls back its transaction on failure.
         // Legacy/custom constructions retain their compensating recovery.
@@ -1147,8 +1147,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $this->compensateAuditFailure(
                 $identifier,
                 function () use ($secret): void {
-                    // The delete advanced the revision once. If somebody
-                    // wrote since, the row refuses the restore.
+                    // The delete advanced the revision once, from the revision
+                    // that was read. If somebody wrote since, the row refuses
+                    // the restore.
                     $this->adapter->store($secret->withRevision($secret->getRevision() + 1));
                 },
                 $auditException,

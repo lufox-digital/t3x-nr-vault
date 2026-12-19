@@ -185,10 +185,18 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->registry->setHidden($uid, $hidden);
     }
 
-    public function delete(string $identifier): void
+    public function delete(string $identifier, ?int $expectedRevision = null): void
     {
         $row = $this->registry->retrieveIncludingDisabled($identifier);
         $this->assertNotBoundElsewhere($row);
+
+        // Before anything in AWS is touched. The row delete below compares the
+        // revision read here, so the check holds until the row is written.
+        if ($row instanceof Secret && $expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
 
         $previous = null;
         $kept     = false;
@@ -214,7 +222,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         }
 
         try {
-            $this->registry->delete($identifier);
+            $this->registry->delete($identifier, $expectedRevision);
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.
             if ($previous !== null) {

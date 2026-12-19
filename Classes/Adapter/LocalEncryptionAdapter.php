@@ -153,11 +153,11 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
      * it. Using the restricted lookup here would make the delete a silent
      * no-op for exactly the records an operator most likely wants gone.
      */
-    public function delete(string $identifier): void
+    public function delete(string $identifier, ?int $expectedRevision = null): void
     {
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
         if ($secret instanceof Secret) {
-            $this->secretRepository->delete($secret);
+            $this->secretRepository->delete($expectedRevision === null ? $secret : $secret->withRevision($expectedRevision));
         }
     }
 

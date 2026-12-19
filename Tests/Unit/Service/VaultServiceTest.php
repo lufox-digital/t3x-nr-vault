@@ -1206,7 +1206,7 @@ final class VaultServiceTest extends TestCase
     public function deleteRemovesSecretWithPermission(): void
     {
         $identifier = 'toDelete';
-        $secret     = $this->createSecretEntity($identifier);
+        $secret     = $this->createSecretEntity($identifier)->withRevision(7);
 
         $this->adapter
             ->expects(self::atLeastOnce())
@@ -1223,7 +1223,7 @@ final class VaultServiceTest extends TestCase
         $this->adapter
             ->expects(self::once())
             ->method('delete')
-            ->with($identifier);
+            ->with($identifier, 7);
 
         $this->auditLogService
             ->expects(self::once())

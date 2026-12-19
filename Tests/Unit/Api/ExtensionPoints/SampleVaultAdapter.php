@@ -74,7 +74,7 @@ final class SampleVaultAdapter implements VaultAdapterInterface
         }
     }
 
-    public function delete(string $identifier): void
+    public function delete(string $identifier, ?int $expectedRevision = null): void
     {
         unset($this->secrets[$identifier]);
     }

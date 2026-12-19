@@ -547,11 +547,22 @@ final class SecretRepositoryTest extends TestCase
             ->expects(self::once())
             ->method('executeStatement')
             ->with(
-                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = revision + 1 WHERE uid = ?',
-                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42),
-            );
+                'UPDATE tx_nrvault_secret SET deleted = ?, tstamp = ?, revision = revision + 1 WHERE uid = ? AND revision = ?',
+                self::callback(static fn (array $values): bool => $values[0] === 1 && $values[2] === 42 && $values[3] === 0),
+            )
+            ->willReturn(1);
 
         $this->subject->delete($secret);
+    }
+
+    #[Test]
+    public function deleteRefusesARowThatHasAnotherRevision(): void
+    {
+        $this->useStrictConnectionMock()->expects(self::once())->method('executeStatement')->willReturn(0);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->delete(new Secret(identifier: 'to-delete', uid: 42));
     }
 
     /**

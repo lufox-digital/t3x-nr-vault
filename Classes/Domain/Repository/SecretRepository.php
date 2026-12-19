@@ -322,8 +322,11 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         }
 
         // Soft delete. It advances the revision, so a write that read the
-        // secret before this delete is refused instead of undoing it.
-        $this->advance($uid, ['deleted' => 1]);
+        // secret before this delete is refused instead of undoing it, and a
+        // delete of a secret that changed since it was read is refused too.
+        if ($this->advance($uid, ['deleted' => 1], $secret->getRevision()) === 0) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
     }
 
     /**
@@ -649,7 +652,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      *
      * @param array<string, int|string|false> $columns column => value
      */
-    private function advance(int $uid, array $columns): void
+    private function advance(int $uid, array $columns, ?int $expectedRevision = null): int
     {
         $assignments = [];
         $values      = [];
@@ -660,10 +663,19 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             $types[]       = is_int($value) ? Connection::PARAM_INT : Connection::PARAM_STR;
         }
 
-        $this->getConnection()->executeStatement(
-            'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE uid = ?',
-            [...$values, time(), $uid],
-            [...$types, Connection::PARAM_INT, Connection::PARAM_INT],
+        $where = 'uid = ?';
+        $args  = [...$values, time(), $uid];
+        $kinds = [...$types, Connection::PARAM_INT, Connection::PARAM_INT];
+        if ($expectedRevision !== null) {
+            $where .= ' AND revision = ?';
+            $args[]  = $expectedRevision;
+            $kinds[] = Connection::PARAM_INT;
+        }
+
+        return (int) $this->getConnection()->executeStatement(
+            'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE ' . $where,
+            $args,
+            $kinds,
         );
     }
 

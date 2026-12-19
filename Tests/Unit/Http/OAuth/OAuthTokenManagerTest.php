@@ -14,6 +14,7 @@ use GuzzleHttp\Psr7\Response;
 use Netresearch\NrVault\Audit\AuditContextInterface;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Audit\HttpCallContext;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\OAuthException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Http\OAuth\OAuthConfig;
@@ -1167,6 +1168,51 @@ final class OAuthTokenManagerTest extends TestCase
         $token = $subject->getAccessToken($config);
 
         self::assertSame('new-access-token', $token);
+    }
+
+    #[Test]
+    public function aRotatedRefreshTokenIsStoredAgainWhenTheFirstStoreWasOvertaken(): void
+    {
+        $config = OAuthConfig::refreshToken(
+            tokenEndpoint: self::TOKEN_ENDPOINT,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+            refreshTokenSecret: self::REFRESH_TOKEN_SECRET,
+        );
+
+        $this->vaultService
+            ->method('retrieve')
+            ->willReturnCallback(fn (string $id): ?string => match ($id) {
+                self::CLIENT_ID_SECRET     => 'my-client-id',
+                self::CLIENT_SECRET_SECRET => 'my-client-secret',
+                self::REFRESH_TOKEN_SECRET => 'old-refresh-token',
+                default                    => null,
+            });
+
+        $stored = [];
+        $this->vaultService
+            ->expects(self::exactly(2))
+            ->method('store')
+            ->willReturnCallback(static function (string $identifier, string $value) use (&$stored): void {
+                $stored[] = $value;
+                if (count($stored) === 1) {
+                    throw ConcurrentModificationException::forIdentifier($identifier);
+                }
+            });
+
+        $this->httpClient
+            ->expects(self::once())
+            ->method('sendRequest')
+            ->willReturn($this->createSuccessfulTokenResponse([
+                'access_token'  => 'new-access-token',
+                'token_type'    => 'Bearer',
+                'expires_in'    => 3600,
+                'refresh_token' => 'new-refresh-token',
+            ]));
+        $this->logger->expects(self::never())->method('error');
+
+        self::assertSame('new-access-token', $this->subject->getAccessToken($config));
+        self::assertSame(['new-refresh-token', 'new-refresh-token'], $stored);
     }
 
     // =========================================================================
