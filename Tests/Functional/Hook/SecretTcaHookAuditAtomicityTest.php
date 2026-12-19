@@ -374,6 +374,32 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * An edit that only swaps one group for another can reach the hook after the
+     * write with an empty field array, because DataHandler drops a count column
+     * that did not change. The revision advanced before the write still has to
+     * advance again after it.
+     */
+    #[Test]
+    public function anEditWhoseFieldArrayIsEmptyAfterTheWriteStillAdvancesTheRevisionTwice(): void
+    {
+        $recordUid = $this->createRecord('revision_swap_' . bin2hex(random_bytes(4)), 'Group swap');
+        $before    = (int) $this->readColumn($recordUid, 'revision');
+
+        $hook = $this->get(SecretTcaHook::class);
+        self::assertInstanceOf(SecretTcaHook::class, $hook);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+
+        $fieldArray = ['allowed_groups' => '11'];
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::SECRET_TABLE, $recordUid, $dataHandler);
+        self::assertSame($before + 1, (int) $this->readColumn($recordUid, 'revision'));
+
+        $hook->processDatamap_afterDatabaseOperations('update', self::SECRET_TABLE, $recordUid, [], $dataHandler);
+
+        self::assertSame($before + 2, (int) $this->readColumn($recordUid, 'revision'));
+    }
+
+    /**
      * Set both ACL group tiers through the real DataHandler while the audit
      * log is still healthy, so the edit is accepted and persisted.
      */

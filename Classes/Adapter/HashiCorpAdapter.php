@@ -542,11 +542,14 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             // For the paths where this call destroyed the key (delete, valueless
             // store): the previous value goes back only if the key is absent.
             // A key that exists was written by somebody since, whatever made
-            // this call fail, and is left as it is. After a refused valueless
-            // store the absent key gets $previous, which is either the value
-            // the winner already wrote or one the winner's own later put
-            // overwrites, so no ConcurrentModificationException guard is
-            // needed. The undo of this call's own write does not use this.
+            // this call fail, and is left as it is. The undo of this call's own
+            // write does not use this.
+            //
+            // Known limit (#671): the revision check, the read and the destroy
+            // of a delete run without a row lock held over the remote call. A
+            // delete that races a store can therefore destroy the winner's new
+            // value and put the old one back here. Closing it needs a lock held
+            // during the remote call.
             if ($this->kv instanceof AtomicKvStoreInterface) {
                 try {
                     $this->kv->create($identifier, $payload);

@@ -258,6 +258,16 @@ final class SecretTcaHook
      */
     private array $revertedCreations = [];
 
+    /**
+     * UIDs whose revision processDatamap_preProcessFieldArray() advanced
+     * before the write. The advance after the write depends on this, not on the
+     * field array: DataHandler can drop an unchanged column (an edit that only
+     * swaps one group for another), and the hook then sees an empty array.
+     *
+     * @var array<int, true>
+     */
+    private array $advancedBeforeWrite = [];
+
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
         private readonly AuditLogServiceInterface $auditService,
@@ -318,6 +328,7 @@ final class SecretTcaHook
         // write stays.
         if ($fieldArray !== [] && is_numeric($id)) {
             $this->advanceRevision((int) $id);
+            $this->advancedBeforeWrite[(int) $id] = true;
         }
 
         // Refuse an identifier the vault cannot represent, before anything is
@@ -485,7 +496,10 @@ final class SecretTcaHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        if ($status === 'update' && $fieldArray !== []) {
+        $advancedBefore = isset($this->advancedBeforeWrite[$uid]);
+        unset($this->advancedBeforeWrite[$uid]);
+
+        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
             $this->advanceRevision($uid);
         }
 
