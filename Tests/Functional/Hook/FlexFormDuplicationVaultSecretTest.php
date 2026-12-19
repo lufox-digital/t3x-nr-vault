@@ -582,6 +582,48 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * A record without a parent cannot be pointed at another record's shared
+     * secret either: the change from no parent to a parent is refused.
+     */
+    #[Test]
+    public function aRecordWithoutAParentCannotBePointedAtOne(): void
+    {
+        $ownId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid = $this->createContentElement('own-' . bin2hex(random_bytes(8))));
+        $foreignUid   = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
+        $errorsBefore = $this->errorCount();
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Pointed', 'l18n_parent' => $foreignUid]]], []);
+        $dataHandler->process_datamap();
+
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        self::assertSame(0, (int) $connection->fetchOne('SELECT l18n_parent FROM tt_content WHERE uid = ?', [$uid]), 'The record stays without a parent');
+        self::assertSame($ownId, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid), 'The record keeps its own identifier');
+        self::assertSame('Pointed', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$uid]), 'The rest of the save is left to core');
+        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
+    }
+
+    /**
+     * The language of an existing record cannot be changed either: a default
+     * language record would become a translation.
+     */
+    #[Test]
+    public function theLanguageOfAnExistingRecordCannotBeChanged(): void
+    {
+        $uid          = $this->createContentElement('own-' . bin2hex(random_bytes(8)));
+        $errorsBefore = $this->errorCount();
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['header' => 'Relanguaged', 'sys_language_uid' => 1]]], []);
+        $dataHandler->process_datamap();
+
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        self::assertSame(0, (int) $connection->fetchOne('SELECT sys_language_uid FROM tt_content WHERE uid = ?', [$uid]), 'The language stays');
+        self::assertSame('Relanguaged', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$uid]), 'The rest of the save is left to core');
+        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
+    }
+
+    /**
      * In a workspace the identifier is compared with the XML of the record's
      * own version: an untouched save of the version's own secret passes, and
      * another record's identifier is refused.
