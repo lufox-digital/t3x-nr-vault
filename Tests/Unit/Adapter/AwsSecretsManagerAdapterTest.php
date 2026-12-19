@@ -1575,55 +1575,64 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
-        $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
-            foreach ($this->rows as $row) {
-                if ($row->getUid() === $uid) {
-                    return $row->getRevision();
-                }
-            }
-
-            return null;
-        });
+        $repository->method('findRevisionByUid')->willReturnCallback($this->revisionOfRow(...));
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );
         $repository->method('findAllWithFilters')->willReturnCallback(
             fn (): array => array_values($this->rows),
         );
-        $repository->method('save')->willReturnCallback(function (Secret $secret): Secret {
-            if ($this->failRowWrite) {
-                if ($this->concurrentWriterReplacesSecret !== null) {
-                    $this->awsWrite($secret->getIdentifier(), $this->concurrentWriterReplacesSecret);
-                }
-
-                if ($this->rowAppearsBeforeFailure) {
-                    $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
-                }
-
-                throw $this->failRowWriteAsConflict
-                    ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
-                    : new SimulatedFailureException('row write failed', 4778462882);
-            }
-
-            // An update advances the revision by one and returns it, as the contract says.
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret->withRevision($secret->getRevision() + 1);
-            $this->rows[$saved->getIdentifier()] = $saved;
-
-            return $saved;
-        });
-        $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
-            if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
-                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
-            }
-
-            if ($this->failRowDelete) {
-                throw new SimulatedFailureException('row delete failed', 4778462883);
-            }
-
-            unset($this->rows[$secret->getIdentifier()]);
-        });
+        $repository->method('save')->willReturnCallback($this->saveRow(...));
+        $repository->method('delete')->willReturnCallback($this->deleteRow(...));
 
         return $repository;
+    }
+
+    private function revisionOfRow(int $uid): ?int
+    {
+        foreach ($this->rows as $row) {
+            if ($row->getUid() === $uid) {
+                return $row->getRevision();
+            }
+        }
+
+        return null;
+    }
+
+    private function saveRow(Secret $secret): Secret
+    {
+        if ($this->failRowWrite) {
+            if ($this->concurrentWriterReplacesSecret !== null) {
+                $this->awsWrite($secret->getIdentifier(), $this->concurrentWriterReplacesSecret);
+            }
+
+            if ($this->rowAppearsBeforeFailure) {
+                $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
+            }
+
+            throw $this->failRowWriteAsConflict
+                ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
+                : new SimulatedFailureException('row write failed', 4778462882);
+        }
+
+        // An update advances the revision by one and returns it, as the contract says.
+        $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret->withRevision($secret->getRevision() + 1);
+        $this->rows[$saved->getIdentifier()] = $saved;
+
+        return $saved;
+    }
+
+    private function deleteRow(Secret $secret): void
+    {
+        if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if ($this->failRowDelete) {
+            throw new SimulatedFailureException('row delete failed', 4778462883);
+        }
+
+        unset($this->rows[$secret->getIdentifier()]);
     }
 
     private function versionedStore(bool $sdkInstalled): AwsSecretStoreInterface&AwsVersionedSecretStoreInterface

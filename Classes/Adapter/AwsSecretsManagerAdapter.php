@@ -233,41 +233,82 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         // Before anything in AWS is touched. The row delete below compares the
         // revision read here, so the check holds until the row is written.
-        // A missing row (the lookup skips soft-deleted rows) is the `already gone`
-        // case; a row at another revision is a stale read.
-        if ($expectedRevision !== null && !$row instanceof Secret) {
-            throw SecretNotFoundException::forIdentifier($identifier);
-        }
-
-        if ($expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
-            throw ConcurrentModificationException::forIdentifier($identifier);
-        }
-
-        $expectedRevision ??= $row instanceof Secret ? $row->getRevision() : null;
+        $expectedRevision = $this->assertRevisionRead($identifier, $row, $expectedRevision);
 
         $previous = null;
         $kept     = false;
         if ($row instanceof Secret && $row->getAdapter() === self::IDENTIFIER) {
             $this->assertOwnsLocation($row);
-
-            try {
-                $previous = $this->readOwned($identifier);
-            } catch (AwsSecretsManagerException $e) {
-                // nr-vault writes JSON objects only, so a value that is none was
-                // not written by this installation: it must not make the row
-                // undeletable, and it must not be destroyed either.
-                if ($e->getCode() !== 1794500008) {
-                    throw $e;
-                }
-
-                $kept = true;
-            }
-
-            if (!$kept) {
-                $this->store->destroy($identifier);
-            }
+            [$previous, $kept] = $this->destroyOwnedValue($identifier);
         }
 
+        $this->deleteRowRestoring($identifier, $expectedRevision, $previous);
+
+        if ($kept) {
+            $this->logger->warning(
+                'nr-vault: the AWS secret under this name is not an nr-vault secret, so it was kept; only the registry row was deleted.',
+                ['secret' => $identifier],
+            );
+        }
+    }
+
+    /**
+     * A missing row (the lookup skips soft-deleted rows) is the `already gone`
+     * case; a row at another revision is a stale read.
+     *
+     * @return int|null The revision the row delete compares: the expected one, or the row's own
+     *
+     * @throws SecretNotFoundException
+     * @throws ConcurrentModificationException
+     */
+    private function assertRevisionRead(string $identifier, ?Secret $row, ?int $expectedRevision): ?int
+    {
+        if ($expectedRevision === null) {
+            return $row instanceof Secret ? $row->getRevision() : null;
+        }
+
+        if (!$row instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        if ($row->getRevision() !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        return $expectedRevision;
+    }
+
+    /**
+     * @return array{0: array<string, mixed>|null, 1: bool} The previous document and whether the
+     *                                                      secret was kept because it is not one of ours
+     *
+     * @throws AwsSecretsManagerException
+     */
+    private function destroyOwnedValue(string $identifier): array
+    {
+        try {
+            $previous = $this->readOwned($identifier);
+        } catch (AwsSecretsManagerException $e) {
+            // nr-vault writes JSON objects only, so a value that is none was
+            // not written by this installation: it must not make the row
+            // undeletable, and it must not be destroyed either.
+            if ($e->getCode() !== 1794500008) {
+                throw $e;
+            }
+
+            return [null, true];
+        }
+
+        $this->store->destroy($identifier);
+
+        return [$previous, false];
+    }
+
+    /**
+     * @param array<string, mixed>|null $previous
+     */
+    private function deleteRowRestoring(string $identifier, ?int $expectedRevision, #[SensitiveParameter] ?array $previous): void
+    {
         try {
             if ($expectedRevision === null) {
                 $this->registry->delete($identifier);
@@ -281,13 +322,6 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             }
 
             throw $e;
-        }
-
-        if ($kept) {
-            $this->logger->warning(
-                'nr-vault: the AWS secret under this name is not an nr-vault secret, so it was kept; only the registry row was deleted.',
-                ['secret' => $identifier],
-            );
         }
     }
 

@@ -46,6 +46,10 @@ use function is_scalar;
 #[CoversClass(SecretTcaHook::class)]
 final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestCase
 {
+    private const READ_GROUPS = '10,11';
+
+    private const ORIGINAL_DESCRIPTION = 'Original description';
+
     private const SECRET_TABLE = 'tx_nrvault_secret';
 
     private const AUDIT_TABLE = 'tx_nrvault_audit_log';
@@ -122,7 +126,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     public function metadataChangeIsRevertedWhenAuditWriteFails(): void
     {
         $identifier = 'atomic_meta_' . bin2hex(random_bytes(4));
-        $recordUid  = $this->createRecord($identifier, 'Original description');
+        $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
 
         $this->withBrokenAuditWrites(
             function () use ($recordUid): void {
@@ -137,7 +141,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
 
                 // The mutation must not survive its failed audit entry.
                 self::assertSame(
-                    'Original description',
+                    self::ORIGINAL_DESCRIPTION,
                     $this->readColumn($recordUid, 'description'),
                     'The metadata change must be reverted when its audit write fails.',
                 );
@@ -161,7 +165,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     public function aRevertedFormEditAdvancesTheRevisionAgain(): void
     {
         $identifier = 'atomic_rev_' . bin2hex(random_bytes(4));
-        $recordUid  = $this->createRecord($identifier, 'Original description');
+        $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
         $before     = (int) $this->readColumn($recordUid, 'revision');
 
         $this->withBrokenAuditWrites(
@@ -170,7 +174,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
                 $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description']]], []);
                 $updateHandler->process_datamap();
 
-                self::assertSame('Original description', $this->readColumn($recordUid, 'description'));
+                self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
                 // before the write, after the write, after the rollback
                 self::assertSame($before + 3, (int) $this->readColumn($recordUid, 'revision'));
             },
@@ -182,7 +186,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     {
         $identifier = 'atomic_rev_acl_' . bin2hex(random_bytes(4));
         $recordUid  = $this->createRecord($identifier, 'ACL revision');
-        $this->updateAclGroups($recordUid, '10,11', '20');
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
         $before = (int) $this->readColumn($recordUid, 'revision');
 
         $this->withBrokenAuditWrites(
@@ -248,7 +252,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         // runs, and therefore the one the snapshot/restore has to cope with.
         // (A create-path seed is covered by
         // SecretTcaHookCreateAclPreservationTest.)
-        $this->updateAclGroups($recordUid, '10,11', '20');
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
 
         // Precondition: DataHandler really wrote the seeded relations, and
         // the count columns agree with them.
@@ -338,7 +342,7 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
                                 // No secret_input: the hook itself audits this
                                 // creation, so its failure triggers the hook's own
                                 // compensating delete.
-                                'allowed_groups' => '10,11',
+                                'allowed_groups' => self::READ_GROUPS,
                                 'write_groups'   => '20',
                             ],
                         ],

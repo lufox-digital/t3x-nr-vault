@@ -45,6 +45,8 @@ use PHPUnit\Framework\MockObject\MockObject;
 #[AllowMockObjectsWithoutExpectations]
 final class VaultServiceTest extends TestCase
 {
+    private const DELETE_REASON = 'Test deletion';
+
     private const TEST_DESCRIPTION = 'Test description';
 
     private const AUDIT_WRITE_ERROR = 'audit down';
@@ -1231,7 +1233,7 @@ final class VaultServiceTest extends TestCase
             ->expects(self::once())
             ->method('log');
 
-        $this->subject->delete($identifier, 'Test deletion');
+        $this->subject->delete($identifier, self::DELETE_REASON);
     }
 
     /**
@@ -1270,7 +1272,7 @@ final class VaultServiceTest extends TestCase
 
         $this->expectException(AuditWriteException::class);
 
-        $subject->delete('legacy', 'Test deletion');
+        $subject->delete('legacy', self::DELETE_REASON);
     }
 
     /**
@@ -1373,7 +1375,7 @@ final class VaultServiceTest extends TestCase
             $this->httpClientFactory,
         );
 
-        $subject->delete('toDelete', 'Test deletion');
+        $subject->delete('toDelete', self::DELETE_REASON);
     }
 
     #[Test]
@@ -1398,7 +1400,7 @@ final class VaultServiceTest extends TestCase
 
         $this->expectException(SecretNotFoundException::class);
 
-        $subject->delete('toDelete', 'Test deletion');
+        $subject->delete('toDelete', self::DELETE_REASON);
     }
 
     #[Test]

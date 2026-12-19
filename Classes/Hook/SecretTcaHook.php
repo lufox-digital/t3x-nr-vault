@@ -477,7 +477,7 @@ final class SecretTcaHook
         string $status,
         string $table,
         string|int $id,
-        array &$fieldArray,
+        array &$fieldArray, // NOSONAR: part of the fixed DataHandler hook signature, unused here
         DataHandler $dataHandler,
     ): void {
         if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {

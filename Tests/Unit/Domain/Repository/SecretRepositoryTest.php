@@ -47,6 +47,8 @@ use function sprintf;
 #[CoversClass(SecretRepository::class)]
 final class SecretRepositoryTest extends TestCase
 {
+    private const FOR_UPDATE_SUFFIX = ' FOR UPDATE';
+
     private const EXPR_EQ = 'field = ?';
 
     private const EXPR_IN = 'field IN (?)';
@@ -1313,9 +1315,9 @@ final class SecretRepositoryTest extends TestCase
         $plain = 'SELECT revision FROM tx_nrvault_secret WHERE uid = ?';
 
         return [
-            'MariaDB'    => [new MariaDBPlatform(), $plain . ' FOR UPDATE'],
-            'MySQL'      => [new MySQLPlatform(), $plain . ' FOR UPDATE'],
-            'PostgreSQL' => [new PostgreSQLPlatform(), $plain . ' FOR UPDATE'],
+            'MariaDB'    => [new MariaDBPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
+            'MySQL'      => [new MySQLPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
+            'PostgreSQL' => [new PostgreSQLPlatform(), $plain . self::FOR_UPDATE_SUFFIX],
             'SQLite'     => [new SQLitePlatform(), $plain],
         ];
     }

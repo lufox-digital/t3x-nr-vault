@@ -104,35 +104,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // value written since, so the restore is complete; the previous object
         // is put back if the row write fails.
         if (($secret->getEncryptedValue() ?? '') === '') {
-            $boundToVault = $secret->getAdapter() === self::IDENTIFIER
-                || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
-            $previous = null;
-            if ($boundToVault) {
-                $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
-                // Before the journal is taken and the key is destroyed.
-                $this->assertRowNotOvertaken($secret);
-                // This is also the compensation of a failed audit write on the
-                // FormEngine completion path. A store recorded in this request is
-                // taken back exactly: a key it created is destroyed, one it took
-                // over is put back.
-                $entry = $this->journal->take(self::IDENTIFIER, $identifier);
-                if ($entry !== null) {
-                    $this->undoVaultWrite($identifier, $entry['previous'], is_int($entry['version']) ? $entry['version'] : null, true);
-                } else {
-                    $previous = $this->readOwned($identifier);
-                    $this->kv->destroy($identifier);
-                }
-            }
-
-            try {
-                return $this->registry->store($secret, $persistGroupRelations);
-            } catch (Throwable $e) {
-                if ($previous !== null) {
-                    $this->restore($identifier, $previous);
-                }
-
-                throw $e;
-            }
+            return $this->storeWithoutValue($secret, $existing, $persistGroupRelations);
         }
 
         if (!$this->belongsInVault($existing)) {
@@ -154,32 +126,10 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
 
         $row        = $secret->withExternalStorage(self::IDENTIFIER, $this->kv->reference($identifier));
         $connection = $this->registry->standaloneWriteConnection();
-        if ($connection instanceof Connection) {
-            return $this->updateThenPublish($connection, $row, $secret, $persistGroupRelations, $payload, $bound, $read);
-        }
 
-        // Custom repositories, split connections and caller-owned transactions
-        // have no commit boundary this adapter controls: Vault is written first
-        // and taken back if the row write fails, which includes a row write
-        // that was overtaken (#576).
-        $this->assertRowNotOvertaken($secret);
-        if ($bound) {
-            $previous = $read;
-            $version  = $this->put($identifier, $payload);
-        } else {
-            [$previous, $version] = $this->claimPath($identifier, $payload);
-        }
-
-        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
-
-        try {
-            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
-        } catch (Throwable $e) {
-            $this->journal->forget(self::IDENTIFIER, $identifier);
-            $this->undoVaultWrite($identifier, $previous, $version);
-
-            throw $e;
-        }
+        return $connection instanceof Connection
+            ? $this->updateThenPublish($connection, $row, $secret, $persistGroupRelations, $payload, $bound, $read)
+            : $this->storeVaultFirst($row, $secret, $persistGroupRelations, $payload, $bound, $read);
     }
 
     /**
@@ -314,6 +264,80 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
     public function incrementReadCount(int $uid): void
     {
         $this->registry->incrementReadCount($uid);
+    }
+
+    private function storeWithoutValue(Secret $secret, ?Secret $existing, bool $persistGroupRelations): Secret
+    {
+        $identifier   = $secret->getIdentifier();
+        $boundToVault = $secret->getAdapter() === self::IDENTIFIER
+            || ($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER);
+        $previous = null;
+        if ($boundToVault) {
+            $this->assertOwnsLocation($existing instanceof Secret && $existing->getAdapter() === self::IDENTIFIER ? $existing : $secret);
+            // Before the journal is taken and the key is destroyed.
+            $this->assertRowNotOvertaken($secret);
+            // This is also the compensation of a failed audit write on the
+            // FormEngine completion path. A store recorded in this request is
+            // taken back exactly: a key it created is destroyed, one it took
+            // over is put back.
+            $entry = $this->journal->take(self::IDENTIFIER, $identifier);
+            if ($entry !== null) {
+                $this->undoVaultWrite($identifier, $entry['previous'], is_int($entry['version']) ? $entry['version'] : null, true);
+            } else {
+                $previous = $this->readOwned($identifier);
+                $this->kv->destroy($identifier);
+            }
+        }
+
+        try {
+            return $this->registry->store($secret, $persistGroupRelations);
+        } catch (Throwable $e) {
+            if ($previous !== null) {
+                $this->restore($identifier, $previous);
+            }
+
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed>      $payload
+     * @param array<string, mixed>|null $read    The earlier write of a row that is bound to Vault
+     */
+    private function storeVaultFirst(
+        Secret $row,
+        Secret $secret,
+        bool $persistGroupRelations,
+        #[SensitiveParameter]
+        array $payload,
+        bool $bound,
+        #[SensitiveParameter]
+        ?array $read,
+    ): Secret {
+        $identifier = $secret->getIdentifier();
+
+        // Custom repositories, split connections and caller-owned transactions
+        // have no commit boundary this adapter controls: Vault is written first
+        // and taken back if the row write fails, which includes a row write
+        // that was overtaken (#576).
+        $this->assertRowNotOvertaken($secret);
+        if ($bound) {
+            $previous = $read;
+            $version  = $this->put($identifier, $payload);
+        } else {
+            [$previous, $version] = $this->claimPath($identifier, $payload);
+        }
+
+        $this->journal->remember(self::IDENTIFIER, $identifier, $previous, $version);
+
+        try {
+            return $this->registry->store($row, $persistGroupRelations)->withEnvelope(...ExternalEnvelopeCodec::envelopeOf($secret));
+        } catch (Throwable $e) {
+            $this->journal->forget(self::IDENTIFIER, $identifier);
+            $this->undoVaultWrite($identifier, $previous, $version);
+
+            throw $e;
+        }
     }
 
     private function removeAtRevision(string $identifier, ?int $expectedRevision): void

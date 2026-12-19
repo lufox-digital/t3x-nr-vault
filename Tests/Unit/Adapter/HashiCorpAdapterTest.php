@@ -41,6 +41,8 @@ use Stringable;
 #[AllowMockObjectsWithoutExpectations]
 final class HashiCorpAdapterTest extends TestCase
 {
+    private const REFUSED_STORE_MESSAGE = 'A refused valueless store must propagate.';
+
     private const BINARY_VALUE = "cipher\x00\xff\x10text";
 
     private const ROW_FAILURE_MUST_PROPAGATE = 'The row failure must propagate.';
@@ -384,7 +386,7 @@ final class HashiCorpAdapterTest extends TestCase
 
         try {
             $adapter->store(new Secret(identifier: 'api_key', uid: 1));
-            self::fail('A refused valueless store must propagate.');
+            self::fail(self::REFUSED_STORE_MESSAGE);
         } catch (ConcurrentModificationException) {
             // Expected.
         }
@@ -425,7 +427,7 @@ final class HashiCorpAdapterTest extends TestCase
 
         try {
             $adapter->store(new Secret(identifier: 'api_key', uid: 1));
-            self::fail('A refused valueless store must propagate.');
+            self::fail(self::REFUSED_STORE_MESSAGE);
         } catch (ConcurrentModificationException) {
             // Expected.
         }
@@ -1216,7 +1218,7 @@ final class HashiCorpAdapterTest extends TestCase
 
         try {
             $adapter->store(new Secret(identifier: 'api_key', uid: 1));
-            self::fail('A refused valueless store must propagate.');
+            self::fail(self::REFUSED_STORE_MESSAGE);
         } catch (ConcurrentModificationException) {
             // Expected.
         }
@@ -1337,6 +1339,7 @@ final class HashiCorpAdapterTest extends TestCase
             self::fail('Foreign data' . self::REFUSAL_EXPECTED_SUFFIX);
         } catch (HashiCorpException) {
             self::assertSame([], $this->rows);
+            /** @phpstan-ignore staticMethod.alreadyNarrowedType (the property is narrowed by the assignment above, the adapter call may have changed it) */
             self::assertSame(['theirs' => 'value'], $this->vault['api_key']);
         }
     }
@@ -1533,82 +1536,92 @@ final class HashiCorpAdapterTest extends TestCase
         $repository->method('findByIdentifier')->willReturnCallback(
             fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
         );
-        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(
-            function (string $identifier): ?Secret {
-                if ($this->rowReadsFail) {
-                    throw new SimulatedFailureException('row read failed', 4778462884);
-                }
-
-                return $this->rows[$identifier] ?? null;
-            },
-        );
+        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback($this->readRowIncludingDisabled(...));
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
-        $repository->method('findRevisionByUid')->willReturnCallback(function (int $uid): ?int {
-            foreach ($this->rows as $row) {
-                if ($row->getUid() === $uid) {
-                    return $row->getRevision();
-                }
-            }
-
-            return null;
-        });
+        $repository->method('findRevisionByUid')->willReturnCallback($this->revisionOfRow(...));
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );
         $repository->method('findAllWithFilters')->willReturnCallback(
             fn (): array => array_values($this->rows),
         );
-        $repository->method('save')->willReturnCallback(function (Secret $secret): Secret {
-            if ($this->failRowWrite) {
-                if ($this->concurrentWriterReplacesKey !== null) {
-                    $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
-                }
-
-                if ($this->rowAppearsBeforeFailure) {
-                    $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
-                }
-
-                throw $this->failRowWriteAsConflict
-                    ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
-                    : new SimulatedFailureException('row write failed', 4778462882);
-            }
-
-            $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
-            $this->rows[$saved->getIdentifier()] = $saved;
-
-            return $saved;
-        });
-        $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
-            if ($this->databaseDownDuringDelete) {
-                $this->rowReadsFail = true;
-
-                throw new SimulatedFailureException('row delete failed', 4778462885);
-            }
-
-            if ($this->rowDeletedByAnotherProcess) {
-                unset($this->rows[$secret->getIdentifier()]);
-
-                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
-            }
-
-            if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
-                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
-            }
-
-            if ($this->failRowDelete) {
-                if ($this->concurrentWriterReplacesKey !== null) {
-                    $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
-                }
-
-                throw new SimulatedFailureException('row delete failed', 4778462883);
-            }
-
-            unset($this->rows[$secret->getIdentifier()]);
-        });
+        $repository->method('save')->willReturnCallback($this->saveRow(...));
+        $repository->method('delete')->willReturnCallback($this->deleteRow(...));
 
         return $repository;
+    }
+
+    private function readRowIncludingDisabled(string $identifier): ?Secret
+    {
+        if ($this->rowReadsFail) {
+            throw new SimulatedFailureException('row read failed', 4778462884);
+        }
+
+        return $this->rows[$identifier] ?? null;
+    }
+
+    private function revisionOfRow(int $uid): ?int
+    {
+        foreach ($this->rows as $row) {
+            if ($row->getUid() === $uid) {
+                return $row->getRevision();
+            }
+        }
+
+        return null;
+    }
+
+    private function saveRow(Secret $secret): Secret
+    {
+        if ($this->failRowWrite) {
+            if ($this->concurrentWriterReplacesKey !== null) {
+                $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
+            }
+
+            if ($this->rowAppearsBeforeFailure) {
+                $this->rows[$secret->getIdentifier()] = $secret->withUid(99);
+            }
+
+            throw $this->failRowWriteAsConflict
+                ? ConcurrentModificationException::forIdentifier($secret->getIdentifier())
+                : new SimulatedFailureException('row write failed', 4778462882);
+        }
+
+        $saved                               = $secret->getUid() === null ? $secret->withUid(count($this->rows) + 1) : $secret;
+        $this->rows[$saved->getIdentifier()] = $saved;
+
+        return $saved;
+    }
+
+    private function deleteRow(Secret $secret): void
+    {
+        if ($this->databaseDownDuringDelete) {
+            $this->rowReadsFail = true;
+
+            throw new SimulatedFailureException('row delete failed', 4778462885);
+        }
+
+        if ($this->rowDeletedByAnotherProcess) {
+            unset($this->rows[$secret->getIdentifier()]);
+
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+
+        if ($this->failRowDelete) {
+            if ($this->concurrentWriterReplacesKey !== null) {
+                $this->vaultWrite($secret->getIdentifier(), $this->concurrentWriterReplacesKey);
+            }
+
+            throw new SimulatedFailureException('row delete failed', 4778462883);
+        }
+
+        unset($this->rows[$secret->getIdentifier()]);
     }
 
     private function kvStore(bool $atomic): KvStoreInterface
