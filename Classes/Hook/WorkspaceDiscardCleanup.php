@@ -247,12 +247,35 @@ final class WorkspaceDiscardCleanup
             foreach ($this->vaultFieldResolver->getVaultFieldsForTable($childTable) as $fieldName) {
                 $identifier = $child[$fieldName] ?? '';
                 if (is_string($identifier) && $identifier !== ''
-                    && !$this->translationSharedSecretResolver->isValueReferencedElsewhere($childTable, $fieldName, $identifier, (int) $childUid, $reached[$childTable] ?? [])
+                    && !$this->translationSharedSecretResolver->isValueHeldByAnyRow($childTable, $fieldName, $identifier, $reached[$childTable] ?? [])
                 ) {
                     yield $fieldName => $identifier;
                 }
             }
         }
+    }
+
+    /**
+     * Whether a table has an inline relation, followed as a discard of its
+     * workspace version follows it, that leads to a table with vault fields.
+     * A table without one needs no look at its children.
+     *
+     * @param array<string, true> $seen
+     */
+    public function hasVaultInlineChildren(string $table, array $seen = []): bool
+    {
+        if (isset($seen[$table])) {
+            return false;
+        }
+
+        $seen[$table] = true;
+        foreach ($this->workspaceVersionLookup->cascadingInlineRelations($table) as $relation) {
+            if ($this->vaultFieldResolver->getVaultFieldsForTable($relation['table']) !== [] || $this->hasVaultInlineChildren($relation['table'], $seen)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -196,8 +196,7 @@ final readonly class WorkspaceVersionLookup
      * through its inline relations: the rows of the workspace among the
      * children that `foreign_field` points to the version's live record (or
      * the version itself), and theirs in turn. `foreign_table_field` and
-     * `foreign_match_fields` are not applied, so a row of another parent in
-     * the same field is named too. A relation with
+     * `foreign_match_fields` are applied. A relation with
      * `behaviour.enableCascadingDelete` off is not followed.
      *
      * Only the relations of the table's own TCA columns are read. Inline
@@ -211,6 +210,48 @@ final readonly class WorkspaceVersionLookup
     public function discardedInlineChildren(string $table, array $version, int $workspace): iterable
     {
         yield from $this->walkInlineChildren($table, $version, $workspace, []);
+    }
+
+    /**
+     * The inline relations of the table's own TCA columns that a discard of
+     * its workspace version follows: a `foreign_field` relation to a
+     * workspace-aware table whose `behaviour.enableCascadingDelete` is not
+     * switched off, with its `foreign_table_field` and
+     * `foreign_match_fields`.
+     *
+     * @return list<array{table: string, field: string, tableField: string, match: array<string, string>}>
+     */
+    public function cascadingInlineRelations(string $table): array
+    {
+        /** @var array<string, array{columns?: array<string, array{config?: array<string, mixed>}>}> $tca */
+        $tca       = $GLOBALS['TCA'] ?? [];
+        $relations = [];
+        foreach ($tca[$table]['columns'] ?? [] as $column) {
+            $config       = $column['config'] ?? [];
+            $foreignTable = $config['foreign_table'] ?? '';
+            $foreignField = $config['foreign_field'] ?? '';
+            $behaviour    = $config['behaviour'] ?? [];
+            if (($config['type'] ?? '') !== 'inline'
+                || !is_string($foreignTable) || !is_string($foreignField) || $foreignField === ''
+                || !$this->isWorkspaceAware($foreignTable)
+                || (is_array($behaviour) && isset($behaviour['enableCascadingDelete']) && (bool) $behaviour['enableCascadingDelete'] === false)
+            ) {
+                continue;
+            }
+
+            $tableField = $config['foreign_table_field'] ?? '';
+            $matchRaw   = $config['foreign_match_fields'] ?? [];
+            $match      = [];
+            foreach (is_array($matchRaw) ? $matchRaw : [] as $matchField => $matchValue) {
+                if (is_string($matchField) && (is_string($matchValue) || is_numeric($matchValue))) {
+                    $match[$matchField] = (string) $matchValue;
+                }
+            }
+
+            $relations[] = ['table' => $foreignTable, 'field' => $foreignField, 'tableField' => is_string($tableField) ? $tableField : '', 'match' => $match];
+        }
+
+        return $relations;
     }
 
     /**
@@ -229,27 +270,22 @@ final readonly class WorkspaceVersionLookup
         $seen[$table . ':' . $uid] = true;
         $liveUid                   = is_numeric($version['t3ver_oid'] ?? null) && (int) $version['t3ver_oid'] > 0 ? (int) $version['t3ver_oid'] : (int) $uid;
 
-        /** @var array<string, array{columns?: array<string, array{config?: array<string, mixed>}>}> $tca */
-        $tca = $GLOBALS['TCA'] ?? [];
-        foreach ($tca[$table]['columns'] ?? [] as $column) {
-            $config       = $column['config'] ?? [];
-            $foreignTable = $config['foreign_table'] ?? '';
-            $foreignField = $config['foreign_field'] ?? '';
-            $behaviour    = $config['behaviour'] ?? [];
-            if (($config['type'] ?? '') !== 'inline'
-                || !is_string($foreignTable) || !is_string($foreignField) || $foreignField === ''
-                || !$this->isWorkspaceAware($foreignTable)
-                || (is_array($behaviour) && isset($behaviour['enableCascadingDelete']) && (bool) $behaviour['enableCascadingDelete'] === false)
-            ) {
-                continue;
-            }
-
+        foreach ($this->cascadingInlineRelations($table) as $relation) {
+            $foreignTable = $relation['table'];
+            $foreignField = $relation['field'];
             $queryBuilder = $this->connectionPool->getQueryBuilderForTable($foreignTable);
             $queryBuilder->getRestrictions()->removeAll();
             $queryBuilder
                 ->select('*')
                 ->from($foreignTable)
                 ->where($queryBuilder->expr()->in($foreignField, $queryBuilder->createNamedParameter([$liveUid, (int) $uid], Connection::PARAM_INT_ARRAY)));
+            if ($relation['tableField'] !== '') {
+                $queryBuilder->andWhere($queryBuilder->expr()->eq($relation['tableField'], $queryBuilder->createNamedParameter($table)));
+            }
+
+            foreach ($relation['match'] as $matchField => $matchValue) {
+                $queryBuilder->andWhere($queryBuilder->expr()->eq($matchField, $queryBuilder->createNamedParameter($matchValue)));
+            }
 
             foreach ($queryBuilder->orderBy('uid')->executeQuery()->fetchAllAssociative() as $child) {
                 $childWorkspace = $child['t3ver_wsid'] ?? 0;

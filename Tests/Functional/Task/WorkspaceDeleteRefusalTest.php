@@ -9,14 +9,20 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Task;
 
+use Closure;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
+use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
+use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
@@ -40,6 +46,8 @@ final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
     private const CHILD_TABLE = 'tx_nrvaulttest_versionedchild';
 
     private const PLAIN_TABLE = 'tx_nrvaulttest_versionedplain';
+
+    private const MISSING_TABLE = 'tx_nrvaulttest_missing';
 
     private const WORKSPACE = 1;
 
@@ -376,6 +384,193 @@ final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
         $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
         self::assertSame(0, $connection->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be discarded');
         self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'Core keeps the child');
+    }
+
+    /**
+     * A lookup of the children that fails must not escape the hook: the
+     * delete is cancelled, as for a refused secret.
+     */
+    #[Test]
+    public function aFailingChildLookupKeepsTheWorkspaceOnlyRecord(): void
+    {
+        $this->grantDeleteOperation();
+        $uid = $this->seedPlainWorkspaceOnlyRecord();
+        $this->seedChild($uid, $this->seedSecret(owner: 2), self::WORKSPACE, 0, 1);
+
+        // A workspace-aware child table with a vault field that does not exist in the database.
+        $this->withTca(
+            $this->childrenRelationTo(self::MISSING_TABLE, [], true),
+            fn () => $this->deleteInWorkspace($uid, self::PLAIN_TABLE),
+        );
+
+        self::assertSame(1, $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE)->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be kept');
+    }
+
+    /**
+     * A table whose inline children have no vault field is not looked up at
+     * all: the children table here does not exist in the database, and the
+     * delete still goes through.
+     */
+    #[Test]
+    public function aTableWhoseInlineChildrenHaveNoVaultFieldIsNotLookedUp(): void
+    {
+        $this->grantDeleteOperation();
+        $uid = $this->seedPlainWorkspaceOnlyRecord();
+
+        $this->withTca(
+            $this->childrenRelationTo(self::MISSING_TABLE, [], false),
+            fn () => $this->deleteInWorkspace($uid, self::PLAIN_TABLE),
+        );
+
+        self::assertSame(0, $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE)->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be discarded');
+    }
+
+    /**
+     * Only a table with an inline relation that leads to vault fields has
+     * children to look up.
+     */
+    #[Test]
+    public function onlyATableWithInlineChildrenThatHoldSecretsHasChildrenToLookUp(): void
+    {
+        $cleanup = $this->workspaceDiscardCleanup();
+
+        self::assertTrue($cleanup->hasVaultInlineChildren(self::PLAIN_TABLE), 'Its children have a vault field');
+        self::assertFalse($cleanup->hasVaultInlineChildren('tx_nrvaulttest_versionedl10n'), 'It has no inline relation');
+    }
+
+    /**
+     * Core reads the record of a delete with the deleted restriction only: a
+     * hidden parent is discarded with its children, so their secrets are
+     * checked as well.
+     */
+    #[Test]
+    public function aHiddenWorkspaceOnlyParentStillRefusesAChildSecret(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedPlainWorkspaceOnlyRecord();
+        $childUid    = $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $connection  = $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE);
+        $connection->update(self::PLAIN_TABLE, ['hidden' => 1], ['uid' => $uid]);
+
+        $this->deleteInWorkspace($uid, self::PLAIN_TABLE);
+
+        $queryBuilder = $connection->createQueryBuilder();
+        $queryBuilder->getRestrictions()->removeAll();
+        self::assertSame(1, (int) $queryBuilder->count('uid')->from(self::PLAIN_TABLE)->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)))->executeQuery()->fetchOne(), 'The record must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $childUid]), 'The child must be kept');
+    }
+
+    /**
+     * A row of the same field that the relation does not name, by its
+     * `foreign_table_field` or its `foreign_match_fields`, is not a child of
+     * the discarded record and does not stop the discard.
+     *
+     * @param array<string, mixed> $relation
+     */
+    #[Test]
+    #[DataProvider('relationsNamingNoChild')]
+    public function aRowTheRelationDoesNotNameDoesNotStopTheDiscard(array $relation): void
+    {
+        $this->grantDeleteOperation();
+        $uid = $this->seedPlainWorkspaceOnlyRecord();
+        $this->seedChild($uid, $this->seedSecret(owner: 2), self::WORKSPACE, 0, 1);
+
+        $this->withTca(
+            $this->childrenRelationTo(self::CHILD_TABLE, $relation, true),
+            fn () => $this->deleteInWorkspace($uid, self::PLAIN_TABLE),
+        );
+
+        self::assertSame(0, $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE)->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be discarded');
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function relationsNamingNoChild(): iterable
+    {
+        yield 'another parent table' => [['foreign_table_field' => 'title']];
+        yield 'another match field value' => [['foreign_match_fields' => ['title' => 'Another title']]];
+    }
+
+    /**
+     * A soft-deleted row that holds the secret counts as a holder, as it does
+     * when the discard settles: the secret is not named, so it is not refused.
+     */
+    #[Test]
+    public function aSecretASoftDeletedRowHoldsIsNotRefused(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedPlainWorkspaceOnlyRecord();
+        $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $recycled = $this->seedChild(0, $childSecret, 0, 0, 0);
+        $this->getConnectionPool()->getConnectionForTable(self::CHILD_TABLE)->update(self::CHILD_TABLE, ['deleted' => 1], ['uid' => $recycled]);
+
+        $this->deleteInWorkspace($uid, self::PLAIN_TABLE);
+
+        self::assertSame(0, $this->getConnectionPool()->getConnectionForTable(self::PLAIN_TABLE)->count('*', self::PLAIN_TABLE, ['uid' => $uid]), 'The record must be discarded');
+    }
+
+    /**
+     * The TCA with the `children` relation of the plain table pointing at
+     * $foreignTable. The table the tests call MISSING_TABLE is not in the
+     * database; it leads to the child table with the vault field, or to
+     * nothing.
+     *
+     * @param array<string, mixed> $relation extra relation settings
+     *
+     * @return Closure(array<array-key, mixed>): array<array-key, mixed>
+     */
+    private function childrenRelationTo(string $foreignTable, array $relation, bool $leadsToVaultField): Closure
+    {
+        return static function (array $tca) use ($foreignTable, $relation, $leadsToVaultField): array {
+            if ($foreignTable === self::MISSING_TABLE) {
+                $columns = ['title' => ['config' => ['type' => 'input']]];
+                if ($leadsToVaultField) {
+                    $columns['subchildren'] = ['config' => ['type' => 'inline', 'foreign_table' => self::CHILD_TABLE, 'foreign_field' => 'subparent']];
+                }
+
+                $tca[self::MISSING_TABLE] = [
+                    'ctrl'    => ['title' => 'Missing', 'label' => 'title', 'delete' => 'deleted', 'versioningWS' => true, 'rootLevel' => -1],
+                    'columns' => $columns,
+                    'types'   => ['0' => ['showitem' => 'title']],
+                ];
+            }
+
+            return array_replace_recursive($tca, [self::PLAIN_TABLE => ['columns' => ['children' => ['config' => ['foreign_table' => $foreignTable] + $relation]]]]);
+        };
+    }
+
+    /**
+     * Runs $run with the TCA $mutate returns, and restores the TCA afterwards.
+     *
+     * @param Closure(array<array-key, mixed>): array<array-key, mixed> $mutate
+     * @param Closure(): mixed                                          $run
+     */
+    private function withTca(Closure $mutate, Closure $run): void
+    {
+        $saved = $GLOBALS['TCA'] ?? [];
+        $tca   = is_array($saved) ? $saved : [];
+
+        $GLOBALS['TCA'] = $mutate($tca);
+
+        try {
+            $run();
+        } finally {
+            $GLOBALS['TCA'] = $saved;
+        }
+    }
+
+    private function workspaceDiscardCleanup(): WorkspaceDiscardCleanup
+    {
+        return new WorkspaceDiscardCleanup(
+            $this->get(VaultServiceInterface::class),
+            $this->get(TranslationSharedSecretResolver::class),
+            $this->get(WorkspaceVersionLookup::class),
+            $this->get(VaultFailureReporter::class),
+            $this->get(VaultFieldResolver::class),
+        );
     }
 
     private function seedPlainWorkspaceOnlyRecord(): int

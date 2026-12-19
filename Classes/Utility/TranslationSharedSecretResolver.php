@@ -111,26 +111,16 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
-     * Whether a live record other than $uid, and other than `$alsoExcluding`,
-     * holds this identifier as the whole value of $column — the shape a TCA
-     * vault field stores it in.
-     *
-     * @param list<int> $alsoExcluding further uids of the table that do not count, such as the rows the same discard removes
+     * Whether a live record other than $uid holds this identifier as the whole
+     * value of $column — the shape a TCA vault field stores it in.
      */
     public function isValueReferencedElsewhere(
         string $table,
         string $column,
         string $identifier,
         int $uid,
-        array $alsoExcluding = [],
     ): bool {
         $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
-        if ($alsoExcluding !== []) {
-            $queryBuilder->andWhere(
-                $queryBuilder->expr()->notIn('uid', $queryBuilder->createNamedParameter($alsoExcluding, Connection::PARAM_INT_ARRAY)),
-            );
-        }
-
         $queryBuilder->andWhere(
             $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
         );
@@ -150,8 +140,10 @@ final readonly class TranslationSharedSecretResolver
      * its secret through RecordDeleteCleanup once core has deleted it, unless
      * another row that is not soft-deleted, such as one of its versions, held
      * it when the delete started.
+     *
+     * @param list<int> $excluding uids of the table that do not count, such as the rows the same discard removes
      */
-    public function isValueHeldByAnyRow(string $table, string $column, string $identifier): bool
+    public function isValueHeldByAnyRow(string $table, string $column, string $identifier, array $excluding = []): bool
     {
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
@@ -159,6 +151,11 @@ final readonly class TranslationSharedSecretResolver
             ->count('uid')
             ->from($table)
             ->where($queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)));
+        if ($excluding !== []) {
+            $queryBuilder->andWhere(
+                $queryBuilder->expr()->notIn('uid', $queryBuilder->createNamedParameter($excluding, Connection::PARAM_INT_ARRAY)),
+            );
+        }
 
         $count = $queryBuilder->executeQuery()->fetchOne();
 

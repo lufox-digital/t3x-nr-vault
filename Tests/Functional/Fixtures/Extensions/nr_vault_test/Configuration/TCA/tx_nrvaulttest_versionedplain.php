@@ -15,13 +15,16 @@ declare(strict_types=1);
  */
 return [
     'ctrl' => [
-        'title'        => 'Vault test versioned record without vault field',
-        'label'        => 'title',
-        'crdate'       => 'crdate',
-        'tstamp'       => 'tstamp',
-        'delete'       => 'deleted',
-        'versioningWS' => true,
-        'rootLevel'    => -1,
+        'title'         => 'Vault test versioned record without vault field',
+        'label'         => 'title',
+        'crdate'        => 'crdate',
+        'tstamp'        => 'tstamp',
+        'delete'        => 'deleted',
+        'versioningWS'  => true,
+        'rootLevel'     => -1,
+        'enablecolumns' => [
+            'disabled' => 'hidden',
+        ],
     ],
     'columns' => [
         'title' => [
