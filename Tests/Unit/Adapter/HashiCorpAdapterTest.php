@@ -1536,19 +1536,21 @@ final class HashiCorpAdapterTest extends TestCase
         $repository->method('findByIdentifier')->willReturnCallback(
             fn (string $identifier): ?Secret => $this->rows[$identifier] ?? null,
         );
-        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback($this->readRowIncludingDisabled(...));
+        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(fn (string $identifier): ?Secret => $this->readRowIncludingDisabled($identifier));
         $repository->method('exists')->willReturnCallback(
             fn (string $identifier): bool => isset($this->rows[$identifier]),
         );
-        $repository->method('findRevisionByUid')->willReturnCallback($this->revisionOfRow(...));
+        $repository->method('findRevisionByUid')->willReturnCallback(fn (int $uid): ?int => $this->revisionOfRow($uid));
         $repository->method('findIdentifiers')->willReturnCallback(
             fn (): array => array_keys($this->rows),
         );
         $repository->method('findAllWithFilters')->willReturnCallback(
             fn (): array => array_values($this->rows),
         );
-        $repository->method('save')->willReturnCallback($this->saveRow(...));
-        $repository->method('delete')->willReturnCallback($this->deleteRow(...));
+        $repository->method('save')->willReturnCallback(fn (Secret $secret): Secret => $this->saveRow($secret));
+        $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            $this->deleteRow($secret);
+        });
 
         return $repository;
     }
