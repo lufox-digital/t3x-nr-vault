@@ -540,6 +540,30 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * A first secret names no identifier, but the column is written back onto
+     * the stored XML: where that cannot be read, neither the column nor the
+     * vault changes.
+     */
+    #[Test]
+    public function aFirstSecretOnARecordWithUnreadableStoredXmlChangesNothing(): void
+    {
+        $uid        = $this->createContentElement('flexform-first-' . bin2hex(random_bytes(8)));
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $broken     = '<T3FlexForms><data><sheet';
+        $connection->update('tt_content', ['pi_flexform' => $broken], ['uid' => $uid]);
+        $secretsBefore = count($this->activeSecretIdentifiers());
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'first-' . bin2hex(random_bytes(8)), '_vault_identifier' => '', '_vault_checksum' => '',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($broken, $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$uid]), 'The column is not written');
+        self::assertCount($secretsBefore, $this->activeSecretIdentifiers(), 'No secret is created');
+    }
+
+    /**
      * What the default records stored before their writes belongs to one data
      * map run. A second run on the same DataHandler compares with the state
      * that run finds.

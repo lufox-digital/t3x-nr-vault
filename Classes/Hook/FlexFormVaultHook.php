@@ -173,6 +173,17 @@ final class FlexFormVaultHook
     }
 
     /**
+     * Called before a data map run: a run that threw never reached
+     * processDatamap_afterAllOperations(), so what it captured must not reach
+     * the next run of the same DataHandler. Within a run the capture stays
+     * between the writes of the default record and of its translations.
+     */
+    public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->sharedBeforeWrite[$dataHandler]);
+    }
+
+    /**
      * Called after a data map run: what the default records stored before
      * their writes is only valid for that run, and a DataHandler object can run
      * another data map.
@@ -1300,7 +1311,15 @@ final class FlexFormVaultHook
         // the existing one. See PendingSecretExtractor::extract() for the full
         // empty-value rationale — this mirrors it for FlexForm-embedded fields.
         if ($secretValue !== '') {
-            $isNewSecret     = $existingIdentifier === '' || $originalChecksum === '';
+            $isNewSecret = $existingIdentifier === '' || $originalChecksum === '';
+            if ($isNewSecret) {
+                // A first secret names no identifier to compare, but the column
+                // is written back onto the stored XML: read it, so an unreadable
+                // one leaves the column and the vault unchanged. A new record
+                // has none and reads as empty.
+                $storedIdentifier();
+            }
+
             $vaultIdentifier = $isNewSecret ? IdentifierValidator::generateUuid() : $existingIdentifier;
 
             $this->pendingFlexSecrets[$table][$id][] = $isNewSecret

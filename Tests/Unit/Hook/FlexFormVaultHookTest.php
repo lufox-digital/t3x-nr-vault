@@ -29,6 +29,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
+use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
@@ -43,6 +44,7 @@ use TYPO3\CMS\Core\Schema\Field\FieldCollection;
 use TYPO3\CMS\Core\Schema\Field\FieldTypeInterface;
 use TYPO3\CMS\Core\Schema\TcaSchema;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
+use WeakMap;
 
 use function array_keys;
 use function is_string;
@@ -612,6 +614,21 @@ final class FlexFormVaultHookTest extends TestCase
         self::assertSame(['header' => 'kept'], $fieldArray, 'The FlexForm column is not written, the other fields are');
         self::assertStringContainsString('does not belong to this record', $logged[0]);
         self::assertStringContainsString('stored value could not be read', $logged[1], 'The editor is told that the column was dropped');
+    }
+
+    #[Test]
+    public function aNewDataMapRunStartsWithoutTheCaptureOfAnEarlierRun(): void
+    {
+        $captured                     = new WeakMap();
+        $captured[$this->dataHandler] = ['tt_content' => [1 => ['pi_flexform' => ['data' => []]]]];
+        $property                     = new ReflectionProperty($this->subject, 'sharedBeforeWrite');
+        $property->setValue($this->subject, $captured);
+
+        $this->subject->processDatamap_beforeStart($this->dataHandler);
+
+        $after = $property->getValue($this->subject);
+        self::assertInstanceOf(WeakMap::class, $after);
+        self::assertFalse(isset($after[$this->dataHandler]), 'The capture of an earlier run is gone');
     }
 
     /**
