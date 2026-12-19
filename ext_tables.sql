@@ -91,6 +91,37 @@ CREATE TABLE tx_nrvault_secret_writegroups_mm (
 );
 
 #
+# Table structure for table 'tx_nrvault_workspace_draft'
+#
+# Which vault fields a workspace write changed on a record whose live version
+# holds a secret (#614). One row per live record, field and workspace; the
+# draft secret lives in the vault under draft_identifier, which is empty where
+# the workspace cleared the field.
+#
+CREATE TABLE tx_nrvault_workspace_draft (
+    uid int(11) unsigned NOT NULL auto_increment,
+    tablename varchar(64) DEFAULT '' NOT NULL,
+    -- uid of the LIVE record, never of its workspace version
+    record_uid int(11) unsigned DEFAULT 0 NOT NULL,
+    fieldname varchar(64) DEFAULT '' NOT NULL,
+    workspace int(11) unsigned DEFAULT 0 NOT NULL,
+    draft_identifier varchar(255) DEFAULT '' NOT NULL,
+    -- uid of the workspace version that holds the change: a row is applied only
+    -- to a publish of exactly this version
+    version_uid int(11) unsigned DEFAULT 0 NOT NULL,
+    -- the live secret the change was staged over: a row is applied only while
+    -- the live record still holds it
+    live_identifier varchar(255) DEFAULT '' NOT NULL,
+    -- the version number of that secret: a rotation after staging voids the row
+    live_version int(11) unsigned DEFAULT 0 NOT NULL,
+    crdate int(11) unsigned DEFAULT 0 NOT NULL,
+    tstamp int(11) unsigned DEFAULT 0 NOT NULL,
+
+    PRIMARY KEY (uid),
+    UNIQUE KEY draft (tablename, record_uid, fieldname, workspace)
+);
+
+#
 # Table structure for table 'tx_nrvault_audit_log'
 #
 CREATE TABLE tx_nrvault_audit_log (

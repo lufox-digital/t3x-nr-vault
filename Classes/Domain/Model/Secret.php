@@ -184,6 +184,22 @@ final readonly class Secret
     }
 
     /**
+     * The same secret with the given owner, group tiers and frontend flag.
+     *
+     * @param int[] $allowedGroups
+     * @param int[] $writeGroups
+     */
+    public function withAccess(int $ownerUid, array $allowedGroups, array $writeGroups, bool $frontendAccessible): self
+    {
+        return $this->cloneWith([
+            'ownerUid'           => $ownerUid,
+            'allowedGroups'      => $allowedGroups,
+            'writeGroups'        => $writeGroups,
+            'frontendAccessible' => $frontendAccessible,
+        ]);
+    }
+
+    /**
      * Record that the encryption envelope of this secret lives in an external
      * store, and drop it from this instance.
      *

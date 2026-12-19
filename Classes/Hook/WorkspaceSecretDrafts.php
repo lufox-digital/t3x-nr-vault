@@ -1,0 +1,351 @@
+<?php
+
+/*
+ * Copyright (c) 2025-2026 Lufox Digital GmbH
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+declare(strict_types=1);
+
+namespace Netresearch\NrVault\Hook;
+
+use Netresearch\NrVault\Audit\AuditAction;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Security\VaultPermission;
+use Netresearch\NrVault\Security\WorkspacePublishScope;
+use Netresearch\NrVault\Service\VaultServiceInterface;
+use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
+
+use function is_numeric;
+use function is_string;
+use function sodium_memzero;
+use function time;
+
+/**
+ * The secret changes editors staged in a workspace (#614).
+ *
+ * A workspace write over a secret the live record holds stores a draft secret
+ * for the version and records the field here. Publishing the version applies
+ * only a recorded field. The rows are keyed by the LIVE record, the field and
+ * the workspace, and name the draft secret; a row with an empty identifier
+ * records that the workspace cleared the field.
+ *
+ * A row is a claim about one version: it is applied only while the version's
+ * field still holds exactly what the row names (see DataHandlerHook), so a row
+ * a failed or refused command left behind never reaches a later version.
+ */
+final readonly class WorkspaceSecretDrafts
+{
+    public const TABLE = 'tx_nrvault_workspace_draft';
+
+    private const APPLY_REASON = 'Workspace version published with a staged secret change';
+
+    private const DELETE_DRAFT_REASON = 'Workspace draft applied';
+
+    public function __construct(
+        private ConnectionPool $connectionPool,
+        private VaultServiceInterface $vaultService,
+        private WorkspacePublishScope $publishScope,
+        private SecretRepositoryInterface $secretRepository,
+        private AccessControlServiceInterface $accessControlService,
+        private AuditLogServiceInterface $auditLogService,
+    ) {}
+
+    /**
+     * What the workspace recorded for the field: the draft secret's
+     * identifier, '' where it cleared the field, null where it recorded
+     * nothing. A failing lookup throws.
+     */
+    public function recorded(string $table, int $liveUid, string $fieldName, int $workspace, ?int $versionUid = null): ?string
+    {
+        $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        if ($row === null || ($versionUid !== null && $row['version'] !== $versionUid)) {
+            return null;
+        }
+
+        return $row['identifier'];
+    }
+
+    /**
+     * What the workspace recorded for the field, for the version being
+     * published. A row that names another version belongs to a change this
+     * version never made, and a row staged over another live secret than the
+     * one the live row holds now, or over another version of it, is stale: all are ignored and deleted, and
+     * $droppedBecause names the reason.
+     */
+    public function recordedForVersion(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, int $liveVersion, string &$droppedBecause = ''): ?string
+    {
+        $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        if ($row === null) {
+            return null;
+        }
+
+        if ($row['version'] !== $versionUid) {
+            $droppedBecause = 'it names another version';
+        } elseif ($row['live'] !== $liveIdentifier) {
+            $droppedBecause = 'the live secret was replaced after the change was staged';
+        } elseif ($row['liveVersion'] !== $liveVersion) {
+            $droppedBecause = 'the live secret was rotated after the change was staged';
+        } else {
+            return $row['identifier'];
+        }
+
+        $this->forget($table, $liveUid, $workspace, $fieldName);
+
+        return null;
+    }
+
+    /**
+     * Record that the workspace changed the field: $identifier is the draft
+     * secret, '' a cleared field. $versionUid is the workspace version that
+     * holds the change, $liveIdentifier the live secret it was staged
+     * over and $liveVersion that secret's version number. Replaces what was recorded before.
+     */
+    public function record(string $table, int $liveUid, string $fieldName, int $workspace, string $identifier, int $versionUid, string $liveIdentifier, int $liveVersion): void
+    {
+        $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
+        $key        = ['tablename' => $table, 'record_uid' => $liveUid, 'fieldname' => $fieldName, 'workspace' => $workspace];
+
+        if ($connection->count('uid', self::TABLE, $key) > 0) {
+            $connection->update(self::TABLE, ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'live_version' => $liveVersion, 'tstamp' => time()], $key);
+
+            return;
+        }
+
+        $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'live_version' => $liveVersion, 'crdate' => time(), 'tstamp' => time()]);
+    }
+
+    /**
+     * Drop what the workspace recorded for the record: for one field, or for
+     * all of them.
+     */
+    public function forget(string $table, int $liveUid, int $workspace, ?string $fieldName = null): void
+    {
+        $key = ['tablename' => $table, 'record_uid' => $liveUid, 'workspace' => $workspace];
+        if ($fieldName !== null) {
+            $key['fieldname'] = $fieldName;
+        }
+
+        $this->connectionPool->getConnectionForTable(self::TABLE)->delete(self::TABLE, $key);
+    }
+
+    /**
+     * May the editor stage a change of this live secret? Publishing applies it
+     * with system rights, so the right to rotate (or, for a cleared field,
+     * to delete) the live secret is checked where the change is staged.
+     *
+     * @throws AccessDeniedException
+     */
+    public function assertMayStage(string $liveIdentifier, bool $clear): void
+    {
+        if ($clear) {
+            $this->vaultService->assertDeletable($liveIdentifier);
+
+            return;
+        }
+
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($liveIdentifier);
+        }
+
+        if (!$this->accessControlService->canWrite($secret) || !$this->accessControlService->isGranted(VaultPermission::SecretRotate)) {
+            throw AccessDeniedException::forIdentifier($liveIdentifier, 'rotate permission denied');
+        }
+    }
+
+    /**
+     * Give a draft the access of the live secret it was staged over: owner,
+     * read and write groups and the frontend flag. A second editor of the
+     * workspace who may change the live secret may then change or clear the
+     * draft, and a frontend-accessible secret resolves in the workspace
+     * preview. A failure throws and leaves the draft as it was stored.
+     */
+    public function copyAccess(string $liveIdentifier, string $draftIdentifier): void
+    {
+        try {
+            $this->saveAccess($liveIdentifier, $draftIdentifier);
+        } catch (Throwable $e) {
+            $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, false, 'The access of the live secret could not be copied to the workspace draft', 'Workspace draft');
+
+            throw $e;
+        }
+
+        $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, true, null, 'Workspace draft takes the access of the live secret');
+    }
+
+    /**
+     * The version number of the live secret, which a rotation raises. A
+     * missing secret or a failing lookup throws.
+     */
+    public function liveVersionOf(string $liveIdentifier): int
+    {
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($liveIdentifier);
+        }
+
+        return $secret->version;
+    }
+
+    /**
+     * Rotate the live secret in place to the draft's value. Identifier,
+     * owner, groups, expiry, description and record link stay. The draft is
+     * left in place: it is deleted once the versions that held it are
+     * repointed.
+     *
+     * Only the two identifiers of a recorded change enter the publish scope:
+     * $draftIdentifier has to be what the workspace recorded for this field
+     * of this live record, and $liveIdentifier what the live row holds.
+     *
+     * @throws AccessDeniedException when the change is not recorded as given
+     */
+    public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): void
+    {
+        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier || $this->stagedOver($table, $liveUid, $fieldName, $workspace) !== $liveIdentifier || $this->liveValueOf($table, $liveUid, $fieldName) !== $liveIdentifier) {
+            throw AccessDeniedException::forIdentifier($liveIdentifier, 'no staged change recorded for this field');
+        }
+
+        $this->publishScope->run([$liveIdentifier, $draftIdentifier], function () use ($liveIdentifier, $draftIdentifier): void {
+            $value = $this->vaultService->retrieve($draftIdentifier);
+            if ($value === null) {
+                throw SecretNotFoundException::forIdentifier($draftIdentifier);
+            }
+
+            try {
+                $this->vaultService->rotate($liveIdentifier, $value, self::APPLY_REASON);
+            } finally {
+                sodium_memzero($value);
+            }
+        });
+    }
+
+    /**
+     * Delete the draft secret of a recorded change.
+     *
+     * @throws AccessDeniedException when the change is not recorded as given
+     */
+    public function deleteDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $draftIdentifier): void
+    {
+        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier) {
+            throw AccessDeniedException::forIdentifier($draftIdentifier, 'no staged change recorded for this field');
+        }
+
+        $this->publishScope->run([$draftIdentifier], function () use ($draftIdentifier): void {
+            $this->vaultService->delete($draftIdentifier, self::DELETE_DRAFT_REASON);
+        });
+    }
+
+    /**
+     * Run $fn, which removes the live secret of a field the workspace
+     * cleared, with the publish scope open for that identifier.
+     *
+     * @template T
+     *
+     * @param callable(): T $fn
+     *
+     * @return T
+     *
+     * @throws AccessDeniedException when the workspace did not record a clear
+     */
+    public function underClearScope(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, callable $fn): mixed
+    {
+        if ($liveIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== '' || $this->stagedOver($table, $liveUid, $fieldName, $workspace) !== $liveIdentifier) {
+            throw AccessDeniedException::forIdentifier($liveIdentifier, 'no cleared field recorded');
+        }
+
+        return $this->publishScope->run([$liveIdentifier], $fn);
+    }
+
+    /**
+     * Whether the secret's record link names this field of this live record.
+     * A missing secret or a failing lookup throws.
+     */
+    public function isLinkedTo(string $identifier, string $table, int $liveUid, string $fieldName): bool
+    {
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        $link = $secret->metadata;
+
+        return ($link['table'] ?? null) === $table
+            && ($link['field'] ?? null) === $fieldName
+            && is_numeric($link['uid'] ?? null)
+            && (int) $link['uid'] === $liveUid;
+    }
+
+    private function saveAccess(string $liveIdentifier, string $draftIdentifier): void
+    {
+        $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        $draft = $this->secretRepository->findByIdentifierIncludingDisabled($draftIdentifier);
+        if (!$live instanceof Secret || !$draft instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
+        }
+
+        $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+    }
+
+    /**
+     * The live secret the recorded change was staged over.
+     */
+    private function stagedOver(string $table, int $liveUid, string $fieldName, int $workspace): ?string
+    {
+        return $this->rowOf($table, $liveUid, $fieldName, $workspace)['live'] ?? null;
+    }
+
+    /**
+     * @return array{identifier: string, version: int, live: string, liveVersion: int}|null
+     */
+    private function rowOf(string $table, int $liveUid, string $fieldName, int $workspace): ?array
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable(self::TABLE);
+        $row          = $queryBuilder
+            ->select('draft_identifier', 'version_uid', 'live_identifier', 'live_version')
+            ->from(self::TABLE)
+            ->where(
+                $queryBuilder->expr()->eq('tablename', $queryBuilder->createNamedParameter($table)),
+                $queryBuilder->expr()->eq('record_uid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq('fieldname', $queryBuilder->createNamedParameter($fieldName)),
+                $queryBuilder->expr()->eq('workspace', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
+            )
+            ->executeQuery()
+            ->fetchAssociative();
+
+        if (!is_array($row) || !is_string($row['draft_identifier'] ?? null)) {
+            return null;
+        }
+
+        return [
+            'identifier'  => $row['draft_identifier'],
+            'version'     => is_numeric($row['version_uid'] ?? null) ? (int) $row['version_uid'] : 0,
+            'live'        => is_string($row['live_identifier'] ?? null) ? $row['live_identifier'] : '',
+            'liveVersion' => is_numeric($row['live_version'] ?? null) ? (int) $row['live_version'] : 0,
+        ];
+    }
+
+    /**
+     * What the live row holds in the field. A failing lookup throws.
+     */
+    private function liveValueOf(string $table, int $liveUid, string $fieldName): string
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $value = $queryBuilder
+            ->select($fieldName)
+            ->from($table)
+            ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)))
+            ->executeQuery()
+            ->fetchOne();
+
+        return is_string($value) ? $value : '';
+    }
+}
