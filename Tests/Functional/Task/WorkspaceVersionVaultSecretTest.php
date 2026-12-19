@@ -11,6 +11,8 @@ namespace Netresearch\NrVault\Tests\Functional\Task;
 
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
@@ -481,7 +483,7 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         $liveValue                       = 'live-' . bin2hex(random_bytes(8));
         [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
         $drafts                          = $this->get(WorkspaceSecretDrafts::class);
-        $drafts->record(self::TABLE, $liveUid, 'api_key', self::WORKSPACE, $clear ? '' : $this->generateUuidV7(), $versionUid + 1000);
+        $drafts->record(self::TABLE, $liveUid, 'api_key', self::WORKSPACE, $clear ? '' : $this->generateUuidV7(), $versionUid + 1000, $liveId);
         if ($clear) {
             $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => ''], ['uid' => $versionUid]);
         }
@@ -501,6 +503,172 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     {
         yield 'a recorded clear' => [true];
         yield 'a recorded draft' => [false];
+    }
+
+    /**
+     * A recorded change whose lookup fails (the schema update did not run, a
+     * database error) is treated as not recorded: the version's field is still
+     * reset to the live identifier, so core never publishes a draft identifier
+     * over the live one.
+     */
+    #[Test]
+    public function aFailingLookupOfTheRecordStillKeepsTheLiveSecretOnPublish(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        self::assertNotSame($liveId, $this->fieldOf($versionUid));
+        $connection = $this->getConnectionPool()->getConnectionForTable(WorkspaceSecretDrafts::TABLE);
+        $connection->executeStatement('ALTER TABLE ' . WorkspaceSecretDrafts::TABLE . ' RENAME TO ' . WorkspaceSecretDrafts::TABLE . '_away');
+
+        try {
+            $actionService->publishRecord(self::TABLE, $liveUid);
+        } finally {
+            $connection->executeStatement('ALTER TABLE ' . WorkspaceSecretDrafts::TABLE . '_away RENAME TO ' . WorkspaceSecretDrafts::TABLE);
+            $GLOBALS['BE_USER']->setWorkspace(0);
+        }
+
+        self::assertSame($liveId, $this->fieldOf($liveUid), self::LIVE_KEEPS_IDENTIFIER);
+        self::assertSame($liveValue, $vaultService->retrieve($liveId), self::LIVE_KEEPS_SECRET);
+    }
+
+    /**
+     * A change staged over a live secret other than the one the live record
+     * holds at publish (another secret took its place after staging) is ignored: the row and the draft
+     * are deleted and the live secret stays.
+     */
+    #[Test]
+    public function aChangeStagedOverAReplacedLiveSecretIsDroppedOnPublish(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId = $this->fieldOf($versionUid);
+        self::assertSame($draftId, $this->recordedFor($liveUid));
+
+        $replacementId = $this->generateUuidV7();
+        $vaultService->store($replacementId, 'replacement-value');
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => $replacementId], ['uid' => $liveUid]);
+
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($replacementId, $this->fieldOf($liveUid), self::LIVE_KEEPS_IDENTIFIER);
+        self::assertSame('replacement-value', $vaultService->retrieve($replacementId), self::LIVE_KEEPS_SECRET);
+        self::assertFalse($vaultService->exists($draftId), 'The draft is deleted');
+        self::assertNull($this->recordedFor($liveUid), 'The row is dropped');
+    }
+
+    /**
+     * The versions that still name a cleared secret are emptied only when the
+     * secret was deleted: a row that still holds it keeps it, and then the
+     * other versions keep their field.
+     */
+    #[Test]
+    public function aPublishedClearEmptiesNoVersionWhenTheSecretIsKept(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $otherUid                        = $this->createVersionIn($actionService, $liveUid, self::OTHER_WORKSPACE);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->insert(self::TABLE, ['pid' => 0, 'title' => 'Holds the secret too', 'api_key' => $liveId]);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->clearValue($liveId)]);
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertTrue($vaultService->exists($liveId), 'Another row holds the secret, which stays');
+        self::assertSame($liveId, $this->fieldOf($otherUid), 'The other version keeps its field');
+    }
+
+    /**
+     * A discard that core did not carry out keeps what the workspace recorded;
+     * it is dropped once the version is gone.
+     */
+    #[Test]
+    public function theRecordOfADiscardedVersionIsDroppedOnlyWhenTheVersionIsGone(): void
+    {
+        $actionService                   = new ActionService();
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $draftId    = $this->fieldOf($versionUid);
+        $hook       = $this->get(DataHandlerHook::class);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $row        = $connection->select(['*'], self::TABLE, ['uid' => $versionUid])->fetchAssociative();
+        self::assertIsArray($row);
+
+        $discard = function () use ($hook, $liveUid, $versionUid, $row): void {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start([], []);
+            $hook->processCmdmap_preProcess('version', self::TABLE, $liveUid, ['action' => 'clearWSID'], $dataHandler, false);
+            $hook->processCmdmap_discardAction(self::TABLE, $versionUid, $row);
+            $hook->processCmdmap_postProcess('version', self::TABLE, $liveUid, ['action' => 'clearWSID'], $dataHandler, false);
+        };
+
+        $discard();
+        self::assertSame($draftId, $this->recordedFor($liveUid), 'A version core still holds keeps its record');
+
+        $connection->delete(self::TABLE, ['uid' => $versionUid]);
+        $discard();
+        self::assertNull($this->recordedFor($liveUid), 'The record goes with the version');
+    }
+
+    /**
+     * A draft write never leaves its marker behind: a later write of the same
+     * field that is not staged is not recorded as a draft.
+     */
+    #[Test]
+    public function aLaterWriteThatIsNotStagedIsNotRecordedAsADraft(): void
+    {
+        $actionService                   = new ActionService();
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $hook                            = $this->get(DataHandlerHook::class);
+        $dataHandler                     = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+
+        $staged = ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)];
+        $hook->processDatamap_preProcessFieldArray($staged, self::TABLE, $versionUid, $dataHandler);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $live = ['api_key' => $this->changedValue('live-new-' . bin2hex(random_bytes(8)), $liveId, $liveValue)];
+        $hook->processDatamap_preProcessFieldArray($live, self::TABLE, $versionUid, $dataHandler);
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, $versionUid, $live, $dataHandler);
+
+        self::assertSame(0, $this->recordCount($liveUid), 'Nothing is recorded for a write that was not staged');
+    }
+
+    /**
+     * The draft carries the live secret's owner, groups and frontend flag, so
+     * a second editor of the workspace may change or clear it and a frontend
+     * secret resolves in the workspace preview.
+     */
+    #[Test]
+    public function aStagedDraftTakesTheAccessOfTheLiveSecret(): void
+    {
+        $actionService                   = new ActionService();
+        $vaultService                    = $this->get(VaultServiceInterface::class);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $vaultService->store($liveId, $liveValue, ['groups' => [5], 'owner' => 7, 'frontendAccessible' => true]);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        $draft = $this->get(SecretRepositoryInterface::class)->findByIdentifier($this->fieldOf($versionUid));
+        self::assertInstanceOf(Secret::class, $draft);
+        self::assertSame(7, $draft->getOwnerUid(), 'The owner of the live secret');
+        self::assertSame([5], $draft->getAllowedGroups(), 'Its groups');
+        self::assertTrue($draft->isFrontendAccessible(), 'Its frontend flag');
+        self::assertNotNull($this->recordedFor($liveUid));
     }
 
     /**
@@ -1146,6 +1314,47 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
         self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
         self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation holds the default record identifier');
+    }
+
+    /**
+     * A synchronised translation that holds a draft of its own follows the
+     * default record's second change: the pushed identifier is the default
+     * record's draft, and the translation's draft is rotated to the pushed
+     * value instead of the push being dropped.
+     */
+    #[Test]
+    public function aPushFromTheDefaultRecordRotatesTheDraftOfASynchronizedTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        $vaultService                  = $this->get(VaultServiceInterface::class);
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $connection                    = $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE);
+        $first                         = 'first-' . bin2hex(random_bytes(8));
+        $second                        = 'second-' . bin2hex(random_bytes(8));
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue($first, $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'), $plaintext)]);
+        $draftId            = $this->columnOf(self::SYNCED_TABLE, $this->versionUidOf($defaultUid, self::SYNCED_TABLE), 'api_token');
+        $translationVersion = $this->versionUidOf($translationUid, self::SYNCED_TABLE);
+        $translationDraftId = $this->generateUuidV7();
+        $vaultService->store($translationDraftId, $first);
+        $connection->update(self::SYNCED_TABLE, ['api_token' => $translationDraftId, 'l10n_state' => '{"api_token":"parent"}'], ['uid' => $translationVersion]);
+        $this->get(WorkspaceSecretDrafts::class)->record(self::SYNCED_TABLE, $translationUid, 'api_token', self::WORKSPACE, $translationDraftId, $translationVersion, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'));
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $errorsBefore = $this->errorLogEntries();
+        $entry        = ['api_token' => $this->changedValue($second, $draftId, $first)];
+        $push         = ['api_token' => $this->changedValue($second, $draftId, $first)];
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        $hook->processDatamap_afterDatabaseOperations('update', self::SYNCED_TABLE, $translationUid, $push, $dataHandler);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The push is accepted');
+        self::assertSame($second, $vaultService->retrieve($translationDraftId), 'The translation draft holds the pushed value');
     }
 
     /**

@@ -151,7 +151,7 @@ final class WorkspaceDiscardCleanup
      *
      * @param array<string, mixed> $record
      *
-     * @return array{live: int, workspace: int}|null
+     * @return array{uid: int, live: int, workspace: int}|null
      */
     public function versionToDiscard(string $table, int $uid, array $record): ?array
     {
@@ -163,8 +163,9 @@ final class WorkspaceDiscardCleanup
         $version = $this->versionRowToDiscard($uid, $table, $record, $dataHandler);
         $live    = $version['t3ver_oid'] ?? 0;
         $ws      = $version['t3ver_wsid'] ?? 0;
+        $uid     = $version['uid'] ?? 0;
 
-        return is_numeric($live) && (int) $live > 0 && is_numeric($ws) && (int) $ws > 0 ? ['live' => (int) $live, 'workspace' => (int) $ws] : null;
+        return is_numeric($live) && (int) $live > 0 && is_numeric($ws) && (int) $ws > 0 && is_numeric($uid) && (int) $uid > 0 ? ['uid' => (int) $uid, 'live' => (int) $live, 'workspace' => (int) $ws] : null;
     }
 
     /**
@@ -317,7 +318,7 @@ final class WorkspaceDiscardCleanup
     /**
      * Delete one discarded version's secret, or one a publish did not hand to
      * the live record, unless a row still holds it. A failure is reported and
-     * logged on the DataHandler.
+     * logged on the DataHandler. True when the secret is gone.
      */
     public function deleteUnlessHeld(
         DataHandler $dataHandler,
@@ -326,25 +327,29 @@ final class WorkspaceDiscardCleanup
         string $fieldName,
         string $identifier,
         string $reason,
-    ): void {
+    ): bool {
         try {
             if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier)) {
-                return;
+                return false;
             }
         } catch (Throwable $e) {
             // A lookup that fails proves nothing: the secret is kept.
             $this->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: true);
 
-            return;
+            return false;
         }
 
         try {
             $this->vaultService->delete($identifier, $reason);
         } catch (SecretNotFoundException) {
-            return;
+            return true;
         } catch (Throwable $e) {
             $this->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: false);
+
+            return false;
         }
+
+        return true;
     }
 
     /**

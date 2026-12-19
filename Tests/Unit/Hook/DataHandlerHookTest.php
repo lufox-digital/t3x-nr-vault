@@ -3758,6 +3758,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $repository = self::createStub(SecretRepositoryInterface::class);
         $repository->method('findByIdentifierIncludingDisabled')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+        $repository->method('save')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
 
         return $repository;
     }

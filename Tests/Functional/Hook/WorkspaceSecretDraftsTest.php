@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -149,7 +151,7 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         [$liveUid, $liveId] = $this->stagedChange();
         $vault              = $this->get(VaultServiceInterface::class);
         $drafts             = $this->get(WorkspaceSecretDrafts::class);
-        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, '', self::VERSION);
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, '', self::VERSION, $liveId);
         $this->setUpBackendUser(2);
 
         $this->expectDeniedOutsideTheScope($liveId);
@@ -182,12 +184,62 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
     #[Test]
     public function aRecordOfAnotherVersionIsIgnoredAndDeletedAtPublish(): void
     {
-        [$liveUid] = $this->stagedChange();
-        $drafts    = $this->get(WorkspaceSecretDrafts::class);
+        [$liveUid, $liveId] = $this->stagedChange();
+        $drafts             = $this->get(WorkspaceSecretDrafts::class);
 
-        self::assertSame($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), $drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION), 'The row of the version is read');
-        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION + 1), 'The row of another version is ignored');
+        self::assertSame($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), $drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId), 'The row of the version is read');
+        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION + 1, $liveId), 'The row of another version is ignored');
         self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'and deleted');
+    }
+
+    #[Test]
+    public function aRecordStagedOverAnotherLiveSecretIsIgnoredDeletedAndNeverApplied(): void
+    {
+        [$liveUid, $liveId, $draftId] = $this->stagedChange();
+        $vault                        = $this->get(VaultServiceInterface::class);
+        $drafts                       = $this->get(WorkspaceSecretDrafts::class);
+        $replacedLiveId               = $this->generateUuidV7();
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId);
+
+        $dropped = '';
+        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, $dropped), 'The row is ignored');
+        self::assertNotSame('', $dropped, 'and the reason is named');
+        self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'and deleted');
+
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId);
+        $this->setUpBackendUser(2);
+
+        try {
+            $drafts->rotateLiveToDraft(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, $draftId);
+            self::fail('A change staged over another live secret must not be applied');
+        } catch (AccessDeniedException) {
+            $this->setUpBackendUser(1);
+        }
+
+        self::assertSame('live-value', $vault->retrieve($liveId), 'The live secret is not rotated');
+    }
+
+    #[Test]
+    public function aDraftTakesOwnerGroupsAndFrontendFlagOfTheLiveSecret(): void
+    {
+        $vault   = $this->get(VaultServiceInterface::class);
+        $liveId  = $this->generateUuidV7();
+        $draftId = $this->generateUuidV7();
+        $vault->store($liveId, 'live-value', ['owner' => 5, 'groups' => [3], 'frontendAccessible' => true]);
+        $vault->store($draftId, 'draft-value');
+
+        $this->get(WorkspaceSecretDrafts::class)->copyAccess($liveId, $draftId);
+
+        $repository = $this->get(SecretRepositoryInterface::class);
+        $live       = $repository->findByIdentifier($liveId);
+        $draft      = $repository->findByIdentifier($draftId);
+        self::assertInstanceOf(Secret::class, $live);
+        self::assertInstanceOf(Secret::class, $draft);
+        self::assertSame(5, $draft->getOwnerUid(), 'The draft has the owner of the live secret');
+        self::assertSame($live->getAllowedGroups(), $draft->getAllowedGroups(), 'and its read groups');
+        self::assertSame($live->getWriteGroups(), $draft->getWriteGroups(), 'and its write groups');
+        self::assertTrue($draft->isFrontendAccessible(), 'and its frontend flag');
+        self::assertSame([3], $draft->getAllowedGroups());
     }
 
     /**
@@ -223,7 +275,7 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
         $connection->insert(self::TABLE, ['pid' => 0, 'title' => 'Live', self::FIELD => $liveId]);
         $liveUid = (int) $connection->lastInsertId();
-        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION);
+        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $liveId);
 
         return [$liveUid, $liveId, $draftId];
     }

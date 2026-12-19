@@ -699,6 +699,7 @@ Netresearch\NrVault\Domain\Model\Secret (class)
   method isHidden(): bool
   method static fromDatabaseRow(array $row, array $allowedGroups = …, array $writeGroups = …): self
   method toDatabaseRow(): array
+  method withAccess(int $ownerUid, array $allowedGroups, array $writeGroups, bool $frontendAccessible): self
   method withEnvelope(string $encryptedValue, string $encryptedDek, string $dekNonce, string $valueNonce, string $valueChecksum, int $encryptionVersion, string $encryptionAlgorithm): self
   method withExternalStorage(string $adapter, string $externalReference): self
   method withMetadata(array $metadata): self

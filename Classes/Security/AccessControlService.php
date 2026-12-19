@@ -168,8 +168,9 @@ final class AccessControlService implements AccessControlServiceInterface
             }
 
             // A workspace publish applies a staged change: it reads, rotates and
-            // deletes. The per-secret check that precedes each operation binds
-            // the scope to its identifiers (see hasAccess()). Evaluated after
+            // deletes. The operation grant carries no identifier, so it is open for
+            // the whole scope; the per-secret check that follows every operation
+            // binds the scope to its identifiers (see hasAccess()). Evaluated after
             // the checks above, so it never opens what they refuse.
             if ($this->workspacePublishScope?->isActive() === true
                 && in_array($permission, [VaultPermission::SecretUse, VaultPermission::SecretRotate, VaultPermission::SecretDelete], true)
