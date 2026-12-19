@@ -489,6 +489,71 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * A column whose stored XML cannot be read is left out of the write, and
+     * the editor is told: the DataHandler log gets an error entry (the flash
+     * message goes with it).
+     */
+    #[Test]
+    public function anUnreadableStoredFlexFormIsLoggedAndTheColumnIsNotWritten(): void
+    {
+        $uid        = $this->createContentElement('flexform-broken-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $broken     = '<T3FlexForms><data><sheet';
+        $connection->update('tt_content', ['pi_flexform' => $broken], ['uid' => $uid]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'rotated', '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($broken, $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$uid]), 'The column is not written');
+        $details = $this->getConnectionPool()->getConnectionForTable('sys_log')->fetchFirstColumn('SELECT details FROM sys_log WHERE error > 0');
+        self::assertNotSame([], array_filter($details, static fn ($line): bool => is_string($line) && str_contains($line, 'stored value could not be read')), 'The editor gets an error entry for the dropped column');
+    }
+
+    /**
+     * What the default records stored before their writes belongs to one data
+     * map run. A second run on the same DataHandler compares with the state
+     * that run finds.
+     */
+    #[Test]
+    public function aSecondRunOnTheSameDataHandlerComparesWithItsOwnStoredState(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+        $otherUid       = $this->createContentElement('flexform-other-' . bin2hex(random_bytes(8)));
+        $otherId        = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $otherUid);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => 'first-' . bin2hex(random_bytes(8)), '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        // Between the runs both records come to hold another secret.
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        foreach ([$uid, $translationUid] as $recordUid) {
+            $xml = $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$recordUid]);
+            self::assertIsString($xml);
+            $connection->update('tt_content', ['pi_flexform' => str_replace($identifier, $otherId, $xml)], ['uid' => $recordUid]);
+        }
+
+        $errorsBefore = $this->errorCount();
+        $second       = 'second-' . bin2hex(random_bytes(8));
+        $dataHandler->start(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => $second, '_vault_identifier' => $otherId, '_vault_checksum' => 'checksum',
+        ]]]]]]]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($errorsBefore, $this->errorCount(), 'The translation is not refused against the first run state');
+        self::assertSame($second, $this->get(VaultServiceInterface::class)->retrieve($otherId));
+    }
+
+    /**
      * In a workspace the identifier is compared with the XML of the record's
      * own version: an untouched save of the version's own secret passes, and
      * another record's identifier is refused.

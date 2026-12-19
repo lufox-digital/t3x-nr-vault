@@ -173,6 +173,16 @@ final class FlexFormVaultHook
     }
 
     /**
+     * Called after a data map run: what the default records stored before
+     * their writes is only valid for that run, and a DataHandler object can run
+     * another data map.
+     */
+    public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->sharedBeforeWrite[$dataHandler]);
+    }
+
+    /**
      * Preflight the unshared vault references of a record core is about to
      * hard-delete, and collect them for deletion once core has deleted it.
      * Core runs its record and page checks only after this hook, so
@@ -543,14 +553,32 @@ final class FlexFormVaultHook
             );
             if ($unreadable) {
                 // The stored XML could not be read, so no submitted identifier can
-                // be checked: leave the column out of the write and keep what is stored.
+                // be checked: leave the column out of the write and keep what is stored,
+                // and tell the editor that the changes were not saved.
                 unset($fieldArray[$fieldName]);
+                $this->reportUnreadableColumn($table, $id, $fieldName, $dataHandler);
 
                 continue;
             }
 
             $fieldArray[$fieldName] = $flexData;
         }
+    }
+
+    /**
+     * Tell the editor that a FlexForm column was left out of the write because
+     * its stored value could not be read: the DataHandler log shows an error
+     * entry and a flash message follows.
+     */
+    private function reportUnreadableColumn(string $table, string|int $id, string $fieldName, ?DataHandler $dataHandler): void
+    {
+        $message = 'FlexForm field "' . $fieldName . '" was not saved: its stored value could not be read, so the vault identifiers it submits cannot be checked. Nothing was changed.';
+        if ($dataHandler instanceof DataHandler) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, is_numeric($id) ? (int) $id : 0, 2, null, 1, $message);
+        }
+
+        $this->addFlashMessage($message, 'Vault Error', ContextualFeedbackSeverity::ERROR);
     }
 
     /**

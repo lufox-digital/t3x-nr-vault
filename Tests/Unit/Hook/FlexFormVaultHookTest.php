@@ -594,7 +594,12 @@ final class FlexFormVaultHookTest extends TestCase
         $this->vaultService->expects(self::never())->method('create');
         $this->vaultService->expects(self::never())->method('rotate');
         $this->vaultService->expects(self::never())->method('delete');
-        $this->dataHandler->expects(self::once())->method('log')->with('tt_content', 33, 2, null, 1, self::stringContains('does not belong to this record'));
+        $logged = [];
+        $this->dataHandler->expects(self::exactly(2))->method('log')->willReturnCallback(static function (string $table, int $recordId, int $action, ?int $recordPid, int $error, string $details) use (&$logged): int {
+            $logged[] = $details;
+
+            return 0;
+        });
         $this->dataHandler->substNEWwithIDs = [];
 
         $fieldArray = ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => [
@@ -605,6 +610,8 @@ final class FlexFormVaultHookTest extends TestCase
         $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 33, [], $this->dataHandler);
 
         self::assertSame(['header' => 'kept'], $fieldArray, 'The FlexForm column is not written, the other fields are');
+        self::assertStringContainsString('does not belong to this record', $logged[0]);
+        self::assertStringContainsString('stored value could not be read', $logged[1], 'The editor is told that the column was dropped');
     }
 
     /**
