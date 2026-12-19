@@ -14,8 +14,8 @@ use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
-use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -212,7 +212,7 @@ final class LocalEncryptionAdapterTest extends TestCase
 
         $adapter = new LocalEncryptionAdapter($repository);
 
-        $this->expectException(ConcurrentModificationException::class);
+        $this->expectException(SecretNotFoundException::class);
 
         $adapter->deleteAtRevision('deleted_elsewhere', 3);
     }

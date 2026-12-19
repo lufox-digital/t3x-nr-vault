@@ -15,6 +15,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Storage\Aws\AwsRestoreOutcome;
 use Netresearch\NrVault\Storage\Aws\AwsSecretsEndpoint;
 use Netresearch\NrVault\Storage\Aws\AwsSecretStoreInterface;
@@ -232,8 +233,13 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
         // Before anything in AWS is touched. The row delete below compares the
         // revision read here, so the check holds until the row is written.
-        // A missing row is a stale read too: the lookup skips soft-deleted rows.
-        if ($expectedRevision !== null && (!$row instanceof Secret || $row->getRevision() !== $expectedRevision)) {
+        // A missing row (the lookup skips soft-deleted rows) is the `already gone`
+        // case; a row at another revision is a stale read.
+        if ($expectedRevision !== null && !$row instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($identifier);
+        }
+
+        if ($expectedRevision !== null && $row->getRevision() !== $expectedRevision) {
             throw ConcurrentModificationException::forIdentifier($identifier);
         }
 
@@ -556,6 +562,18 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     private function restore(string $identifier, #[SensitiveParameter] array $payload): void
     {
         try {
+            // The row is read again: a row that is gone or soft-deleted means
+            // another delete finished while this one was refused, and the value
+            // must stay destroyed, not be created again with no row (#576).
+            if (!$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret) {
+                $this->logger->info(
+                    'nr-vault: the previous AWS Secrets Manager value was not put back because the row is gone (another delete finished).',
+                    ['secret' => $identifier],
+                );
+
+                return;
+            }
+
             $this->store->create($identifier, $payload);
         } catch (AwsSecretsManagerException $e) {
             // The original failure is the one to report.

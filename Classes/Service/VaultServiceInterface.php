@@ -138,8 +138,9 @@ interface VaultServiceInterface
      * wrapped under makes them unreadable. Disposal is described in
      * Documentation/Operations/Decommissioning.rst.
      *
-     * @throws SecretNotFoundException If secret doesn't exist
-     * @throws AccessDeniedException   If current user lacks permission
+     * @throws SecretNotFoundException         If secret doesn't exist, or another process deleted it since it was read
+     * @throws AccessDeniedException           If current user lacks permission
+     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803); nothing was deleted
      */
     public function delete(string $identifier, string $reason = ''): void;
 

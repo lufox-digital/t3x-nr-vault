@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Adapter;
 
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 
 /**
  * An adapter that can refuse a delete of a secret that changed since the caller
@@ -28,6 +29,7 @@ interface RevisionAwareDeleteInterface
      * the revision by exactly one, so that the service can restore a failed
      * delete audit entry at the revision plus one.
      *
+     * @throws SecretNotFoundException         When the secret is gone or soft-deleted: another process deleted it
      * @throws ConcurrentModificationException When the secret has another revision
      */
     public function deleteAtRevision(string $identifier, int $expectedRevision): void;

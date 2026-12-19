@@ -13,8 +13,8 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
-use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -169,7 +169,7 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
         // that did nothing must not be audited as one.
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
         if (!$secret instanceof Secret) {
-            throw ConcurrentModificationException::forIdentifier($identifier);
+            throw SecretNotFoundException::forIdentifier($identifier);
         }
 
         $this->secretRepository->delete($secret->withRevision($expectedRevision));

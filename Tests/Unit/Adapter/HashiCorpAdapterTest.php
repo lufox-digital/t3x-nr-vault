@@ -20,6 +20,7 @@ use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Storage\ExternalStoreJournal;
 use Netresearch\NrVault\Storage\HashiCorp\AtomicKvStoreInterface;
@@ -61,6 +62,8 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $failRowDelete = false;
 
+    private bool $rowDeletedByAnotherProcess = false;
+
     private bool $rowAppearsBeforeFailure = false;
 
     /** @var array<string, int> */
@@ -98,6 +101,7 @@ final class HashiCorpAdapterTest extends TestCase
         $this->vaultCalls                  = [];
         $this->failRowWrite                = false;
         $this->failRowDelete               = false;
+        $this->rowDeletedByAnotherProcess  = false;
         $this->rowAppearsBeforeFailure     = false;
         $this->versions                    = [];
         $this->concurrentWriterReplacesKey = null;
@@ -453,11 +457,34 @@ final class HashiCorpAdapterTest extends TestCase
         try {
             $adapter->deleteAtRevision('api_key', 1);
             self::fail('A delete of a row that is gone must be refused.');
-        } catch (ConcurrentModificationException) {
+        } catch (SecretNotFoundException) {
             // Expected.
         }
 
         self::assertSame([], $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aDeleteRefusedBecauseAnotherDeleteFinishedDoesNotCreateTheValueAgain(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->vaultCalls = [];
+
+        // The other delete destroys the key and soft-deletes the row while this
+        // one is between its destroy and its row delete.
+        $this->rowDeletedByAnotherProcess = true;
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail('The slower delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault);
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+        self::assertNotContains('write:api_key', $this->vaultCalls);
     }
 
     #[Test]
@@ -1520,6 +1547,12 @@ final class HashiCorpAdapterTest extends TestCase
             return $saved;
         });
         $repository->method('delete')->willReturnCallback(function (Secret $secret): void {
+            if ($this->rowDeletedByAnotherProcess) {
+                unset($this->rows[$secret->getIdentifier()]);
+
+                throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+            }
+
             if (isset($this->rows[$secret->getIdentifier()]) && $this->rows[$secret->getIdentifier()]->getRevision() !== $secret->getRevision()) {
                 throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
             }

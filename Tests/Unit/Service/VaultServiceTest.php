@@ -23,7 +23,6 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
-use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
@@ -1263,7 +1262,7 @@ final class VaultServiceTest extends TestCase
         $secret  = $this->createSecretEntity('toDelete')->withRevision(7);
         $adapter = $this->createMockForIntersectionOfInterfaces([VaultAdapterInterface::class, RevisionAwareDeleteInterface::class]);
         $adapter->method('retrieveIncludingDisabled')->willReturn($secret);
-        $adapter->method('deleteAtRevision')->willThrowException(ConcurrentModificationException::forIdentifier('toDelete'));
+        $adapter->method('deleteAtRevision')->willThrowException(SecretNotFoundException::forIdentifier('toDelete'));
         $this->accessControlService->method('canDelete')->willReturn(true);
 
         $this->auditLogService->expects(self::never())->method('log');
@@ -1277,7 +1276,7 @@ final class VaultServiceTest extends TestCase
             $this->httpClientFactory,
         );
 
-        $this->expectException(ConcurrentModificationException::class);
+        $this->expectException(SecretNotFoundException::class);
 
         $subject->delete('toDelete', 'Test deletion');
     }

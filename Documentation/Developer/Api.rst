@@ -183,7 +183,8 @@ The main service for interacting with the vault.
 
       :param string $identifier: The secret identifier.
       :param string $reason: Optional reason for deletion (logged).
-      :throws SecretNotFoundException: If secret doesn't exist.
+      :throws SecretNotFoundException: If secret doesn't exist, or another process deleted it since it was read.
+      :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). Nothing was deleted.
       :throws AccessDeniedException: If user lacks delete permission.
 
    .. php:method:: assertDeletable(string $identifier): void
