@@ -195,7 +195,10 @@ final class WorkspaceDiscardCleanup
      * a workspace row that is not turned into a placeholder. Core runs only
      * the discard hook for a child, which cannot refuse; the caller asserts
      * each secret's delete gate before the command, as for the version's own
-     * secrets. Only secrets no other row holds are named, as for those.
+     * secrets. Only secrets no other row holds are named, as for those; the
+     * rows this discard reaches do not count as holders. A localization
+     * overlay that core discards with a row is neither walked nor left out of
+     * the holders.
      *
      * Yielded one at a time, so the caller can refuse the command at the
      * first secret.
@@ -224,7 +227,18 @@ final class WorkspaceDiscardCleanup
             return;
         }
 
-        foreach ($this->workspaceVersionLookup->discardedInlineChildren($table, $version, $workspace) as ['table' => $childTable, 'row' => $child]) {
+        // The rows this discard removes do not hold a secret for the others: a
+        // secret only they hold ends up without a row.
+        $children = [...$this->workspaceVersionLookup->discardedInlineChildren($table, $version, $workspace)];
+        /** @var array<string, list<int>> $reached table => uids */
+        $reached = [];
+        foreach ([['table' => $table, 'row' => $version], ...$children] as ['table' => $reachedTable, 'row' => $reachedRow]) {
+            if (is_numeric($reachedRow['uid'] ?? null)) {
+                $reached[$reachedTable][] = (int) $reachedRow['uid'];
+            }
+        }
+
+        foreach ($children as ['table' => $childTable, 'row' => $child]) {
             $childUid = $child['uid'] ?? null;
             if (!is_numeric($childUid)) {
                 continue;
@@ -233,7 +247,7 @@ final class WorkspaceDiscardCleanup
             foreach ($this->vaultFieldResolver->getVaultFieldsForTable($childTable) as $fieldName) {
                 $identifier = $child[$fieldName] ?? '';
                 if (is_string($identifier) && $identifier !== ''
-                    && !$this->translationSharedSecretResolver->isValueReferencedElsewhere($childTable, $fieldName, $identifier, (int) $childUid)
+                    && !$this->translationSharedSecretResolver->isValueReferencedElsewhere($childTable, $fieldName, $identifier, (int) $childUid, $reached[$childTable] ?? [])
                 ) {
                     yield $fieldName => $identifier;
                 }

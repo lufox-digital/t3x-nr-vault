@@ -324,6 +324,27 @@ final class WorkspaceDeleteRefusalTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Rows the same discard removes do not hold a secret for each other: two
+     * children that hold one secret the user may not delete still refuse it.
+     */
+    #[Test]
+    public function aSecretOnlyTheDiscardedChildrenHoldIsRefused(): void
+    {
+        $this->grantDeleteOperation();
+        $childSecret = $this->seedSecret(owner: 2);
+        $uid         = $this->seedWorkspaceOnlyRecord('');
+        $first       = $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $this->seedChild($uid, $childSecret, self::WORKSPACE, 0, 1);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $connection->update(self::TABLE, ['children' => 2], ['uid' => $uid]);
+
+        $this->deleteInWorkspace($uid);
+
+        self::assertSame(1, $connection->count('*', self::TABLE, ['uid' => $uid]), 'The record must be kept');
+        self::assertSame(1, $connection->count('*', self::CHILD_TABLE, ['uid' => $first]), 'The children must be kept');
+    }
+
+    /**
      * A table without a vault field of its own is checked as well, and a
      * relation with cascading delete off is not: core discards no child there.
      */

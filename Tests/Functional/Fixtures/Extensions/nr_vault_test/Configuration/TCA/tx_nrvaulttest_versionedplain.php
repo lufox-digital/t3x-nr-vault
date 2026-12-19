@@ -44,7 +44,7 @@ return [
                 'type'          => 'inline',
                 'foreign_table' => 'tx_nrvaulttest_versionedchild',
                 'foreign_field' => 'keptparent',
-                'behaviour'     => ['enableCascadingDelete' => false],
+                'behaviour'     => ['enableCascadingDelete' => 0],
             ],
         ],
     ],

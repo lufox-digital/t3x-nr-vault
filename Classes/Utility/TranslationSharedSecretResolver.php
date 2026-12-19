@@ -111,16 +111,26 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
-     * Whether a live record other than $uid holds this identifier as the whole
-     * value of $column — the shape a TCA vault field stores it in.
+     * Whether a live record other than $uid, and other than `$alsoExcluding`,
+     * holds this identifier as the whole value of $column — the shape a TCA
+     * vault field stores it in.
+     *
+     * @param list<int> $alsoExcluding further uids of the table that do not count, such as the rows the same discard removes
      */
     public function isValueReferencedElsewhere(
         string $table,
         string $column,
         string $identifier,
         int $uid,
+        array $alsoExcluding = [],
     ): bool {
         $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
+        if ($alsoExcluding !== []) {
+            $queryBuilder->andWhere(
+                $queryBuilder->expr()->notIn('uid', $queryBuilder->createNamedParameter($alsoExcluding, Connection::PARAM_INT_ARRAY)),
+            );
+        }
+
         $queryBuilder->andWhere(
             $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
         );

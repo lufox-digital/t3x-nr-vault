@@ -239,7 +239,7 @@ final readonly class WorkspaceVersionLookup
             if (($config['type'] ?? '') !== 'inline'
                 || !is_string($foreignTable) || !is_string($foreignField) || $foreignField === ''
                 || !$this->isWorkspaceAware($foreignTable)
-                || (is_array($behaviour) && ($behaviour['enableCascadingDelete'] ?? true) === false)
+                || (is_array($behaviour) && isset($behaviour['enableCascadingDelete']) && (bool) $behaviour['enableCascadingDelete'] === false)
             ) {
                 continue;
             }
