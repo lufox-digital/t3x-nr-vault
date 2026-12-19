@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Audit\AuditLogFilter;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -183,6 +185,36 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid));
         self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation keeps sharing the identifier');
         self::assertSame($rotated, $this->get(VaultServiceInterface::class)->retrieve($identifier));
+    }
+
+    /**
+     * Clearing the shared secret on the default record: core writes the default
+     * record first and then pushes the same clear to the translation, whose
+     * comparison must use what the default record stored before the write, not
+     * the already emptied XML.
+     */
+    #[Test]
+    public function clearingTheSharedFlexFormSecretOnTheDefaultRecordIsNotRefusedForTheTranslation(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+
+        // runDataHandler() fails on any logged error, so a refusal of the pushed clear fails here.
+        $this->runDataHandler(['tt_content' => [$uid => ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => [
+            'value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => '',
+        ]]]]]]]]]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+
+        self::assertNull($vault->retrieve($identifier), 'The cleared shared secret is deleted');
+        $deletes = array_filter(
+            $this->get(AuditLogServiceInterface::class)->query(AuditLogFilter::forSecret($identifier)),
+            static fn ($entry): bool => $entry->action === 'delete' && $entry->success,
+        );
+        self::assertCount(1, $deletes, 'The secret is deleted once, not once per record');
+        self::assertSame('', $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation no longer points at it');
     }
 
     /**

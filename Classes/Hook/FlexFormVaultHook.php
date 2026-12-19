@@ -31,6 +31,7 @@ use TYPO3\CMS\Core\Schema\TcaSchema;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use WeakMap;
 
 use function array_key_exists;
 use function array_keys;
@@ -65,6 +66,16 @@ final class FlexFormVaultHook
 
     /** @var array<string, array<string|int, list<FlexFormPendingSecret>>> */
     private array $pendingFlexSecrets = [];
+
+    /**
+     * The XML a default-language record stored before its own write in a run,
+     * per shared column. Core writes the default record first and then pushes
+     * the same value to each translation, whose comparison would otherwise see
+     * the already rewritten XML (a clear would look like a foreign identifier).
+     *
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array<array-key, mixed>>>>>|null
+     */
+    private ?WeakMap $sharedBeforeWrite = null;
 
     /**
      * The DataHandler instances currently running a duplicating command, each
@@ -1400,7 +1411,12 @@ final class FlexFormVaultHook
                 // The identifier — not the checksum, which the clear control
                 // blanks — is the reliable "a secret existed" signal (issue #223).
                 if ($pending->identifier !== '') {
-                    $this->vaultService->delete($pending->identifier, 'FlexForm field cleared');
+                    try {
+                        $this->vaultService->delete($pending->identifier, 'FlexForm field cleared');
+                    } catch (SecretNotFoundException) {
+                        // A translation shares the default record's secret and core
+                        // pushes the same clear to it after the default record deleted it.
+                    }
                 }
             } elseif ($pending->isNew) {
                 $this->vaultService->store($pending->identifier, $pending->value, [
@@ -1582,7 +1598,8 @@ final class FlexFormVaultHook
         }
 
         try {
-            $uid = (int) $id;
+            $uid       = (int) $id;
+            $captureAt = null;
             if ($this->translationSharedSecretResolver->isSharedColumn($table, $flexFieldName)) {
                 // The parent comes from the persisted row only: a submitted
                 // pointer must not choose which record's XML is compared.
@@ -1595,7 +1612,16 @@ final class FlexFormVaultHook
                 $parentUid = is_numeric($language) && (int) $language > 0
                     ? $this->translationSharedSecretResolver->resolveParentUid($table, $uid, [])
                     : 0;
-                $uid = $parentUid > 0 ? $parentUid : $uid;
+                if ($parentUid > 0) {
+                    $captured = $dataHandler instanceof DataHandler ? ($this->sharedBeforeWrite[$dataHandler][$table][$parentUid][$flexFieldName] ?? null) : null;
+                    if (is_array($captured)) {
+                        return $captured;
+                    }
+
+                    $uid = $parentUid;
+                } elseif ($dataHandler instanceof DataHandler) {
+                    $captureAt = $uid;
+                }
             }
 
             $xml       = $this->translationSharedSecretResolver->readColumn($table, $uid, $flexFieldName);
@@ -1605,15 +1631,25 @@ final class FlexFormVaultHook
                 $xml        = is_string($versionXml) ? $versionXml : $xml;
             }
 
-            if ($xml === null || $xml === '') {
-                return [];
+            $array = [];
+            if ($xml !== null && $xml !== '') {
+                // xml2arrayProcess() rather than xml2array(): the latter memoizes
+                // through the runtime cache, which a hook must not depend on.
+                $array = GeneralUtility::xml2arrayProcess($xml);
             }
 
-            // xml2arrayProcess() rather than xml2array(): the latter memoizes
-            // through the runtime cache, which a hook must not depend on.
-            $array = GeneralUtility::xml2arrayProcess($xml);
+            if (!is_array($array)) {
+                return null;
+            }
 
-            return is_array($array) ? $array : null;
+            if ($captureAt !== null && $dataHandler instanceof DataHandler) {
+                $this->sharedBeforeWrite ??= new WeakMap();
+                $perRun = $this->sharedBeforeWrite[$dataHandler] ?? [];
+                $perRun[$table][$captureAt][$flexFieldName] ??= $array;
+                $this->sharedBeforeWrite[$dataHandler] = $perRun;
+            }
+
+            return $array;
         } catch (Throwable) {
             return null;
         }
