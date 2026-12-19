@@ -112,6 +112,8 @@ CREATE TABLE tx_nrvault_workspace_draft (
     -- the live secret the change was staged over: a row is applied only while
     -- the live record still holds it
     live_identifier varchar(255) DEFAULT '' NOT NULL,
+    -- the version number of that secret: a rotation after staging voids the row
+    live_version int(11) unsigned DEFAULT 0 NOT NULL,
     crdate int(11) unsigned DEFAULT 0 NOT NULL,
     tstamp int(11) unsigned DEFAULT 0 NOT NULL,
 

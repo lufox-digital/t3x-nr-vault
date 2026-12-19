@@ -318,7 +318,10 @@ final class WorkspaceDiscardCleanup
     /**
      * Delete one discarded version's secret, or one a publish did not hand to
      * the live record, unless a row still holds it. A failure is reported and
-     * logged on the DataHandler. True when the secret is gone.
+     * logged on the DataHandler. True when the secret is gone. $excluding names
+     * the uids of rows that do not count as holders.
+     *
+     * @param list<int> $excluding
      */
     public function deleteUnlessHeld(
         DataHandler $dataHandler,
@@ -327,9 +330,10 @@ final class WorkspaceDiscardCleanup
         string $fieldName,
         string $identifier,
         string $reason,
+        array $excluding = [],
     ): bool {
         try {
-            if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier)) {
+            if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier, $excluding)) {
                 return false;
             }
         } catch (Throwable $e) {

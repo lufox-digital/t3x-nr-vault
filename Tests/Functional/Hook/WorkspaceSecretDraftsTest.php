@@ -151,7 +151,7 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         [$liveUid, $liveId] = $this->stagedChange();
         $vault              = $this->get(VaultServiceInterface::class);
         $drafts             = $this->get(WorkspaceSecretDrafts::class);
-        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, '', self::VERSION, $liveId);
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, '', self::VERSION, $liveId, 1);
         $this->setUpBackendUser(2);
 
         $this->expectDeniedOutsideTheScope($liveId);
@@ -187,8 +187,8 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         [$liveUid, $liveId] = $this->stagedChange();
         $drafts             = $this->get(WorkspaceSecretDrafts::class);
 
-        self::assertSame($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), $drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId), 'The row of the version is read');
-        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION + 1, $liveId), 'The row of another version is ignored');
+        self::assertSame($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), $drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, 1), 'The row of the version is read');
+        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION + 1, $liveId, 1), 'The row of another version is ignored');
         self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'and deleted');
     }
 
@@ -199,14 +199,14 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         $vault                        = $this->get(VaultServiceInterface::class);
         $drafts                       = $this->get(WorkspaceSecretDrafts::class);
         $replacedLiveId               = $this->generateUuidV7();
-        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId);
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId, 1);
 
         $dropped = '';
-        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, $dropped), 'The row is ignored');
+        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, 1, $dropped), 'The row is ignored');
         self::assertNotSame('', $dropped, 'and the reason is named');
         self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'and deleted');
 
-        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId);
+        $drafts->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $replacedLiveId, 1);
         $this->setUpBackendUser(2);
 
         try {
@@ -217,6 +217,19 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         }
 
         self::assertSame('live-value', $vault->retrieve($liveId), 'The live secret is not rotated');
+    }
+
+    #[Test]
+    public function aRecordStagedOverAnEarlierVersionOfTheLiveSecretIsIgnoredAndDeleted(): void
+    {
+        [$liveUid, $liveId] = $this->stagedChange();
+        $drafts             = $this->get(WorkspaceSecretDrafts::class);
+        $this->get(VaultServiceInterface::class)->rotate($liveId, 'rotated-after-staging', 'test');
+
+        $dropped = '';
+        self::assertNull($drafts->recordedForVersion(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, $drafts->liveVersionOf($liveId), $dropped), 'The row is ignored');
+        self::assertStringContainsString('rotated', $dropped);
+        self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'and deleted');
     }
 
     #[Test]
@@ -240,6 +253,7 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         self::assertSame($live->getWriteGroups(), $draft->getWriteGroups(), 'and its write groups');
         self::assertTrue($draft->isFrontendAccessible(), 'and its frontend flag');
         self::assertSame([3], $draft->getAllowedGroups());
+        self::assertSame(1, $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log')->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $draftId, 'action' => 'metadata_update']), 'The change of access is audited');
     }
 
     /**
@@ -275,7 +289,7 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
         $connection->insert(self::TABLE, ['pid' => 0, 'title' => 'Live', self::FIELD => $liveId]);
         $liveUid = (int) $connection->lastInsertId();
-        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $liveId);
+        $this->get(WorkspaceSecretDrafts::class)->record(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, $draftId, self::VERSION, $liveId, 1);
 
         return [$liveUid, $liveId, $draftId];
     }

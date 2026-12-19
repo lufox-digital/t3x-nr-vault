@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Netresearch\NrVault\Audit\AuditAction;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
@@ -17,6 +19,7 @@ use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Security\WorkspacePublishScope;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 
@@ -51,6 +54,7 @@ final readonly class WorkspaceSecretDrafts
         private WorkspacePublishScope $publishScope,
         private SecretRepositoryInterface $secretRepository,
         private AccessControlServiceInterface $accessControlService,
+        private AuditLogServiceInterface $auditLogService,
     ) {}
 
     /**
@@ -72,10 +76,10 @@ final readonly class WorkspaceSecretDrafts
      * What the workspace recorded for the field, for the version being
      * published. A row that names another version belongs to a change this
      * version never made, and a row staged over another live secret than the
-     * one the live row holds now is stale: both are ignored and deleted, and
+     * one the live row holds now, or over another version of it, is stale: all are ignored and deleted, and
      * $droppedBecause names the reason.
      */
-    public function recordedForVersion(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string &$droppedBecause = ''): ?string
+    public function recordedForVersion(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, int $liveVersion, string &$droppedBecause = ''): ?string
     {
         $row = $this->rowOf($table, $liveUid, $fieldName, $workspace);
         if ($row === null) {
@@ -86,6 +90,8 @@ final readonly class WorkspaceSecretDrafts
             $droppedBecause = 'it names another version';
         } elseif ($row['live'] !== $liveIdentifier) {
             $droppedBecause = 'the live secret was replaced after the change was staged';
+        } elseif ($row['liveVersion'] !== $liveVersion) {
+            $droppedBecause = 'the live secret was rotated after the change was staged';
         } else {
             return $row['identifier'];
         }
@@ -98,21 +104,21 @@ final readonly class WorkspaceSecretDrafts
     /**
      * Record that the workspace changed the field: $identifier is the draft
      * secret, '' a cleared field. $versionUid is the workspace version that
-     * holds the change and $liveIdentifier the live secret it was staged
-     * over. Replaces what was recorded before.
+     * holds the change, $liveIdentifier the live secret it was staged
+     * over and $liveVersion that secret's version number. Replaces what was recorded before.
      */
-    public function record(string $table, int $liveUid, string $fieldName, int $workspace, string $identifier, int $versionUid, string $liveIdentifier): void
+    public function record(string $table, int $liveUid, string $fieldName, int $workspace, string $identifier, int $versionUid, string $liveIdentifier, int $liveVersion): void
     {
         $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
         $key        = ['tablename' => $table, 'record_uid' => $liveUid, 'fieldname' => $fieldName, 'workspace' => $workspace];
 
         if ($connection->count('uid', self::TABLE, $key) > 0) {
-            $connection->update(self::TABLE, ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'tstamp' => time()], $key);
+            $connection->update(self::TABLE, ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'live_version' => $liveVersion, 'tstamp' => time()], $key);
 
             return;
         }
 
-        $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'crdate' => time(), 'tstamp' => time()]);
+        $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'live_version' => $liveVersion, 'crdate' => time(), 'tstamp' => time()]);
     }
 
     /**
@@ -163,13 +169,29 @@ final readonly class WorkspaceSecretDrafts
      */
     public function copyAccess(string $liveIdentifier, string $draftIdentifier): void
     {
-        $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
-        $draft = $this->secretRepository->findByIdentifierIncludingDisabled($draftIdentifier);
-        if (!$live instanceof Secret || !$draft instanceof Secret) {
-            throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
+        try {
+            $this->saveAccess($liveIdentifier, $draftIdentifier);
+        } catch (Throwable $e) {
+            $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, false, 'The access of the live secret could not be copied to the workspace draft', 'Workspace draft');
+
+            throw $e;
         }
 
-        $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+        $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, true, null, 'Workspace draft takes the access of the live secret');
+    }
+
+    /**
+     * The version number of the live secret, which a rotation raises. A
+     * missing secret or a failing lookup throws.
+     */
+    public function liveVersionOf(string $liveIdentifier): int
+    {
+        $secret = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        if (!$secret instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($liveIdentifier);
+        }
+
+        return $secret->version;
     }
 
     /**
@@ -241,6 +263,17 @@ final readonly class WorkspaceSecretDrafts
         return $this->publishScope->run([$liveIdentifier], $fn);
     }
 
+    private function saveAccess(string $liveIdentifier, string $draftIdentifier): void
+    {
+        $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        $draft = $this->secretRepository->findByIdentifierIncludingDisabled($draftIdentifier);
+        if (!$live instanceof Secret || !$draft instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
+        }
+
+        $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+    }
+
     /**
      * The live secret the recorded change was staged over.
      */
@@ -250,13 +283,13 @@ final readonly class WorkspaceSecretDrafts
     }
 
     /**
-     * @return array{identifier: string, version: int, live: string}|null
+     * @return array{identifier: string, version: int, live: string, liveVersion: int}|null
      */
     private function rowOf(string $table, int $liveUid, string $fieldName, int $workspace): ?array
     {
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable(self::TABLE);
         $row          = $queryBuilder
-            ->select('draft_identifier', 'version_uid', 'live_identifier')
+            ->select('draft_identifier', 'version_uid', 'live_identifier', 'live_version')
             ->from(self::TABLE)
             ->where(
                 $queryBuilder->expr()->eq('tablename', $queryBuilder->createNamedParameter($table)),
@@ -272,9 +305,10 @@ final readonly class WorkspaceSecretDrafts
         }
 
         return [
-            'identifier' => $row['draft_identifier'],
-            'version'    => is_numeric($row['version_uid'] ?? null) ? (int) $row['version_uid'] : 0,
-            'live'       => is_string($row['live_identifier'] ?? null) ? $row['live_identifier'] : '',
+            'identifier'  => $row['draft_identifier'],
+            'version'     => is_numeric($row['version_uid'] ?? null) ? (int) $row['version_uid'] : 0,
+            'live'        => is_string($row['live_identifier'] ?? null) ? $row['live_identifier'] : '',
+            'liveVersion' => is_numeric($row['live_version'] ?? null) ? (int) $row['live_version'] : 0,
         ];
     }
 

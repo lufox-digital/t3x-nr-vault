@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use Error;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -120,6 +121,8 @@ final class DataHandlerHookTest extends TestCase
 
     /** Whether the editor of the staging tests may rotate the live secret. */
     private bool $mayRotateLiveSecret = true;
+
+    private bool $accessCopyFails = false;
 
     protected function setUp(): void
     {
@@ -3306,6 +3309,31 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * A draft whose access cannot be copied from the live secret is undone:
+     * the version gets back what it held, the record is dropped and the
+     * secret is deleted. Nothing stays unrecorded.
+     */
+    #[Test]
+    public function aDraftWhoseAccessCannotBeCopiedIsUndone(): void
+    {
+        $this->accessCopyFails = true;
+        $this->subject         = $this->hookWith(new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory));
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $connection                 = $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $connection->method('count')->willReturn(0);
+        $connection->expects(self::once())->method('insert')->with('tx_nrvault_workspace_draft');
+        $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 7]);
+        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft');
+        $this->vaultService->expects(self::once())->method('delete');
+
+        $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+    }
+
+    /**
      * @return iterable<string, array{bool, int}>
      */
     public static function draftStoreOutcomeProvider(): iterable
@@ -3678,6 +3706,7 @@ final class DataHandlerHookTest extends TestCase
                 new WorkspacePublishScope(),
                 $this->secretRepositoryOfLiveSecret(),
                 $this->accessControlGranting(),
+                self::createStub(AuditLogServiceInterface::class),
             ),
         );
     }
@@ -3758,7 +3787,11 @@ final class DataHandlerHookTest extends TestCase
     {
         $repository = self::createStub(SecretRepositoryInterface::class);
         $repository->method('findByIdentifierIncludingDisabled')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
-        $repository->method('save')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+        if ($this->accessCopyFails) {
+            $repository->method('save')->willThrowException(new VaultException('save failed'));
+        } else {
+            $repository->method('save')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+        }
 
         return $repository;
     }
