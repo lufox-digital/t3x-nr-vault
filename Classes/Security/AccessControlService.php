@@ -71,6 +71,11 @@ final class AccessControlService implements AccessControlServiceInterface
          * open", which is the fail-closed answer.
          */
         private readonly ?BreakGlassStateInterface $breakGlassState = null,
+        /**
+         * The scope a workspace publish opens for the identifiers it applies
+         * (#614). Optional for the same reason as the break-glass state.
+         */
+        private readonly ?WorkspacePublishScope $workspacePublishScope = null,
     ) {}
 
     public function canRead(Secret $secret): bool
@@ -160,6 +165,17 @@ final class AccessControlService implements AccessControlServiceInterface
             // permission, even if a stale session reaches this layer.
             if ($this->isBackendUserDisabled($backendUser)) {
                 return false;
+            }
+
+            // A workspace publish applies a staged change: it reads, rotates and
+            // deletes; staging one creates its draft. The operation grant carries no identifier, so it is open for
+            // the whole scope; the per-secret check that follows every operation
+            // binds the scope to its identifiers (see hasAccess()). Evaluated after
+            // the checks above, so it never opens what they refuse.
+            if ($this->workspacePublishScope?->isActive() === true
+                && in_array($permission, [VaultPermission::SecretUse, VaultPermission::SecretRotate, VaultPermission::SecretDelete, VaultPermission::SecretCreate], true)
+            ) {
+                return true;
             }
 
             if ($this->adminBypassActive($this->isPrivilegedBackendUser($backendUser))) {
@@ -423,6 +439,15 @@ final class AccessControlService implements AccessControlServiceInterface
 
         // Backend user takes precedence
         if ($backendUser instanceof BackendUserAuthentication) {
+            // The identifiers a workspace publish applies pass, for every tier,
+            // but only here: a technical actor, a frontend request, the CLI
+            // placeholder and a disabled user were decided above or are
+            // refused first, and the scope never opens what they refuse. The
+            // actor is not replaced: the audit names the publishing user.
+            if (!$this->isBackendUserDisabled($backendUser) && $this->workspacePublishScope?->covers($secret->getIdentifier()) === true) {
+                return true;
+            }
+
             return $this->hasBackendUserAccess($backendUser, $secret, $permission);
         }
 

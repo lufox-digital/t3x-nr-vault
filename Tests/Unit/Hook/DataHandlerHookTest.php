@@ -11,6 +11,9 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use Error;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\DataHandlerHook;
@@ -21,7 +24,10 @@ use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
+use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Security\WorkspacePublishScope;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
@@ -112,6 +118,11 @@ final class DataHandlerHookTest extends TestCase
 
     /** @var array{BE_USER: mixed, TCA: mixed} */
     private array $savedGlobals;
+
+    /** Whether the editor of the staging tests may rotate the live secret. */
+    private bool $mayRotateLiveSecret = true;
+
+    private bool $accessCopyFails = false;
 
     protected function setUp(): void
     {
@@ -1367,6 +1378,29 @@ final class DataHandlerHookTest extends TestCase
         $this->vaultService->expects(self::never())->method('delete');
 
         $this->discardInCommand(self::LIVE_ROW, workspace: 1);
+    }
+
+    /**
+     * A discard whose record of staged secrets cannot be dropped is reported
+     * on the DataHandler, not swallowed.
+     */
+    #[Test]
+    public function aFailedDropOfTheRecordOfADiscardedVersionIsLogged(): void
+    {
+        $this->mockDiscard(holders: 1);
+        $connection = $this->createMock(Connection::class);
+        $connection->method('delete')->willThrowException(new RuntimeException('draft table unavailable'));
+        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $this->dataHandler->expects(self::once())->method('log')->with(
+            'tx_test',
+            7,
+            2,
+            self::anything(),
+            1,
+            self::stringContains('what the workspace recorded for its staged secrets could not be dropped'),
+        );
+
+        $this->discardInCommand(['uid' => 7, 't3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID]);
     }
 
     /**
@@ -3195,29 +3229,117 @@ final class DataHandlerHookTest extends TestCase
 
     /**
      * A version of a live record that holds a secret: a change of that
-     * secret in the workspace is refused with an error.
+     * secret in the workspace is staged as a draft under a new identifier. The
+     * live secret is neither rotated nor deleted (#614).
      */
     #[Test]
-    public function aWorkspaceChangeOfAnExistingSecretIsRefused(): void
+    public function aWorkspaceChangeOfAnExistingSecretIsStagedAsADraft(): void
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->mockRows(['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID], ['api_key' => self::EXISTING_UUID]);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $this->dataHandler->expects(self::never())->method('log');
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $fieldArray = ['title' => 'Changed', 'api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+
+        self::assertSame('Changed', $fieldArray['title']);
+        self::assertIsString($fieldArray['api_key']);
+        self::assertMatchesRegularExpression(self::UUID_PATTERN, $fieldArray['api_key']);
+        self::assertNotSame(self::EXISTING_UUID, $fieldArray['api_key'], 'The version holds a draft, not the live identifier');
+    }
+
+    /**
+     * The publish applies the staged change with system rights, so the right
+     * to rotate the live secret is checked where the change is staged: an
+     * editor without it has the field left out, with a visible error, and
+     * nothing is stored.
+     */
+    #[Test]
+    public function aChangeIsNotStagedForAnEditorWhoMayNotRotateTheLiveSecret(): void
+    {
+        $this->mayRotateLiveSecret = false;
+        $this->subject             = $this->hookWith(new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory));
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $this->vaultService->expects(self::never())->method('store');
+        $this->vaultService->expects(self::never())->method('rotate');
         $this->dataHandler->expects(self::once())->method('log')->with(
             'tx_test',
             7,
             2,
-            null,
+            self::anything(),
             1,
-            self::stringContains('can only be changed in the live workspace'),
+            self::stringContains('can only be changed by someone who may rotate it'),
         );
-        $this->vaultService->expects(self::never())->method('rotate');
 
         $fieldArray = ['title' => 'Changed', 'api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
-        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
 
-        self::assertSame(['title' => 'Changed'], $fieldArray, 'Only the vault field is left out');
+        self::assertSame(['title' => 'Changed'], $fieldArray, 'The field is left out, the others are saved');
+    }
+
+    /**
+     * What the workspace records is written only once the draft secret is
+     * stored: a failed store leaves no record behind that could name a draft
+     * that does not exist.
+     */
+    #[Test]
+    #[DataProvider('draftStoreOutcomeProvider')]
+    public function aStagedChangeIsRecordedOnlyWhenItsDraftWasStored(bool $storeFails, int $recordWrites): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $connection                 = $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $connection->method('count')->willReturn(0);
+        $connection->expects(self::exactly($recordWrites))->method('insert')->with('tx_nrvault_workspace_draft');
+        if ($storeFails) {
+            $this->vaultService->method('store')->willThrowException(new VaultException('store failed'));
+        }
+
+        $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+    }
+
+    /**
+     * A draft whose access cannot be copied from the live secret is undone:
+     * the version gets back what it held, the record is dropped and the
+     * secret is deleted. Nothing stays unrecorded.
+     */
+    #[Test]
+    public function aDraftWhoseAccessCannotBeCopiedIsUndone(): void
+    {
+        $this->accessCopyFails = true;
+        $this->subject         = $this->hookWith(new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory));
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
+        $connection                 = $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
+        $connection->method('count')->willReturn(0);
+        $connection->expects(self::once())->method('insert')->with('tx_nrvault_workspace_draft');
+        $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 7]);
+        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', self::callback(static fn (array $key): bool => ($key['version_uid'] ?? null) === 7));
+        $this->vaultService->expects(self::once())->method('delete');
+
+        $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+    }
+
+    /**
+     * @return iterable<string, array{bool, int}>
+     */
+    public static function draftStoreOutcomeProvider(): iterable
+    {
+        yield 'the draft was stored' => [false, 1];
+        yield 'the store failed' => [true, 0];
     }
 
     /**
@@ -3578,6 +3700,14 @@ final class DataHandlerHookTest extends TestCase
                 $vaultFieldResolver,
             ),
             $recordDeleteCleanup,
+            new WorkspaceSecretDrafts(
+                $this->connectionPool,
+                $this->vaultService,
+                new WorkspacePublishScope(),
+                $this->secretRepositoryOfLiveSecret(),
+                $this->accessControlGranting(),
+                self::createStub(AuditLogServiceInterface::class),
+            ),
         );
     }
 
@@ -3651,6 +3781,28 @@ final class DataHandlerHookTest extends TestCase
         $connection->method('select')->willReturn($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
         $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+    }
+
+    private function secretRepositoryOfLiveSecret(): SecretRepositoryInterface
+    {
+        $repository = self::createStub(SecretRepositoryInterface::class);
+        $repository->method('findByIdentifierIncludingDisabled')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+        if ($this->accessCopyFails) {
+            $repository->method('save')->willThrowException(new VaultException('save failed'));
+        } else {
+            $repository->method('save')->willReturn(new Secret(identifier: self::EXISTING_UUID, ownerUid: 1));
+        }
+
+        return $repository;
+    }
+
+    private function accessControlGranting(): AccessControlServiceInterface
+    {
+        $accessControl = self::createStub(AccessControlServiceInterface::class);
+        $accessControl->method('canWrite')->willReturn($this->mayRotateLiveSecret);
+        $accessControl->method('isGranted')->willReturn($this->mayRotateLiveSecret);
+
+        return $accessControl;
     }
 
     private function backendUserIn(int $workspace): BackendUserAuthentication&MockObject
