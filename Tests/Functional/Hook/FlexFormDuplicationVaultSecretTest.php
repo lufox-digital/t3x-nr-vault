@@ -554,6 +554,34 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
     }
 
     /**
+     * Core lets an editor change the parent pointer of an existing translation
+     * and takes the new parent's shared FlexForm value into it in the same
+     * save (TYPO3 14.3.14, DataHandler.php lines 1226-1229, 1472-1514). For a
+     * table with a shared vault column that save is refused: the pointer and
+     * the translation's identifier stay, and an error says why.
+     */
+    #[Test]
+    public function aTranslationCannotBeMovedToAnotherParent(): void
+    {
+        $uid        = $this->createContentElement('flexform-shared-' . bin2hex(random_bytes(8)));
+        $identifier = $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $uid);
+        $this->runDataHandler([], ['tt_content' => [$uid => ['localize' => 1]]]);
+        $translationUid = $this->findTranslationUid('tt_content', $uid);
+        $foreignUid     = $this->createContentElement('foreign-' . bin2hex(random_bytes(8)));
+        $errorsBefore   = $this->errorCount();
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start(['tt_content' => [$translationUid => ['header' => 'Moved', 'l18n_parent' => $foreignUid]]], []);
+        $dataHandler->process_datamap();
+
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        self::assertSame($uid, (int) $connection->fetchOne('SELECT l18n_parent FROM tt_content WHERE uid = ?', [$translationUid]), 'The parent pointer stays');
+        self::assertSame($identifier, $this->fetchFlexIdentifier('tt_content', 'pi_flexform', $translationUid), 'The translation keeps the identifier it shares');
+        self::assertSame('Moved', $connection->fetchOne('SELECT header FROM tt_content WHERE uid = ?', [$translationUid]), 'The rest of the save is left to core');
+        self::assertSame($errorsBefore + 1, $this->errorCount(), 'An error says why');
+    }
+
+    /**
      * In a workspace the identifier is compared with the XML of the record's
      * own version: an untouched save of the version's own secret passes, and
      * another record's identifier is refused.

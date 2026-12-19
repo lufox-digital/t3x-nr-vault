@@ -134,6 +134,7 @@ final class FlexFormVaultHook
             && $dataHandler->dontProcessTransformations;
 
         try {
+            $this->refuseParentPointerChange($fieldArray, $table, $id, $schema, $dataHandler);
             $this->processFlexFields($fieldArray, $table, $id, $schema, $dataHandler);
         } finally {
             $this->inDuplicationPass = false;
@@ -382,6 +383,70 @@ final class FlexFormVaultHook
                 unset($this->duplicationCommands[$handlerId]);
             }
         }
+    }
+
+    /**
+     * Refuse a change of the language parent pointer of an existing translation
+     * in a table with a shared FlexForm column (`l10n_mode = exclude`).
+     *
+     * Core lets an editor change the pointer (TYPO3 14.3.14, DataHandler.php
+     * lines 1226-1229, 1472-1514) and takes the new parent's values for the
+     * excluded fields into the translation in the same save. The translation
+     * would then hold, and could rotate or clear, the secret of a record its
+     * editor may not write. The pointer and the shared columns of that save are
+     * dropped; everything else is left to core.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function refuseParentPointerChange(
+        array &$fieldArray,
+        string $table,
+        string|int $id,
+        TcaSchema $schema,
+        ?DataHandler $dataHandler,
+    ): void {
+        if (!is_numeric($id) || (int) $id <= 0) {
+            return;
+        }
+
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca         = $GLOBALS['TCA'] ?? [];
+        $pointer     = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $sharedNames = [];
+        foreach ($schema->getFields() as $field) {
+            if (($field->getConfiguration()['type'] ?? '') === 'flex' && $this->translationSharedSecretResolver->isSharedColumn($table, $field->getName())) {
+                $sharedNames[] = $field->getName();
+            }
+        }
+
+        if ($pointer === '' || $sharedNames === [] || !array_key_exists($pointer, $fieldArray)) {
+            return;
+        }
+
+        $uid    = (int) $id;
+        $stored = $this->translationSharedSecretResolver->isTranslation($table, $uid)
+            ? $this->translationSharedSecretResolver->resolveParentUid($table, $uid, [])
+            : 0;
+        if ($stored === 0 || (is_numeric($fieldArray[$pointer]) && (int) $fieldArray[$pointer] === $stored)) {
+            return;
+        }
+
+        unset($fieldArray[$pointer]);
+        foreach ($sharedNames as $name) {
+            unset($fieldArray[$name]);
+        }
+
+        $message = sprintf(
+            'The language parent of %s:%d was not changed: its FlexForm column shares a vault secret with the parent record, so a translation cannot be moved to another parent.',
+            $table,
+            $uid,
+        );
+        if ($dataHandler instanceof DataHandler) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, $uid, 2, null, 1, $message);
+        }
+
+        $this->addFlashMessage($message, 'Vault Error', ContextualFeedbackSeverity::ERROR);
     }
 
     /**
