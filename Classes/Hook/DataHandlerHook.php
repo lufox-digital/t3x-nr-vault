@@ -26,8 +26,10 @@ use TYPO3\CMS\Core\Authentication\CommandLineUserAuthentication;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 
 use function array_search;
+use function implode;
 use function in_array;
 use function is_array;
 use function is_numeric;
@@ -119,6 +121,16 @@ final class DataHandlerHook
      */
     private array $keptLiveSecrets = [];
 
+    /**
+     * The identifier each record of the current data map run submitted for a
+     * vault field, after it was checked against the record. The default
+     * record is written before its translations are processed, so a clear
+     * pushed to a synchronized translation can only be compared with this.
+     *
+     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => uid => field => identifier
+     */
+    private array $submittedIdentifiers = [];
+
     public function __construct(
         private readonly ConnectionPool $connectionPool,
         private readonly VaultServiceInterface $vaultService,
@@ -160,6 +172,15 @@ final class DataHandlerHook
         if (!$user instanceof CommandLineUserAuthentication) {
             $fieldArray['nr_vault_creator_uid'] = $user->getUserId() ?? 0;
         }
+    }
+
+    /**
+     * Forget what the records of this data map run submitted: a DataHandler
+     * object can run another data map.
+     */
+    public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->submittedIdentifiers[spl_object_id($dataHandler)]);
     }
 
     /**
@@ -236,6 +257,18 @@ final class DataHandlerHook
             if ($this->refusesWorkspaceChange($table, $fieldName, $id, $dataHandler)) {
                 unset($fieldArray[$fieldName]);
                 continue;
+            }
+
+            // An update acts on the identifier the record itself stores, never on
+            // the one the form submits: a foreign identifier would rotate or
+            // delete another record's secret.
+            if (!$this->submittedIdentifierBelongsToRecord($table, $fieldName, $pending, $id, $dataHandler, $fieldArray)) {
+                unset($fieldArray[$fieldName]);
+                continue;
+            }
+
+            if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && is_numeric($id)) {
+                $this->submittedIdentifiers[spl_object_id($dataHandler)][$table][(int) $id][$fieldName] = $pending->identifier;
             }
 
             // Store pending secret for post-processing
@@ -335,6 +368,12 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
+
+                continue;
+            }
+
+            if ($pending->value === '' && $pending->identifier !== '') {
+                $this->emptyVersionsHolding($table, $fieldName, $pending->identifier, $uid, $dataHandler);
             }
         }
 
@@ -638,6 +677,311 @@ final class DataHandlerHook
     }
 
     /**
+     * Does the identifier an update of an existing secret submits (a rotate
+     * or a clear) belong to this record? Only the identifier the record
+     * itself stores counts, never the one the form carries: a foreign one
+     * would rotate or delete another record's secret and write it into this
+     * one. Refused writes are logged as an error the editor sees; a failing
+     * lookup refuses too. A new secret submits no identifier and passes.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function submittedIdentifierBelongsToRecord(string $table, string $fieldName, PendingSecret $pending, string|int $id, ?DataHandler $dataHandler, array $fieldArray = []): bool
+    {
+        if ($pending->isNew || $pending->identifier === '') {
+            return true;
+        }
+
+        try {
+            $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
+            $stored    = is_numeric($id) ? $this->storedValueOf($table, $fieldName, (int) $id, $workspace) : '';
+        } catch (Throwable $e) {
+            if ($dataHandler instanceof DataHandler) {
+                $this->logVaultLookupFailure($dataHandler, $e, $table, is_numeric($id) ? (int) $id : 0, 'stored_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
+            }
+
+            return false;
+        }
+
+        if ($stored === $pending->identifier) {
+            return true;
+        }
+
+        if ($this->isPushedFromDefaultRecord($table, $fieldName, $pending->identifier, $id, $dataHandler, $fieldArray)) {
+            // Not an error: the entry stays in the data map and is processed as
+            // for any rotate or clear, so the translation follows the default record.
+            return true;
+        }
+
+        if ($dataHandler instanceof DataHandler) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(
+                $table,
+                is_numeric($id) ? (int) $id : 0,
+                2,
+                null,
+                1,
+                'Vault field "' . $fieldName . '" was not saved: the identifier submitted does not belong to this record. Nothing was changed.',
+            );
+        }
+
+        return false;
+    }
+
+    /**
+     * Is the submitted identifier the one core pushed from the default
+     * record? With `allowLanguageSynchronization` core copies the default
+     * record's submitted value into each translation whose stored state for
+     * the field is `parent` (TYPO3 14.3.14, DataMapProcessor.php lines
+     * 497-515). That identifier is the default record's, so it is not an
+     * error.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function isPushedFromDefaultRecord(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler, array $fieldArray): bool
+    {
+        // Only an identifier the default record submitted in this run counts;
+        // what its column stores is not enough. A request that changes the
+        // translation's own state to something else is not a push either. Core strips a value
+        // submitted directly for such a field (DataMapProcessor::
+        // sanitizeTranslationItem()); this check does not rely on that.
+        if (!$dataHandler instanceof DataHandler || !is_numeric($id) || (int) $id <= 0) {
+            return false;
+        }
+
+        try {
+            $uid       = (int) $id;
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            // t3ver_wsid exists only on a workspace-aware table.
+            $aware = $this->workspaceVersionLookup->isWorkspaceAware($table);
+            $row   = $this->unrestrictedRow($table, $aware ? ['t3ver_wsid', 'l10n_state'] : ['l10n_state'], ['uid' => $uid]);
+            // In a workspace the state is the one of the translation's own
+            // version, as for storedValueOf(); the live row only where there is none.
+            if ($aware && $workspace > 0 && is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
+                $row = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true) ?? $row;
+            }
+
+            $state = is_array($row) && is_string($row['l10n_state'] ?? null) ? json_decode($row['l10n_state'], true) : null;
+            if (!is_array($state) || ($state[$fieldName] ?? null) !== 'parent') {
+                return false;
+            }
+
+            // Core resubmits the state it stores with a push; a different
+            // state in the same save changes what the translation follows.
+            if (array_key_exists('l10n_state', $fieldArray)) {
+                $submittedState = is_string($fieldArray['l10n_state']) ? json_decode($fieldArray['l10n_state'], true) : $fieldArray['l10n_state'];
+                if (!is_array($submittedState)) {
+                    return false;
+                }
+
+                // The order of the keys is not significant.
+                ksort($submittedState);
+                $storedState = $state;
+                ksort($storedState);
+                if ($submittedState !== $storedState) {
+                    return false;
+                }
+            }
+
+            $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, []);
+
+            if ($parentUid <= 0) {
+                return false;
+            }
+
+            // The default record is written first, so a clear has emptied its
+            // field by now: the comparison is with what it submitted.
+            return ($this->submittedIdentifiers[spl_object_id($dataHandler)][$table][$parentUid][$fieldName] ?? null) === $identifier;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * What the record itself stores in the field: in the live workspace the
+     * row, in a workspace the record's own version of $workspace, or the live
+     * row where there is none. '' for a row that does not exist. A failing
+     * lookup throws.
+     */
+    private function storedValueOf(string $table, string $fieldName, int $uid, int $workspace): string
+    {
+        if ($workspace > 0) {
+            $row = $this->unrestrictedRow($table, ['t3ver_wsid', $fieldName], ['uid' => $uid]);
+            if (is_array($row) && is_numeric($row['t3ver_wsid'] ?? null) && (int) $row['t3ver_wsid'] === 0) {
+                $version = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true);
+                $row     = $version ?? $row;
+            }
+        } else {
+            $row = $this->unrestrictedRow($table, [$fieldName], ['uid' => $uid]);
+        }
+
+        $value = is_array($row) ? ($row[$fieldName] ?? '') : '';
+
+        return is_string($value) ? $value : '';
+    }
+
+    /**
+     * One row by equality conditions, read without the frontend restrictions
+     * (hidden, starttime, endtime, deleted): a record the backend can edit
+     * is a record the hook must see. A failing lookup throws.
+     *
+     * @param list<string>              $columns
+     * @param array<string, int|string> $identifiers
+     *
+     * @return array<string, mixed>|false
+     */
+    private function unrestrictedRow(string $table, array $columns, array $identifiers): array|false
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder->select(...$columns)->from($table);
+        foreach ($identifiers as $column => $value) {
+            $queryBuilder->andWhere($queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($value)));
+        }
+
+        return $queryBuilder->executeQuery()->fetchAssociative();
+    }
+
+    /**
+     * The live records whose versions a clear of $uid reaches: the record and
+     * its translations.
+     *
+     * @return list<int>
+     */
+    private function liveRecordsOf(string $table, int $uid): array
+    {
+        $uids = [$uid];
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        if (is_string($pointer) && $pointer !== '') {
+            $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+            $queryBuilder->getRestrictions()->removeAll();
+            $translations = $queryBuilder
+                ->select('uid')
+                ->from($table)
+                ->where(
+                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+                )
+                ->executeQuery()
+                ->fetchFirstColumn();
+            foreach ($translations as $translation) {
+                if (is_numeric($translation)) {
+                    $uids[] = (int) $translation;
+                }
+            }
+        }
+
+        return $uids;
+    }
+
+    /**
+     * A clear on the live record revokes the secret everywhere (#609): once
+     * its secret is deleted, the field is emptied in every workspace version
+     * that still holds the identifier, so publishing such a version publishes
+     * an empty field and never a dangling identifier. A version that holds a
+     * secret of its own does not hold this identifier and is not touched. The
+     * editor is told which versions were emptied.
+     *
+     * A write in a workspace changes a version only; it never reaches here.
+     * A failing lookup or update is logged as an error: the secret is gone
+     * then, and the versions that still name it have to be emptied by hand.
+     */
+    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler): void
+    {
+        try {
+            if (!$this->workspaceVersionLookup->isWorkspaceAware($table) || $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0) {
+                return;
+            }
+
+            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $this->liveRecordsOf($table, $uid));
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
+
+            return;
+        }
+
+        if ($versions === []) {
+            return;
+        }
+
+        // Every version is emptied before anything else runs: the notice is
+        // built afterwards, so a failed lookup in it cannot leave a later
+        // version holding the deleted identifier.
+        $connection = $this->connectionPool->getConnectionForTable($table);
+        $emptied    = [];
+        foreach ($versions as $version) {
+            try {
+                // Matches the identifier too: a version whose field changed since
+                // it was looked up keeps its new value, and only rows the UPDATE
+                // changed are named in the notice.
+                if ($connection->update($table, [$fieldName => ''], ['uid' => $version['uid'], $fieldName => $identifier]) > 0) {
+                    $emptied[] = $version;
+                }
+            } catch (Throwable $e) {
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace version ' . $table . ':' . $version['uid'] . ' that held it could not be emptied.');
+            }
+        }
+
+        if ($emptied === []) {
+            return;
+        }
+
+        try {
+            $this->announceEmptiedVersions($table, $fieldName, $emptied, $dataHandler);
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', 'The secret was deleted and the workspace versions that held it were emptied; the notice naming them could not be shown.');
+        }
+    }
+
+    /**
+     * Tell the editor which workspace versions a live clear emptied. Workspaces
+     * the backend user cannot access are counted, not named.
+     *
+     * @param list<array{uid: int, workspace: int, live: int}> $emptied
+     */
+    private function announceEmptiedVersions(string $table, string $fieldName, array $emptied, DataHandler $dataHandler): void
+    {
+        $named  = [];
+        $hidden = 0;
+        foreach ($emptied as $version) {
+            if ($this->mayAccessWorkspace($dataHandler, $version['workspace'])) {
+                $named[] = 'workspace "' . $this->workspaceTitle($version['workspace']) . '", record ' . $table . ':' . ($version['live'] > 0 ? $version['live'] : $version['uid']);
+            } else {
+                ++$hidden;
+            }
+        }
+
+        if ($hidden > 0) {
+            $named[] = $hidden . ' version(s) in workspaces you cannot access';
+        }
+
+        $this->pendingSecretPersister->addFlashMessage(
+            'The secret of field "' . $fieldName . '" was deleted. The field was also emptied in the workspace versions that still held it ('
+            . implode('; ', $named) . '); publishing such a version publishes an empty field.',
+            'Vault secret removed from workspace versions',
+            ContextualFeedbackSeverity::WARNING,
+        );
+    }
+
+    private function mayAccessWorkspace(DataHandler $dataHandler, int $workspace): bool
+    {
+        /** @phpstan-ignore method.internal */
+        return $dataHandler->BE_USER->checkWorkspace($workspace) !== false;
+    }
+
+    private function workspaceTitle(int $workspace): string
+    {
+        $title = $this->connectionPool
+            ->getConnectionForTable('sys_workspace')
+            ->select(['title'], 'sys_workspace', ['uid' => $workspace])
+            ->fetchOne();
+
+        return is_string($title) && $title !== '' ? $title : '#' . $workspace;
+    }
+
+    /**
      * Is this write, made in a workspace, a change of a secret the live
      * record holds? Then it is refused and logged as an error on the
      * DataHandler, which the editor sees: an existing secret can only be
@@ -680,13 +1024,12 @@ final class DataHandlerHook
      */
     private function liveValueOf(string $table, string $fieldName, int $uid): string
     {
-        $connection = $this->connectionPool->getConnectionForTable($table);
-        $row        = $connection->select(['t3ver_wsid', 't3ver_oid', $fieldName], $table, ['uid' => $uid])->fetchAssociative();
-        $workspace  = is_array($row) ? ($row['t3ver_wsid'] ?? 0) : 0;
-        $liveUid    = is_array($row) ? ($row['t3ver_oid'] ?? 0) : 0;
+        $row       = $this->unrestrictedRow($table, ['t3ver_wsid', 't3ver_oid', $fieldName], ['uid' => $uid]);
+        $workspace = is_array($row) ? ($row['t3ver_wsid'] ?? 0) : 0;
+        $liveUid   = is_array($row) ? ($row['t3ver_oid'] ?? 0) : 0;
         if (is_numeric($workspace) && (int) $workspace > 0) {
             $row = is_numeric($liveUid) && (int) $liveUid > 0
-                ? $connection->select([$fieldName], $table, ['uid' => (int) $liveUid])->fetchAssociative()
+                ? $this->unrestrictedRow($table, [$fieldName], ['uid' => (int) $liveUid])
                 : false;
         }
 
@@ -725,8 +1068,8 @@ final class DataHandlerHook
 
         try {
             $connection = $this->connectionPool->getConnectionForTable($table);
-            $live       = $connection->select($vaultFields, $table, ['uid' => (int) $id])->fetchAssociative();
-            $version    = $connection->select(['t3ver_oid', ...$vaultFields], $table, ['uid' => (int) $versionUid])->fetchAssociative();
+            $live       = $this->unrestrictedRow($table, $vaultFields, ['uid' => (int) $id]);
+            $version    = $this->unrestrictedRow($table, ['t3ver_oid', ...$vaultFields], ['uid' => (int) $versionUid]);
             $versionOf  = is_array($version) ? ($version['t3ver_oid'] ?? 0) : 0;
             if (!is_numeric($versionOf) || (int) $versionOf !== (int) $id) {
                 return;
@@ -1187,7 +1530,7 @@ final class DataHandlerHook
         }
 
         $workspace     = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
-        $parentVersion = $this->workspaceVersionLookup->versionOf($table, $parentUid, $workspace);
+        $parentVersion = $this->workspaceVersionLookup->versionOf($table, $parentUid, $workspace, true);
         $versionValue  = $parentVersion[$fieldName] ?? null;
 
         return is_string($versionValue)

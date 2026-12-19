@@ -16,6 +16,7 @@ use TYPO3\CMS\Core\Information\Typo3Version;
 
 use function is_array;
 use function is_numeric;
+use function is_string;
 use function property_exists;
 
 /**
@@ -63,11 +64,13 @@ final readonly class WorkspaceVersionLookup
 
     /**
      * The version of a live record in a workspace, or null in the live
-     * workspace or when there is none.
+     * workspace or when there is none. Soft-deleted versions are included, as
+     * a discard has to reach them; $currentOnly leaves them out and, where
+     * several remain, takes the one with the highest uid.
      *
      * @return array<string, mixed>|null
      */
-    public function versionOf(string $table, int $liveUid, int $workspace): ?array
+    public function versionOf(string $table, int $liveUid, int $workspace, bool $currentOnly = false): ?array
     {
         if ($workspace <= 0) {
             return null;
@@ -76,17 +79,84 @@ final readonly class WorkspaceVersionLookup
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
 
-        $row = $queryBuilder
+        $queryBuilder
             ->select('*')
             ->from($table)
             ->where(
                 $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
                 $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
-            )
-            ->executeQuery()
-            ->fetchAssociative();
+            );
+        if ($currentOnly) {
+            /** @var array<string, array{ctrl?: array{delete?: string}}> $tca */
+            $tca         = $GLOBALS['TCA'] ?? [];
+            $deleteField = $tca[$table]['ctrl']['delete'] ?? '';
+            if ($deleteField !== '') {
+                $queryBuilder->andWhere($queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)));
+            }
+
+            $queryBuilder->orderBy('uid', 'DESC')->setMaxResults(1);
+        }
+
+        $row = $queryBuilder->executeQuery()->fetchAssociative();
 
         return is_array($row) ? $row : null;
+    }
+
+    /**
+     * The workspace versions of $table that hold this identifier as the whole
+     * value of $column: every version core creates copies its live row, so it
+     * shares the live identifier until its own field is written. Soft-deleted
+     * versions are included. A table without workspace support has none. A
+     * failing lookup throws.
+     *
+     * Only versions of the given live records count, never a version of
+     * another record that happens to hold the identifier. A translation
+     * created inside a workspace has no live original (`t3ver_oid` 0) and
+     * counts through its translation pointer.
+     *
+     * @param list<int> $liveUids the live records whose versions are meant
+     *
+     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid
+     */
+    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids): array
+    {
+        if (!$this->isWorkspaceAware($table) || $liveUids === []) {
+            return [];
+        }
+
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca      = $GLOBALS['TCA'] ?? [];
+        $pointer  = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $ofRecord = [$queryBuilder->expr()->in('t3ver_oid', $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY))];
+        if (is_string($pointer) && $pointer !== '') {
+            $ofRecord[] = $queryBuilder->expr()->in($pointer, $queryBuilder->createNamedParameter($liveUids, Connection::PARAM_INT_ARRAY));
+        }
+
+        $rows = $queryBuilder
+            ->select('uid', 't3ver_wsid', 't3ver_oid')
+            ->from($table)
+            ->where(
+                $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+                $queryBuilder->expr()->or(...$ofRecord),
+            )
+            ->orderBy('uid')
+            ->executeQuery()
+            ->fetchAllAssociative();
+
+        $versions = [];
+        foreach ($rows as $row) {
+            $versions[] = [
+                'uid'       => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
+                'workspace' => is_numeric($row['t3ver_wsid'] ?? null) ? (int) $row['t3ver_wsid'] : 0,
+                'live'      => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+            ];
+        }
+
+        return $versions;
     }
 
     /**

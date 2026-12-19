@@ -94,12 +94,13 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
     {
         $vaultService      = $this->get(VaultServiceInterface::class);
         $encryptionService = $this->get(EncryptionServiceInterface::class);
-        $hook              = $this->createHookWithVaultFields('tx_test', ['secret_field']);
+        $hook              = $this->createHookWithVaultFields('pages', ['title']);
 
         // Pre-create the secret
         $vaultIdentifier = $this->generateUuidV7();
         $originalValue   = 'original-value';
         $vaultService->store($vaultIdentifier, $originalValue);
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier);
 
         try {
             $originalChecksum = $encryptionService->calculateChecksum($originalValue);
@@ -107,19 +108,19 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             // Update: field array has new value + existing identifier + checksum
             $newValue   = 'rotated-value';
             $fieldArray = [
-                'secret_field' => [
+                'title' => [
                     'value'             => $newValue,
                     '_vault_identifier' => $vaultIdentifier,
                     '_vault_checksum'   => $originalChecksum,
                 ],
             ];
 
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99);
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid);
             // After pre-processing the identifier must still be the existing one
-            self::assertSame($vaultIdentifier, $fieldArray['secret_field'], 'Existing identifier must be preserved');
+            self::assertSame($vaultIdentifier, $fieldArray['title'], 'Existing identifier must be preserved');
 
             $dataHandler = $this->createDataHandler();
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $dataHandler);
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $dataHandler);
 
             $retrieved = $vaultService->retrieve($vaultIdentifier);
             self::assertSame($newValue, $retrieved, 'Vault must contain rotated secret value');
@@ -137,28 +138,29 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
     public function hookKeepsExistingSecretWhenFieldLeftUntouched(): void
     {
         $vaultService = $this->get(VaultServiceInterface::class);
-        $hook         = $this->createHookWithVaultFields('tx_test', ['secret_field']);
+        $hook         = $this->createHookWithVaultFields('pages', ['title']);
 
         $vaultIdentifier = $this->generateUuidV7();
         $originalValue   = 'keep-me-secret';
         $vaultService->store($vaultIdentifier, $originalValue);
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier);
 
         try {
             // Untouched re-save: empty value but the checksum the element renders
             // for an existing secret is still present.
             $fieldArray = [
-                'secret_field' => [
+                'title' => [
                     'value'             => '',
                     '_vault_identifier' => $vaultIdentifier,
                     '_vault_checksum'   => hash('sha256', $vaultIdentifier),
                 ],
             ];
 
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99);
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid);
             // An untouched field is dropped from the datamap, so the DB keeps it.
-            self::assertArrayNotHasKey('secret_field', $fieldArray, 'Untouched secret must not be rewritten');
+            self::assertArrayNotHasKey('title', $fieldArray, 'Untouched secret must not be rewritten');
 
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $this->createDataHandler());
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $this->createDataHandler());
 
             $retrieved = $vaultService->retrieve($vaultIdentifier);
             self::assertSame($originalValue, $retrieved, 'Vault secret must survive an untouched save (issue #223)');
@@ -218,11 +220,14 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $this->setUpVaultFieldPermissionUser();
 
         $vaultService = $this->get(VaultServiceInterface::class);
-        $hook         = $this->createHookWithVaultFields('tx_test', [$fieldName]);
+        $hook         = $this->createHookWithVaultFields('pages', [$fieldName]);
 
         $vaultIdentifier = $this->generateUuidV7();
         $originalValue   = 'protected-value';
         $vaultService->store($vaultIdentifier, $originalValue);
+        // A real row that stores the identifier, so the identifier guard
+        // passes and only the TSconfig check can refuse the write.
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier, $fieldName);
 
         try {
             $fieldArray = [
@@ -234,20 +239,20 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             ];
 
             $dataHandler = $this->createDataHandler();
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99, $dataHandler);
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid, $dataHandler);
             self::assertArrayNotHasKey($fieldName, $fieldArray, 'Denied field must be dropped from the datamap');
 
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $dataHandler);
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $dataHandler);
 
             self::assertSame(
                 $originalValue,
                 $vaultService->retrieve($vaultIdentifier),
                 'Stored secret must survive a submission to a TSconfig-protected field',
             );
-            self::assertNotSame(
-                [],
-                $dataHandler->errorLog,
-                'The discarded value must be reported to the editor',
+            self::assertStringContainsString(
+                'TSconfig vault.permissions',
+                json_encode($dataHandler->errorLog, JSON_THROW_ON_ERROR),
+                'The discarded value must be reported to the editor as a TSconfig refusal',
             );
         } finally {
             $this->safeDelete($vaultService, $vaultIdentifier);
@@ -265,15 +270,16 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $this->setUpVaultFieldPermissionUser();
 
         $vaultService = $this->get(VaultServiceInterface::class);
-        $hook         = $this->createHookWithVaultFields('tx_test', ['secret_unrestricted']);
+        $hook         = $this->createHookWithVaultFields('pages', ['title']);
 
         $vaultIdentifier = $this->generateUuidV7();
         $vaultService->store($vaultIdentifier, 'original-value');
+        $uid = $this->insertRecordHolding('pages', $vaultIdentifier);
 
         try {
             $newValue   = 'value-from-regular-save';
             $fieldArray = [
-                'secret_unrestricted' => [
+                'title' => [
                     'value'             => $newValue,
                     '_vault_identifier' => $vaultIdentifier,
                     '_vault_checksum'   => hash('sha256', $vaultIdentifier),
@@ -281,10 +287,10 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             ];
 
             $dataHandler = $this->createDataHandler();
-            $hook->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 99, $dataHandler);
-            self::assertSame($vaultIdentifier, $fieldArray['secret_unrestricted'], 'Existing identifier must be preserved');
+            $hook->processDatamap_preProcessFieldArray($fieldArray, 'pages', $uid, $dataHandler);
+            self::assertSame($vaultIdentifier, $fieldArray['title'], 'Existing identifier must be preserved');
 
-            $hook->processDatamap_afterDatabaseOperations('update', 'tx_test', 99, $fieldArray, $dataHandler);
+            $hook->processDatamap_afterDatabaseOperations('update', 'pages', $uid, $fieldArray, $dataHandler);
 
             self::assertSame(
                 $newValue,
@@ -301,8 +307,8 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
      */
     public static function nonEditableFieldProvider(): iterable
     {
-        yield 'edit denied' => ['secret_edit_denied'];
-        yield 'read-only' => ['secret_read_only'];
+        yield 'edit denied' => ['nav_title'];
+        yield 'read-only' => ['subtitle'];
     }
 
     #[Test]
@@ -576,6 +582,18 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
         $cacheProperty->setValue($hook, [$table => $vaultFields]);
 
         return $hook;
+    }
+
+    /**
+     * A live row of $table whose $column holds $identifier, so the hook
+     * finds the identifier the record itself stores. Returns its uid.
+     */
+    private function insertRecordHolding(string $table, string $identifier, string $column = 'title'): int
+    {
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable($table);
+        $connection->insert($table, ['pid' => 0, $column => $identifier]);
+
+        return (int) $connection->lastInsertId();
     }
 
     /**

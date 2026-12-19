@@ -19,13 +19,17 @@ use Netresearch\NrVault\TCA\VaultFieldHelper;
  */
 return [
     'ctrl' => [
-        'title'        => 'Vault test versioned record',
-        'label'        => 'title',
-        'crdate'       => 'crdate',
-        'tstamp'       => 'tstamp',
-        'delete'       => 'deleted',
-        'versioningWS' => true,
-        'rootLevel'    => -1,
+        'title'         => 'Vault test versioned record',
+        'label'         => 'title',
+        'crdate'        => 'crdate',
+        'tstamp'        => 'tstamp',
+        'delete'        => 'deleted',
+        'versioningWS'  => true,
+        'rootLevel'     => -1,
+        'enablecolumns' => [
+            'disabled' => 'hidden',
+            'endtime'  => 'endtime',
+        ],
     ],
     'columns' => [
         'title' => [

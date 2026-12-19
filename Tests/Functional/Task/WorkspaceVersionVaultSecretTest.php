@@ -20,11 +20,13 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ReflectionProperty;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
+use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
 
@@ -56,7 +58,13 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     /** Workspace-aware and translated, with an `l10n_mode = exclude` vault field. */
     private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
 
+    private const SYNCED_TABLE = 'tx_nrvaulttest_synced';
+
+    private const SYNCED_PLAIN_TABLE = 'tx_nrvaulttest_syncedplain';
+
     private const WORKSPACE = 1;
+
+    private const OTHER_WORKSPACE = 2;
 
     private const LIVE_KEEPS_SECRET = 'The live record keeps its secret';
 
@@ -433,6 +441,388 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Clear revokes everywhere (#609): a clear on the live record empties the
+     * field in the workspace version that still holds the identifier, deletes
+     * the secret, and tells the editor which version was emptied.
+     */
+    #[Test]
+    public function aLiveClearEmptiesTheVersionThatHoldsTheSecretAndDeletesIt(): void
+    {
+        $actionService                   = new ActionService();
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->fieldOf($liveUid), 'The live record is cleared');
+        self::assertSame('', $this->fieldOf($versionUid), 'The version is emptied, not left with a dangling identifier');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+        $notice = implode("\n", $this->flashMessages());
+        self::assertStringContainsString('Orphan cleanup workspace', $notice, 'The editor is told which workspace was emptied');
+        self::assertStringContainsString(self::TABLE . ':' . $liveUid, $notice, 'The editor is told which record was emptied');
+    }
+
+    #[Test]
+    public function aLiveClearEmptiesTheVersionsOfTwoWorkspaces(): void
+    {
+        $actionService                   = new ActionService();
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+        $otherUid                        = $this->createVersionIn($actionService, $liveUid, self::OTHER_WORKSPACE);
+        self::assertSame($liveId, $this->fieldOf($otherUid), 'The second version shares the live identifier');
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->fieldOf($versionUid), 'The first version is emptied');
+        self::assertSame('', $this->fieldOf($otherUid), 'The second version is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+    }
+
+    /**
+     * A version that holds a secret of its own is not touched.
+     */
+    #[Test]
+    public function aLiveClearLeavesTheVersionWithItsOwnSecret(): void
+    {
+        $actionService = new ActionService();
+        $ownValue      = 'own-' . bin2hex(random_bytes(8));
+        $liveUid       = $this->createLiveRecord($actionService, []);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $ownValue]);
+        $ownUid = $this->versionUidOf($liveUid);
+        $ownId  = $this->fieldOf($ownUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => 'live-' . bin2hex(random_bytes(8))]);
+        $liveId   = $this->fieldOf($liveUid);
+        $otherUid = $this->createVersionIn($actionService, $liveUid, self::OTHER_WORKSPACE);
+        self::assertSame($liveId, $this->fieldOf($otherUid));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The version with its own secret keeps its identifier');
+        self::assertSame($ownValue, $this->get(VaultServiceInterface::class)->retrieve($ownId), 'Its secret survives');
+        self::assertSame('', $this->fieldOf($otherUid), 'The version that held the live identifier is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The live secret is deleted');
+    }
+
+    /**
+     * The versions of a translation that shares the default record's secret
+     * (`l10n_mode = exclude`) are emptied too.
+     */
+    #[Test]
+    public function aLiveClearEmptiesTheVersionOfASharingTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createTranslatedRecord($actionService, 'live-' . bin2hex(random_bytes(8)));
+        $liveId                        = $this->tokenOf($defaultUid);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $translationUid, ['title' => 'Translation in the workspace']);
+        $translationVersion = $this->versionUidOf($translationUid, self::TRANSLATED_TABLE);
+        self::assertSame($liveId, $this->tokenOf($translationVersion), 'The translation version shares the live identifier');
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $defaultUid, ['api_token' => $this->clearValue($liveId)]);
+
+        self::assertSame('', $this->tokenOf($translationVersion), 'The translation version is emptied');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The secret is deleted');
+    }
+
+    /**
+     * A clear submits the identifier the form carries. Only the identifier the
+     * live row stores counts: a foreign one deletes nothing and empties no
+     * version of another record.
+     */
+    #[Test]
+    public function aClearSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService                             = new ActionService();
+        $foreignValue                              = 'foreign-' . bin2hex(random_bytes(8));
+        [$foreignUid, $foreignVersion, $foreignId] = $this->createSharingVersion($actionService, $foreignValue);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $ownUid = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $ownId  = $this->fieldOf($ownUid);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($foreignId)]);
+
+        self::assertSame($foreignId, $this->fieldOf($foreignVersion), "The other record's version keeps its identifier");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other live record keeps its identifier');
+        self::assertSame($foreignValue, $this->get(VaultServiceInterface::class)->retrieve($foreignId), "The other record's secret survives");
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The record keeps its own identifier');
+        self::assertTrue($this->get(VaultServiceInterface::class)->exists($ownId), 'Its own secret survives');
+    }
+
+    /**
+     * A translation created inside a workspace is a new record (no live
+     * original) that points at the default record and carries its identifier.
+     */
+    #[Test]
+    public function aLiveClearEmptiesATranslationLocalizedInAWorkspaceAndPublishingKeepsItEmpty(): void
+    {
+        $actionService = new ActionService();
+        $created       = $actionService->createNewRecord(self::TRANSLATED_TABLE, 1, ['title' => 'Default record', 'api_token' => 'live-' . bin2hex(random_bytes(8))]);
+        $createdUids   = $created[self::TRANSLATED_TABLE] ?? null;
+        self::assertIsArray($createdUids);
+        $defaultUid = $createdUids[0] ?? null;
+        self::assertIsInt($defaultUid);
+        $liveId = $this->tokenOf($defaultUid);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $localized     = $actionService->localizeRecord(self::TRANSLATED_TABLE, $defaultUid, 1);
+        $localizedUids = $localized[self::TRANSLATED_TABLE] ?? null;
+        self::assertIsArray($localizedUids);
+        $translationUid = $localizedUids[$defaultUid] ?? null;
+        self::assertIsInt($translationUid);
+        self::assertSame($liveId, $this->tokenOf($translationUid), 'The workspace translation shares the live identifier');
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TRANSLATED_TABLE, $defaultUid, ['api_token' => $this->clearValue($liveId)]);
+        self::assertSame('', $this->tokenOf($translationUid), 'The workspace translation is emptied');
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->publishRecord(self::TRANSLATED_TABLE, $translationUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->tokenOf($translationUid), 'The published translation is empty');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The old secret does not come back');
+    }
+
+    /**
+     * @return iterable<string, array{array<string, int>}>
+     */
+    public static function recordsOutsideTheFrontendRestrictions(): iterable
+    {
+        yield 'hidden' => [['hidden' => 1]];
+        yield 'past its endtime' => [['endtime' => 1]];
+    }
+
+    /**
+     * A hidden record, or one past its endtime, is an ordinary record to the
+     * backend: a rotate of its secret acts on the identifier it stores.
+     *
+     * @param array<string, int> $restriction
+     */
+    #[Test]
+    #[DataProvider('recordsOutsideTheFrontendRestrictions')]
+    public function aRotateOfARecordOutsideTheFrontendRestrictionsIsNotRefused(array $restriction): void
+    {
+        $actionService = new ActionService();
+        $value         = 'own-' . bin2hex(random_bytes(8));
+        $uid           = $this->createLiveRecord($actionService, ['api_key' => $value]);
+        $id            = $this->fieldOf($uid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, $restriction, ['uid' => $uid]);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $uid, ['api_key' => $this->changedValue('rotated', $id, $value)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The rotate is not refused');
+        self::assertSame($id, $this->fieldOf($uid));
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($id));
+    }
+
+    /**
+     * @param array<string, int> $restriction
+     */
+    #[Test]
+    #[DataProvider('recordsOutsideTheFrontendRestrictions')]
+    public function aClearOfARecordOutsideTheFrontendRestrictionsIsNotRefused(array $restriction): void
+    {
+        $actionService = new ActionService();
+        $uid           = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $id            = $this->fieldOf($uid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, $restriction, ['uid' => $uid]);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $uid, ['api_key' => $this->clearValue($id)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The clear is not refused');
+        self::assertSame('', $this->fieldOf($uid));
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($id));
+    }
+
+    /**
+     * A write names an identifier the form carried. Every update of an
+     * existing secret, a rotate as well as a clear, acts only on the
+     * identifier the record stores: a foreign one changes nothing in the
+     * other record and is refused.
+     */
+    #[Test]
+    public function aRotateSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService = new ActionService();
+        $foreignValue  = 'foreign-' . bin2hex(random_bytes(8));
+        $ownValue      = 'own-' . bin2hex(random_bytes(8));
+        $foreignUid    = $this->createLiveRecord($actionService, ['api_key' => $foreignValue]);
+        $foreignId     = $this->fieldOf($foreignUid);
+        $ownUid        = $this->createLiveRecord($actionService, ['api_key' => $ownValue]);
+        $ownId         = $this->fieldOf($ownUid);
+        $errorsBefore  = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('hijacked', $foreignId, $foreignValue)]);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is not rotated");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other record keeps its identifier');
+        self::assertSame($ownId, $this->fieldOf($ownUid), 'The record keeps its own identifier');
+        self::assertSame($ownValue, $vault->retrieve($ownId), 'Its own secret is not rotated either');
+        self::assertGreaterThan($errorsBefore, $this->errorLogEntries(), 'The refusal is logged as an error');
+    }
+
+    /**
+     * In a workspace the comparison is made with the record's own version, or
+     * with the live row where there is none: a rotate or a clear that names
+     * another record's identifier is refused there too.
+     */
+    #[Test]
+    public function aWorkspaceWriteSubmittingAnotherRecordsIdentifierChangesNothing(): void
+    {
+        $actionService = new ActionService();
+        $foreignValue  = 'foreign-' . bin2hex(random_bytes(8));
+        $foreignUid    = $this->createLiveRecord($actionService, ['api_key' => $foreignValue]);
+        $foreignId     = $this->fieldOf($foreignUid);
+        $ownUid        = $this->createLiveRecord($actionService, []);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $draftValue = 'draft-' . bin2hex(random_bytes(8));
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $draftValue]);
+        $ownVersion = $this->versionUidOf($ownUid);
+        $ownId      = $this->fieldOf($ownVersion);
+        self::assertNotSame('', $ownId, 'The version holds a secret of its own');
+        self::assertNotSame($foreignId, $ownId);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('rotated', $ownId, $draftValue)]);
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($ownId), "A rotate of the version's own secret still works");
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->changedValue('hijacked', $foreignId, $foreignValue)]);
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($foreignId)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        $vault = $this->get(VaultServiceInterface::class);
+        self::assertSame($foreignValue, $vault->retrieve($foreignId), "The other record's secret is neither rotated nor deleted");
+        self::assertSame($foreignId, $this->fieldOf($foreignUid), 'The other live record keeps its identifier');
+        self::assertSame($ownId, $this->fieldOf($ownVersion), 'The version keeps its own identifier');
+        self::assertSame('rotated', $vault->retrieve($ownId), 'Its own secret survives');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function deletedVersionRowPositions(): iterable
+    {
+        yield 'deleted row first' => ['deleted-first'];
+        yield 'deleted row last' => ['deleted-last'];
+        yield 'two rows, not deleted' => ['two-current'];
+    }
+
+    /**
+     * A soft-deleted version row next to the current one must not win the
+     * comparison, whichever has the lower uid, and of several remaining rows
+     * the highest uid is the current version.
+     */
+    #[Test]
+    #[DataProvider('deletedVersionRowPositions')]
+    public function aSoftDeletedVersionRowDoesNotHideTheCurrentVersionsIdentifier(string $case): void
+    {
+        $actionService = new ActionService();
+        $liveUid       = $this->createLiveRecord($actionService, []);
+        $draftValue    = 'draft-' . bin2hex(random_bytes(8));
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $draftValue]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $versionUid = $this->versionUidOf($liveUid);
+        $currentId  = $this->fieldOf($versionUid);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TABLE);
+        $row        = $connection->select(['*'], self::TABLE, ['uid' => $versionUid])->fetchAssociative();
+        self::assertIsArray($row);
+        unset($row['uid']);
+
+        if ($case === 'deleted-first' || $case === 'two-current') {
+            // The first version row is deleted (or stale); the current one is a row of its own, with a higher uid.
+            if ($case === 'deleted-first') {
+                $connection->update(self::TABLE, ['deleted' => 1], ['uid' => $versionUid]);
+            }
+
+            $currentId  = '01938a00-0000-7000-8000-' . bin2hex(random_bytes(6));
+            $draftValue = 'current-value';
+            $this->get(VaultServiceInterface::class)->store($currentId, $draftValue);
+            $connection->insert(self::TABLE, ['api_key' => $currentId, 'deleted' => 0] + $row);
+        } else {
+            // A deleted copy with a higher uid than the current version.
+            $connection->insert(self::TABLE, ['api_key' => '01938a00-0000-7000-8000-' . bin2hex(random_bytes(6)), 'deleted' => 1] + $row);
+        }
+
+        $errorsBefore = $this->errorLogEntries();
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->changedValue('rotated', $currentId, $draftValue)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The write is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($currentId));
+    }
+
+    /**
+     * Only versions of the cleared record (and its translations) are emptied,
+     * even when a version of another record holds the same identifier.
+     */
+    #[Test]
+    public function aClearEmptiesNoVersionOfAnotherRecord(): void
+    {
+        $actionService      = new ActionService();
+        [, $foreignVersion] = $this->createSharingVersion($actionService, 'foreign-' . bin2hex(random_bytes(8)));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $ownUid = $this->createLiveRecord($actionService, ['api_key' => 'own-' . bin2hex(random_bytes(8))]);
+        $ownId  = $this->fieldOf($ownUid);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => $ownId], ['uid' => $foreignVersion]);
+
+        $actionService->modifyRecord(self::TABLE, $ownUid, ['api_key' => $this->clearValue($ownId)]);
+
+        self::assertSame('', $this->fieldOf($ownUid), 'The record is cleared');
+        self::assertSame($ownId, $this->fieldOf($foreignVersion), 'The version of another record is not emptied');
+    }
+
+    /**
+     * Publishing an emptied version publishes an empty field: no dangling
+     * identifier and not the old key.
+     */
+    #[Test]
+    public function publishingAnEmptiedVersionPublishesAnEmptyField(): void
+    {
+        $actionService        = new ActionService();
+        [$liveUid, , $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->publishRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame('', $this->fieldOf($liveUid), 'The live record stays empty');
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'The old secret does not come back');
+    }
+
+    /**
+     * Discarding an emptied version has no secret left to delete and no error.
+     */
+    #[Test]
+    public function discardingAnEmptiedVersionLeavesNoOrphanAndNoError(): void
+    {
+        $actionService        = new ActionService();
+        [$liveUid, , $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->clearValue($liveId)]);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $actionService->clearWorkspaceRecord(self::TABLE, $liveUid);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($liveId), 'No secret is left');
+        self::assertSame('', $this->fieldOf($liveUid));
+        self::assertSame(0, $this->errorLogEntries(), 'No error is logged');
+    }
+
+    /**
      * A DataHandler with `bypassWorkspaceRestrictions` writes the live row
      * even for a user in a workspace (TYPO3 13.4), so a changed secret is
      * rotated as in the live workspace.
@@ -484,6 +874,191 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * A field with `allowLanguageSynchronization` gets the default record's
+     * submitted value pushed into every translation that follows it (TYPO3
+     * 14.3.14, DataMapProcessor::synchronizeFieldValues(), lines 497-515). The
+     * identifier it carries is the default record's, not one the translation
+     * stores: it is not refused, and the entry is processed as it is on main,
+     * so the translation follows the default record.
+     */
+    #[Test]
+    public function aRotateOnTheDefaultRecordIsNotRefusedForASynchronizedTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        self::assertNotSame('', $identifier);
+        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation holds the default record identifier');
+    }
+
+    /**
+     * A table without `versioningWS` has no t3ver_* columns: the check of the
+     * pushed value must not select them, or the push is refused.
+     */
+    #[Test]
+    public function aRotateOnTheDefaultRecordReachesATranslationOfATableWithoutWorkspaceSupport(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext, self::SYNCED_PLAIN_TABLE);
+        $identifier                    = $this->columnOf(self::SYNCED_PLAIN_TABLE, $defaultUid, 'api_token');
+        self::assertStringContainsString('parent', $this->columnOf(self::SYNCED_PLAIN_TABLE, $translationUid, 'l10n_state'), 'The translation follows the default record');
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_PLAIN_TABLE, $defaultUid, ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed value is not refused');
+        self::assertSame('rotated', $this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is rotated');
+        self::assertSame($identifier, $this->columnOf(self::SYNCED_PLAIN_TABLE, $translationUid, 'api_token'), 'The translation holds the default record identifier');
+    }
+
+    /**
+     * Without an entry of the default record in the same run, the default
+     * record's identifier submitted for the translation is not a push and is
+     * refused, whatever the stored state says. Core strips such a value before
+     * the hook runs; the hook is called directly here so the check is tested
+     * without relying on that.
+     */
+    #[Test]
+    public function theDefaultRecordsIdentifierSubmittedDirectlyForASynchronizedTranslationIsRefused(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $errorsBefore                  = $this->errorLogEntries();
+        $dataHandler                   = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $fieldArray = ['api_token' => $this->changedValue('hijacked', $identifier, $plaintext)];
+
+        $this->get(DataHandlerHook::class)->processDatamap_preProcessFieldArray($fieldArray, self::SYNCED_TABLE, $translationUid, $dataHandler);
+
+        self::assertSame($errorsBefore + 1, $this->errorLogEntries(), 'The direct submission is refused with an error');
+        self::assertArrayNotHasKey('api_token', $fieldArray, 'The field is dropped');
+    }
+
+    /**
+     * A push is the default record's entry reaching the translation unchanged:
+     * a request that changes the translation's own language state in the same
+     * save is not one.
+     */
+    #[Test]
+    public function aPushThatComesWithAChangeOfTheTranslationsStateIsRefused(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $dataHandler                   = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The plain push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+
+        $withState = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext), 'l10n_state' => '{"api_token":"custom"}'];
+        $hook->processDatamap_preProcessFieldArray($withState, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        self::assertSame($errorsBefore + 1, $this->errorLogEntries(), 'A push together with a state change is refused');
+        self::assertArrayNotHasKey('api_token', $withState);
+    }
+
+    /**
+     * Core resubmits the state it stores; the order of its keys is not
+     * significant, so the same pairs in another order are still a push.
+     */
+    #[Test]
+    public function aPushWithTheSameStatePairsInAnotherOrderIsStillAPush(): void
+    {
+        $actionService                 = new ActionService();
+        $plaintext                     = 'default-' . bin2hex(random_bytes(8));
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, $plaintext);
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE)
+            ->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"parent","title":"custom"}'], ['uid' => $translationUid]);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $identifier, $plaintext), 'l10n_state' => '{"title":"custom","api_token":"parent"}'];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+    }
+
+    /**
+     * In a workspace the state is the one of the translation's own version:
+     * the live row is custom, the version follows the default record, whose
+     * draft secret is rotated.
+     */
+    #[Test]
+    public function aPushIsAcceptedWhenTheTranslationsVersionFollowsTheDefaultRecord(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, '');
+        $connection                    = $this->getConnectionPool()->getConnectionForTable(self::SYNCED_TABLE);
+        $connection->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"custom"}'], ['uid' => $translationUid]);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $draft = 'draft-' . bin2hex(random_bytes(8));
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $draft]);
+        $draftId = $this->columnOf(self::SYNCED_TABLE, $this->versionUidOf($defaultUid, self::SYNCED_TABLE), 'api_token');
+        $actionService->modifyRecord(self::SYNCED_TABLE, $translationUid, ['title' => 'Draft translation']);
+        $connection->update(self::SYNCED_TABLE, ['l10n_state' => '{"api_token":"parent"}'], ['uid' => $this->versionUidOf($translationUid, self::SYNCED_TABLE)]);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], []);
+        $hook         = $this->get(DataHandlerHook::class);
+        $entry        = ['api_token' => $this->changedValue('rotated', $draftId, $draft)];
+        $errorsBefore = $this->errorLogEntries();
+
+        $hook->processDatamap_preProcessFieldArray($entry, self::SYNCED_TABLE, $defaultUid, $dataHandler);
+        $push = ['api_token' => $this->changedValue('rotated', $draftId, $draft)];
+        $hook->processDatamap_preProcessFieldArray($push, self::SYNCED_TABLE, $translationUid, $dataHandler);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The push is accepted');
+        self::assertArrayHasKey('api_token', $push);
+    }
+
+    /**
+     * The clear on the default record is pushed to the translation too: the
+     * translation no longer holds a secret afterwards, as on main.
+     */
+    #[Test]
+    public function aClearOnTheDefaultRecordIsNotRefusedForASynchronizedTranslation(): void
+    {
+        $actionService                 = new ActionService();
+        [$defaultUid, $translationUid] = $this->createSynchronizedPair($actionService, 'default-' . bin2hex(random_bytes(8)));
+        $identifier                    = $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token');
+        self::assertNotSame('', $identifier);
+        $errorsBefore = $this->errorLogEntries();
+
+        $actionService->modifyRecord(self::SYNCED_TABLE, $defaultUid, ['api_token' => $this->clearValue($identifier)]);
+
+        self::assertSame($errorsBefore, $this->errorLogEntries(), 'The pushed clear is not refused');
+        self::assertSame('', $this->columnOf(self::SYNCED_TABLE, $defaultUid, 'api_token'), 'The default record holds no secret');
+        self::assertSame('', $this->columnOf(self::SYNCED_TABLE, $translationUid, 'api_token'), 'The translation holds no secret either');
+        self::assertNull($this->get(VaultServiceInterface::class)->retrieve($identifier), 'The secret is deleted');
+    }
+
+    /**
      * @param array<string, mixed> $values
      */
     private function createLiveRecord(ActionService $actionService, array $values): int
@@ -495,6 +1070,25 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         self::assertIsInt($liveUid);
 
         return $liveUid;
+    }
+
+    /**
+     * @return array{int, int} default uid, translation uid
+     */
+    private function createSynchronizedPair(ActionService $actionService, string $plaintext, string $table = self::SYNCED_TABLE): array
+    {
+        $created     = $actionService->createNewRecord($table, 1, ['title' => 'Default record', 'api_token' => $plaintext]);
+        $createdUids = $created[$table] ?? null;
+        self::assertIsArray($createdUids);
+        $defaultUid = $createdUids[0] ?? null;
+        self::assertIsInt($defaultUid);
+        $localized     = $actionService->localizeRecord($table, $defaultUid, 1);
+        $localizedUids = $localized[$table] ?? null;
+        self::assertIsArray($localizedUids);
+        $translationUid = $localizedUids[$defaultUid] ?? null;
+        self::assertIsInt($translationUid);
+
+        return [$defaultUid, $translationUid];
     }
 
     /**
@@ -575,7 +1169,63 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         ];
     }
 
-    private function versionUidOf(int $liveUid, string $table = self::TABLE): int
+    /**
+     * @return array{value: string, _vault_identifier: string, _vault_checksum: string}
+     */
+    private function clearValue(string $identifier): array
+    {
+        return ['value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => ''];
+    }
+
+    /**
+     * A version of the live record in $workspace, created by editing its
+     * title. Leaves the backend user in the live workspace.
+     */
+    private function createVersionIn(ActionService $actionService, int $liveUid, int $workspace): int
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('sys_workspace');
+        if ($connection->count('uid', 'sys_workspace', ['uid' => $workspace]) === 0) {
+            $connection->insert('sys_workspace', ['uid' => $workspace, 'pid' => 0, 'title' => 'Second workspace']);
+        }
+
+        $GLOBALS['BE_USER']->setWorkspace($workspace);
+        $actionService->modifyRecord(self::TABLE, $liveUid, ['title' => 'Record in workspace ' . $workspace]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        return $this->versionUidOf($liveUid, self::TABLE, $workspace);
+    }
+
+    /**
+     * The flash messages queued so far.
+     *
+     * @return list<string>
+     */
+    private function flashMessages(): array
+    {
+        $messages = [];
+        foreach ($this->get(FlashMessageService::class)->getMessageQueueByIdentifier()->getAllMessages() as $message) {
+            $messages[] = $message->getTitle() . ' ' . $message->getMessage();
+        }
+
+        return $messages;
+    }
+
+    /**
+     * Error entries of the DataHandler in sys_log.
+     */
+    private function errorLogEntries(): int
+    {
+        $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable('sys_log');
+
+        return (int) $queryBuilder
+            ->count('uid')
+            ->from('sys_log')
+            ->where($queryBuilder->expr()->gt('error', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)))
+            ->executeQuery()
+            ->fetchOne();
+    }
+
+    private function versionUidOf(int $liveUid, string $table = self::TABLE, int $workspace = self::WORKSPACE): int
     {
         $queryBuilder = $this->getConnectionPool()->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
@@ -585,7 +1235,7 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
             ->from($table)
             ->where(
                 $queryBuilder->expr()->eq('t3ver_oid', $queryBuilder->createNamedParameter($liveUid, Connection::PARAM_INT)),
-                $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(self::WORKSPACE, Connection::PARAM_INT)),
+                $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)),
             )
             ->executeQuery()
             ->fetchOne();
