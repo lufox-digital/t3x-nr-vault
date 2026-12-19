@@ -141,8 +141,8 @@ interface VaultServiceInterface
      *
      * @throws SecretNotFoundException         If secret doesn't exist, or another process deleted it since it was read
      * @throws AccessDeniedException           If current user lacks permission
-     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803). Nothing was deleted on the local adapter and on the
-     *                                         transactional external paths; a delete that races a store on an external adapter can remove the winner's value, see https://github.com/lufox-digital/t3x-nr-vault/issues/671
+     * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803). Nothing was deleted when the conflict is detected before an external
+     *                                         value is destroyed (the local adapter, and a stale revision found at the first read); the HashiCorp and AWS adapters destroy the backing value before the registry's conditional delete, so a conflict found there gives no such guarantee and the backing state may need to be verified. A delete that races a store on an external adapter can remove the winner's value, see https://github.com/lufox-digital/t3x-nr-vault/issues/671
      */
     public function delete(string $identifier, string $reason = ''): void;
 

@@ -266,7 +266,7 @@ final class SecretTcaHook
      *
      * @var array<int, true>
      */
-    private array $advancedBeforeWrite = [];
+    private array $submittedBeforeWrite = [];
 
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
@@ -490,9 +490,11 @@ final class SecretTcaHook
             return;
         }
 
-        if ($this->advanceRevisionOrLog((int) $id, $dataHandler)) {
-            $this->advancedBeforeWrite[(int) $id] = true;
-        }
+        // Recorded whatever the advance does: the advance after the write
+        // depends on the datamap having been submitted, not on this one
+        // having worked.
+        $this->submittedBeforeWrite[(int) $id] = true;
+        $this->advanceRevisionOrLog((int) $id, $dataHandler);
     }
 
     /**
@@ -521,8 +523,8 @@ final class SecretTcaHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        $advancedBefore = isset($this->advancedBeforeWrite[$uid]);
-        unset($this->advancedBeforeWrite[$uid]);
+        $advancedBefore = isset($this->submittedBeforeWrite[$uid]);
+        unset($this->submittedBeforeWrite[$uid]);
 
         if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
             $this->advanceRevisionOrLog($uid, $dataHandler);
@@ -656,7 +658,7 @@ final class SecretTcaHook
         $this->revertedCreations = [];
 
         // An edit that was refused after the advance leaves no flag behind.
-        $this->advancedBeforeWrite = [];
+        $this->submittedBeforeWrite = [];
 
         foreach ($revertedUids as $uid) {
             if ($this->purgeMmRelations($uid)) {
@@ -1008,8 +1010,9 @@ final class SecretTcaHook
                     $reverted = false;
                 }
 
-                // The relation rows changed, so the revision moves again.
-                $this->advanceRevision($uid);
+                // The relation rows changed, so the revision moves again. A
+                // failing advance must not skip the reconciliation log below.
+                $this->tryAdvanceRevision($uid);
             }
 
             // A changed ACL column whose tier is absent from the snapshot
@@ -1160,6 +1163,21 @@ final class SecretTcaHook
     }
 
     /**
+     * Contained advance for a compensation path, where a failing advance must
+     * not change the result of the restore it follows.
+     */
+    private function tryAdvanceRevision(int $uid): bool
+    {
+        try {
+            $this->advanceRevision($uid);
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
      * A form edit changes the row without VaultService, so it has to advance the
      * revision itself: a store, rotation or availability change that read the row
      * before this edit is then refused instead of overwriting the edit (#576).
@@ -1207,7 +1225,7 @@ final class SecretTcaHook
             $connection->update(self::TABLE, $originalValues, ['uid' => $uid]);
             // The rollback is a write like the edit it undoes: a store that read
             // the edited row must be refused, not bring the edit back.
-            $this->advanceRevision($uid);
+            $this->tryAdvanceRevision($uid);
 
             return true;
         } catch (Throwable) {

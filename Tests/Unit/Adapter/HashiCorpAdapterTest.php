@@ -66,6 +66,8 @@ final class HashiCorpAdapterTest extends TestCase
 
     private bool $rowDeletedByAnotherProcess = false;
 
+    private ?int $rowReplacedByUid = null;
+
     private bool $databaseDownDuringDelete = false;
 
     private bool $rowReadsFail = false;
@@ -108,6 +110,7 @@ final class HashiCorpAdapterTest extends TestCase
         $this->failRowWrite                = false;
         $this->failRowDelete               = false;
         $this->rowDeletedByAnotherProcess  = false;
+        $this->rowReplacedByUid            = null;
         $this->databaseDownDuringDelete    = false;
         $this->rowReadsFail                = false;
         $this->rowAppearsBeforeFailure     = false;
@@ -436,6 +439,31 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aRefusedValuelessStoreDoesNotRestoreTheValueWhenTheIdentifierWasCreatedAgain(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $adapter->releaseStore('api_key');
+        $this->vaultCalls = [];
+
+        // Another writer created the identifier again as row 99 while this
+        // store, which read row 1, destroyed the value.
+        $this->failRowWrite            = true;
+        $this->failRowWriteAsConflict  = true;
+        $this->rowAppearsBeforeFailure = true;
+
+        try {
+            $adapter->store(new Secret(identifier: 'api_key', uid: 1));
+            self::fail(self::REFUSED_STORE_MESSAGE);
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault, 'the value of the replaced row is not created again');
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+    }
+
+    #[Test]
     public function aDeleteOfAStaleRevisionIsRefusedBeforeTheVaultObjectIsDestroyed(): void
     {
         $adapter = $this->adapter();
@@ -504,6 +532,28 @@ final class HashiCorpAdapterTest extends TestCase
         // The other delete destroys the key and soft-deletes the row while this
         // one is between its destroy and its row delete.
         $this->rowDeletedByAnotherProcess = true;
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
+            self::fail('The slower delete must be refused.');
+        } catch (ConcurrentModificationException) {
+            // Expected.
+        }
+
+        self::assertArrayNotHasKey('api_key', $this->vault);
+        self::assertNotContains('create:api_key', $this->vaultCalls);
+        self::assertNotContains('write:api_key', $this->vaultCalls);
+    }
+
+    #[Test]
+    public function aDeleteRefusedBecauseTheIdentifierWasCreatedAgainDoesNotPutTheOldValueBack(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $this->vaultCalls      = [];
+
+        $this->rowReplacedByUid = 9;
 
         try {
             $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision());
@@ -1603,6 +1653,13 @@ final class HashiCorpAdapterTest extends TestCase
             $this->rowReadsFail = true;
 
             throw new SimulatedFailureException('row delete failed', 4778462885);
+        }
+
+        if ($this->rowReplacedByUid !== null) {
+            // Another delete finished and another writer created the identifier again.
+            $this->rows[$secret->getIdentifier()] = $this->rows[$secret->getIdentifier()]->withUid($this->rowReplacedByUid)->withRevision(0);
+
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
         }
 
         if ($this->rowDeletedByAnotherProcess) {

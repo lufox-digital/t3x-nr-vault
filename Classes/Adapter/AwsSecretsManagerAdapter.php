@@ -242,7 +242,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             [$previous, $kept] = $this->destroyOwnedValue($identifier);
         }
 
-        $this->deleteRowRestoring($identifier, $expectedRevision, $previous);
+        $this->deleteRowRestoring($identifier, $expectedRevision, $previous, $row instanceof Secret ? $row->getUid() : null);
 
         if ($kept) {
             $this->logger->warning(
@@ -307,7 +307,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     /**
      * @param array<string, mixed>|null $previous
      */
-    private function deleteRowRestoring(string $identifier, ?int $expectedRevision, #[SensitiveParameter] ?array $previous): void
+    private function deleteRowRestoring(string $identifier, ?int $expectedRevision, #[SensitiveParameter] ?array $previous, ?int $uid): void
     {
         try {
             if ($expectedRevision === null) {
@@ -318,7 +318,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.
             if ($previous !== null) {
-                $this->restore($identifier, $previous);
+                $this->restore($identifier, $previous, $uid);
             }
 
             throw $e;
@@ -485,7 +485,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             return $this->registry->store($secret, $persistGroupRelations);
         } catch (Throwable $e) {
             if ($previous !== null) {
-                $this->restore($identifier, $previous);
+                $this->restore($identifier, $previous, $secret->getUid());
             }
 
             throw $e;
@@ -585,14 +585,18 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
     }
 
     /**
-     * True only when the row was read and is gone or soft-deleted. A failed
-     * read says nothing about the row (the database is what failed), so the
-     * value is put back as it was before the row was read again.
+     * True only when the row was read and is gone, soft-deleted, or another row
+     * than the one the call read (deleted and created again under the same
+     * identifier: a new owner of the name). A failed read says nothing about the
+     * row (the database is what failed), so the value is put back as it was
+     * before the row was read again.
      */
-    private function rowIsGone(string $identifier): bool
+    private function rowIsGone(string $identifier, ?int $uid): bool
     {
         try {
-            return !$this->registry->retrieveIncludingDisabled($identifier) instanceof Secret;
+            $row = $this->registry->retrieveIncludingDisabled($identifier);
+
+            return !$row instanceof Secret || ($uid !== null && $row->getUid() !== $uid);
         } catch (Throwable) {
             return false;
         }
@@ -607,15 +611,15 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
      *
      * @param array<string, mixed> $payload
      */
-    private function restore(string $identifier, #[SensitiveParameter] array $payload): void
+    private function restore(string $identifier, #[SensitiveParameter] array $payload, ?int $uid): void
     {
         try {
             // The row is read again: a row that is gone or soft-deleted means
             // another delete finished while this one was refused, and the value
             // must stay destroyed, not be created again with no row (#576).
-            if ($this->rowIsGone($identifier)) {
+            if ($this->rowIsGone($identifier, $uid)) {
                 $this->logger->info(
-                    'nr-vault: the previous AWS Secrets Manager value was not put back because the row is gone (another delete finished).',
+                    'nr-vault: the previous AWS Secrets Manager value was not put back because the row is gone or was replaced (another delete finished).',
                     ['secret' => $identifier],
                 );
 

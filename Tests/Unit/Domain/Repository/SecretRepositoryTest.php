@@ -9,6 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Domain\Repository;
 
+use Doctrine\DBAL\Driver\Exception as DriverExceptionInterface;
+use Doctrine\DBAL\Exception\DeadlockException;
+use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
@@ -1351,6 +1354,48 @@ final class SecretRepositoryTest extends TestCase
         self::assertSame(7, $this->subject->findRevisionByUid(42));
     }
 
+    /**
+     * A PostgreSQL REPEATABLE READ transaction that meets a row committed after
+     * its snapshot fails with SQLSTATE 40001: the overtaken write, not a driver
+     * error. (Translation unit-tested; the failure itself needs two concurrent
+     * PostgreSQL transactions and is not reproduced by the functional suite.).
+     */
+    #[Test]
+    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('40001'));
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
+    #[Test]
+    public function aSerializationFailureOfTheConditionalUpdateIsAnOvertakenWrite(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->expects(self::once())->method('update')->willThrowException($this->driverFailure('40001'));
+        $connection->expects(self::never())->method('insert');
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->save($this->newEncryptedSecret('overtaken', uid: 42));
+    }
+
+    #[Test]
+    public function aDriverErrorOfAnotherStateIsNotTranslated(): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('23505'));
+
+        $this->expectException(DriverException::class);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
     #[Test]
     public function aMissingRowHasNoRevision(): void
     {
@@ -1359,6 +1404,24 @@ final class SecretRepositoryTest extends TestCase
         $connection->expects(self::once())->method('fetchOne')->willReturn(false);
 
         self::assertNull($this->subject->findRevisionByUid(42));
+    }
+
+    private function driverFailure(string $sqlState): DeadlockException
+    {
+        $driver = new class ($sqlState) extends RuntimeException implements DriverExceptionInterface {
+            public function __construct(private readonly string $state)
+            {
+                parent::__construct('driver failure');
+            }
+
+            public function getSQLState(): string
+            {
+                return $this->state;
+            }
+        };
+
+        // The PostgreSQL driver converts SQLSTATE 40001 to a DeadlockException.
+        return new DeadlockException($driver, null);
     }
 
     /**

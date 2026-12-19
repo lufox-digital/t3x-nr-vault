@@ -24,10 +24,14 @@ use Netresearch\NrVault\Exception\SecretNotFoundException;
 interface RevisionAwareDeleteInterface
 {
     /**
-     * Delete the secret only if it still has the given revision. The check comes
-     * before anything in an external store is changed, and the delete advances
-     * the revision by exactly one, so that the service can restore a failed
-     * delete audit entry at the revision plus one.
+     * Delete the secret only if it still has the given revision. The adapter
+     * compares the revision it reads before anything in an external store is
+     * changed, and the delete advances the revision by exactly one, so that the
+     * service can restore a failed delete audit entry at the revision plus one.
+     * A conflict that only the registry's own conditional delete detects comes
+     * after an external adapter destroyed the backing value: the adapter then
+     * puts the value back where the row is still the one it read, and a caller
+     * may have to verify the backing state.
      *
      * @throws SecretNotFoundException         When the secret is gone or soft-deleted: another process deleted it
      * @throws ConcurrentModificationException When the secret has another revision

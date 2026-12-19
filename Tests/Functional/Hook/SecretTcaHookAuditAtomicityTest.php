@@ -17,13 +17,17 @@ use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\RevisionColumnToggleDataHandlerHook;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
+use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
+use function implode;
 use function is_scalar;
 
 /**
@@ -204,6 +208,88 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
 
         self::assertEqualsCanonicalizing([10, 11, 12], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
         self::assertGreaterThan($before, $this->countAuditEntries($identifier), 'the ACL edit that landed has its audit entry');
+    }
+
+    /**
+     * An edit that changes nothing leaves no changed field behind for the advance
+     * after the write to go by, so that advance depends on the datamap having been
+     * submitted, not on the advance before the write having worked.
+     */
+    #[Test]
+    public function aFailedAdvanceBeforeTheWriteStillGetsTheAdvanceAfterIt(): void
+    {
+        $identifier = 'atomic_rev_noop_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, 'No change');
+        $before     = (int) $this->readColumn($recordUid, 'revision');
+
+        $original = $GLOBALS['TYPO3_CONF_VARS'];
+        self::assertIsArray($original);
+        $options = $original['SC_OPTIONS'];
+        self::assertIsArray($options);
+        $dataHandling = $options['t3lib/class.t3lib_tcemain.php'];
+        self::assertIsArray($dataHandling);
+        $handlers = $dataHandling['processDatamapClass'];
+        self::assertIsArray($handlers);
+        $handlers[]                               = RevisionColumnToggleDataHandlerHook::class;
+        $dataHandling['processDatamapClass']      = $handlers;
+        $options['t3lib/class.t3lib_tcemain.php'] = $dataHandling;
+        $original['SC_OPTIONS']                   = $options;
+        $GLOBALS['TYPO3_CONF_VARS']               = $original;
+        GeneralUtility::addInstance(RevisionColumnToggleDataHandlerHook::class, new RevisionColumnToggleDataHandlerHook($this->get(ConnectionPool::class)));
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
+
+        try {
+            $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'No change']]], []);
+            $updateHandler->process_datamap();
+        } finally {
+            $GLOBALS['TYPO3_CONF_VARS'] = $original;
+
+            // The hook renames the column back itself; this is for a failure before it ran.
+            try {
+                $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+            } catch (Throwable) {
+                // Already renamed back by the hook.
+            }
+        }
+
+        self::assertSame($before + 1, (int) $this->readColumn($recordUid, 'revision'), 'the advance after the write ran although the one before it failed');
+    }
+
+    /**
+     * The compensation of a failed audit write advances the revision again. A
+     * failing advance there must neither escape the hook nor change the result
+     * of the restore it follows: both halves are still reported as reverted.
+     */
+    #[Test]
+    public function aFailingAdvanceDuringTheCompensationDoesNotChangeItsOutcome(): void
+    {
+        $identifier = 'atomic_rev_comp_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
+
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE);
+        $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision TO revision_off');
+
+        try {
+            $this->withBrokenAuditWrites(
+                function () use ($recordUid): void {
+                    $updateHandler = GeneralUtility::makeInstance(DataHandler::class);
+                    $updateHandler->start([self::SECRET_TABLE => [$recordUid => ['description' => 'Changed description', 'allowed_groups' => '11,10,99', 'write_groups' => '20,99']]], []);
+                    $updateHandler->process_datamap();
+
+                    self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
+                    self::assertSame([10, 11], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
+
+                    /** @phpstan-ignore property.internal */
+                    $errorLog = implode("\n", $updateHandler->errorLog);
+                    self::assertStringContainsString('the metadata change was reverted', $errorLog);
+                },
+            );
+        } finally {
+            $connection->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN revision_off TO revision');
+        }
     }
 
     #[Test]

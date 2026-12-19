@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Domain\Repository;
 
+use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
@@ -191,11 +192,18 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         // a write there (SQLITE_BUSY_SNAPSHOT in WAL mode, a blocked writer
         // behind the reader's shared lock otherwise, as documented by SQLite),
         // so a plain read is safe.
+        //
+        // Raw SQL by design: the QueryBuilder cannot express the platform-specific
+        // lock clause (nor the atomic increment in advance()), which is the scoped
+        // exception the coding guidelines allow for.
         $lock     = $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform ? ' FOR UPDATE' : '';
-        $revision = $connection->fetchOne(
-            'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
-            [$uid],
-            [Connection::PARAM_INT],
+        $revision = $this->refusingSerializationFailure(
+            static fn (): mixed => $connection->fetchOne(
+                'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
+                [$uid],
+                [Connection::PARAM_INT],
+            ),
+            'uid ' . $uid,
         );
 
         return is_numeric($revision) ? (int) $revision : null;
@@ -672,11 +680,44 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             $kinds[] = Connection::PARAM_INT;
         }
 
-        return (int) $this->getConnection()->executeStatement(
-            'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE ' . $where,
-            $args,
-            $kinds,
+        // Raw SQL by design: the atomic `revision = revision + 1` is not
+        // expressible through the QueryBuilder's value binding.
+        $connection = $this->getConnection();
+
+        return (int) $this->refusingSerializationFailure(
+            static fn (): int|string => $connection->executeStatement(
+                'UPDATE ' . self::TABLE_NAME . ' SET ' . implode(', ', $assignments) . ', tstamp = ?, revision = revision + 1 WHERE ' . $where,
+                $args,
+                $kinds,
+            ),
+            'uid ' . $uid,
         );
+    }
+
+    /**
+     * A PostgreSQL REPEATABLE READ transaction that touches a row another
+     * transaction committed since its snapshot fails with SQLSTATE 40001. That is
+     * the same overtaken write the revision check reports, so it surfaces as the
+     * same exception instead of a driver error (a deadlock on MySQL shares the
+     * state and is retryable the same way).
+     *
+     * @template T
+     *
+     * @param callable(): T $operation
+     *
+     * @return T
+     */
+    private function refusingSerializationFailure(callable $operation, string $identifier): mixed
+    {
+        try {
+            return $operation();
+        } catch (DriverException $e) {
+            if ($e->getSQLState() === '40001') {
+                throw ConcurrentModificationException::forIdentifier($identifier, $e);
+            }
+
+            throw $e;
+        }
     }
 
     private function write(Secret $secret, bool $persistGroupRelations, bool $refuseTakenIdentifier): Secret
@@ -713,10 +754,13 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             // never overwritten by a state derived from before it (#576).
             $expected         = $secret->getRevision();
             $data['revision'] = $expected + 1;
-            $affected         = $connection->update(
-                self::TABLE_NAME,
-                $data,
-                ['uid' => $secret->getUid(), 'revision' => $expected],
+            $affected         = $this->refusingSerializationFailure(
+                static fn (): int => $connection->update(
+                    self::TABLE_NAME,
+                    $data,
+                    ['uid' => $secret->getUid(), 'revision' => $expected],
+                ),
+                $secret->getIdentifier(),
             );
             if ($affected === 0) {
                 throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
