@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Hook;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
+use Netresearch\NrVault\Utility\VaultFieldResolver;
 use Throwable;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 
@@ -59,6 +60,7 @@ final class WorkspaceDiscardCleanup
         private readonly TranslationSharedSecretResolver $translationSharedSecretResolver,
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly VaultFailureReporter $failureReporter,
+        private readonly VaultFieldResolver $vaultFieldResolver,
     ) {}
 
     /**
@@ -185,6 +187,95 @@ final class WorkspaceDiscardCleanup
 
             yield $fieldName => $identifier;
         }
+    }
+
+    /**
+     * The secrets of the inline children core discards with the version this
+     * delete discards: the version of a live record that is a placeholder, or
+     * a workspace row that is not turned into a placeholder. Core runs only
+     * the discard hook for a child, which cannot refuse; the caller asserts
+     * each secret's delete gate before the command, as for the version's own
+     * secrets. Only secrets no other row holds are named, as for those; the
+     * rows this discard reaches do not count as holders. A localization
+     * overlay that core discards with a row is neither walked nor left out of
+     * the holders.
+     *
+     * Yielded one at a time, so the caller can refuse the command at the
+     * first secret.
+     *
+     * @param array<string, mixed> $record the row the delete command names
+     *
+     * @return iterable<string, string> field => identifier
+     */
+    public function secretsOfDiscardedChildren(string $table, array $record, DataHandler $dataHandler): iterable
+    {
+        $workspace       = $this->workspaceVersionLookup->workspaceOf($dataHandler);
+        $recordWorkspace = $record['t3ver_wsid'] ?? 0;
+        if ($workspace <= 0 || !$this->workspaceVersionLookup->isWorkspaceAware($table) || !is_numeric($recordWorkspace) || !is_numeric($record['uid'] ?? null)) {
+            return;
+        }
+
+        if ((int) $recordWorkspace === 0) {
+            $version = $this->workspaceVersionLookup->versionOf($table, (int) $record['uid'], $workspace);
+            $state   = $version['t3ver_state'] ?? 0;
+            if ($version === null || !is_numeric($state) || (int) $state === 0) {
+                return;
+            }
+        } elseif ((int) $recordWorkspace === $workspace && !$this->workspaceVersionLookup->deleteMakesAPlaceholder($table, $record, $dataHandler)) {
+            $version = $record;
+        } else {
+            return;
+        }
+
+        // The rows this discard removes do not hold a secret for the others: a
+        // secret only they hold ends up without a row.
+        $children = [...$this->workspaceVersionLookup->discardedInlineChildren($table, $version, $workspace)];
+        /** @var array<string, list<int>> $reached table => uids */
+        $reached = [];
+        foreach ([['table' => $table, 'row' => $version], ...$children] as ['table' => $reachedTable, 'row' => $reachedRow]) {
+            if (is_numeric($reachedRow['uid'] ?? null)) {
+                $reached[$reachedTable][] = (int) $reachedRow['uid'];
+            }
+        }
+
+        foreach ($children as ['table' => $childTable, 'row' => $child]) {
+            $childUid = $child['uid'] ?? null;
+            if (!is_numeric($childUid)) {
+                continue;
+            }
+
+            foreach ($this->vaultFieldResolver->getVaultFieldsForTable($childTable) as $fieldName) {
+                $identifier = $child[$fieldName] ?? '';
+                if (is_string($identifier) && $identifier !== ''
+                    && !$this->translationSharedSecretResolver->isValueHeldByAnyRow($childTable, $fieldName, $identifier, $reached[$childTable] ?? [])
+                ) {
+                    yield $fieldName => $identifier;
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether a table has an inline relation, followed as a discard of its
+     * workspace version follows it, that leads to a table with vault fields.
+     * A table without one needs no look at its children.
+     *
+     * @param array<string, true> $seen
+     */
+    public function hasVaultInlineChildren(string $table, array $seen = []): bool
+    {
+        if (isset($seen[$table])) {
+            return false;
+        }
+
+        $seen[$table] = true;
+        foreach ($this->workspaceVersionLookup->cascadingInlineRelations($table) as $relation) {
+            if ($this->vaultFieldResolver->getVaultFieldsForTable($relation['table']) !== [] || $this->hasVaultInlineChildren($relation['table'], $seen)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -419,27 +419,45 @@ final class DataHandlerHook
             return;
         }
 
+        // A table without vault fields of its own can still have inline
+        // children that do, and a discard of its workspace version reaches them.
         $vaultFields = $this->getVaultFieldNames($table);
-        if ($vaultFields === []) {
+        if ($vaultFields === [] && ($this->workspaceVersionLookup->workspaceOf($dataHandler) <= 0 || !$this->workspaceVersionLookup->isWorkspaceAware($table) || !$this->workspaceDiscardCleanup->hasVaultInlineChildren($table))) {
             return;
         }
 
         // Read the whole row: the vault fields hold the UUIDs, and the FlexForm
         // preflight below resolves its data structure from the record-type
-        // columns. The default restrictions skip a record that is already
-        // soft-deleted (and also hidden or time-restricted ones), so a delete
-        // of a record in the recycler collects nothing, and
-        // RecordDeleteCleanup never mistakes it for one this command deleted.
-        $connection = $this->connectionPool
-            ->getConnectionForTable($table);
+        // columns. Only the deleted restriction applies, as core's delete does:
+        // a record that is already soft-deleted is skipped, so a delete of a
+        // record in the recycler collects nothing, and RecordDeleteCleanup
+        // never mistakes it for one this command deleted. A hidden or
+        // time-restricted record is read, as core deletes it too.
+        $connection   = $this->connectionPool->getConnectionForTable($table);
+        $queryBuilder = $connection->createQueryBuilder();
+        $restrictions = $queryBuilder->getRestrictions();
+        $restrictions->removeAll();
+        $queryBuilder
+            ->select('*')
+            ->from($table)
+            ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter((int) $id, Connection::PARAM_INT)));
+        /** @var array<string, array{ctrl?: array{delete?: mixed}}> $tca */
+        $tca         = $GLOBALS['TCA'] ?? [];
+        $deleteField = $tca[$table]['ctrl']['delete'] ?? '';
+        if (is_string($deleteField) && $deleteField !== '') {
+            $queryBuilder->andWhere($queryBuilder->expr()->eq($deleteField, $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)));
+        }
 
-        $record = $connection->select(
-            ['*'],
-            $table,
-            ['uid' => (int) $id],
-        )->fetchAssociative();
+        $record = $queryBuilder->executeQuery()->fetchAssociative();
 
         if ($record === false) {
+            return;
+        }
+
+        // Core discards the inline children of a discarded version with it and
+        // asks nobody about their secrets, so their delete gates are asserted
+        // here, before it discards anything (#615).
+        if (!$this->preflightSecretDeletions($table, (int) $id, $this->workspaceDiscardCleanup->secretsOfDiscardedChildren($table, $record, $dataHandler), $dataHandler)) {
             return;
         }
 
@@ -1344,22 +1362,30 @@ final class DataHandlerHook
      */
     private function preflightSecretDeletions(string $table, int $uid, iterable $identifiers, DataHandler $dataHandler): bool
     {
-        foreach ($identifiers as $fieldName => $vaultIdentifier) {
-            try {
-                $this->vaultService->assertDeletable($vaultIdentifier);
-            } catch (Throwable $e) {
-                $this->cancelRecordDeletion(
-                    $table,
-                    $uid,
-                    $fieldName,
-                    $vaultIdentifier,
-                    $e,
-                    $dataHandler,
-                    self::NOTHING_DELETED_NOTICE,
-                );
+        try {
+            foreach ($identifiers as $fieldName => $vaultIdentifier) {
+                try {
+                    $this->vaultService->assertDeletable($vaultIdentifier);
+                } catch (Throwable $e) {
+                    $this->cancelRecordDeletion(
+                        $table,
+                        $uid,
+                        $fieldName,
+                        $vaultIdentifier,
+                        $e,
+                        $dataHandler,
+                        self::NOTHING_DELETED_NOTICE,
+                    );
 
-                return false;
+                    return false;
+                }
             }
+        } catch (Throwable $e) {
+            // The lookup of the secrets itself failed (a child query, a
+            // holder query): fail closed, as for a refused secret.
+            $this->cancelRecordDeletion($table, $uid, '', '', $e, $dataHandler, self::NOTHING_DELETED_NOTICE);
+
+            return false;
         }
 
         return true;

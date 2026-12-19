@@ -573,6 +573,7 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
                 $this->get(TranslationSharedSecretResolver::class),
                 $this->get(WorkspaceVersionLookup::class),
                 $this->get(VaultFailureReporter::class),
+                $this->get(VaultFieldResolver::class),
             ),
             $this->get(RecordDeleteCleanup::class),
         );
