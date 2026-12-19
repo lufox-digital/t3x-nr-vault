@@ -259,7 +259,7 @@ final class SecretTcaHook
     private array $revertedCreations = [];
 
     /**
-     * UIDs whose revision processDatamap_preProcessFieldArray() advanced
+     * UIDs whose revision processDatamap_postProcessFieldArray() advanced
      * before the write. The advance after the write depends on this, not on the
      * field array: DataHandler can drop an unchanged column (an edit that only
      * swaps one group for another), and the hook then sees an empty array.
@@ -320,15 +320,6 @@ final class SecretTcaHook
             $fieldArray = null;
 
             return;
-        }
-
-        // A form edit of an existing row moves the revision before DataHandler
-        // writes it, so a store that read the row before the edit and writes
-        // while the edit is running is refused (#576). The advance after the
-        // write stays.
-        if ($fieldArray !== [] && is_numeric($id)) {
-            $this->advanceRevision((int) $id);
-            $this->advancedBeforeWrite[(int) $id] = true;
         }
 
         // Refuse an identifier the vault cannot represent, before anything is
@@ -468,6 +459,39 @@ final class SecretTcaHook
                 $this->originalMmRelations[(string) $id] = $this->snapshotMmRelations((int) $id, $columns);
             }
         }
+    }
+
+    /**
+     * A form edit of an existing row moves the revision before DataHandler
+     * writes it, so a store that read the row before the edit and writes while
+     * the edit is running is refused (#576). It runs here and not in
+     * processDatamap_preProcessFieldArray(): core has applied the page, table
+     * and edit-lock checks by now, so an edit it refused advances nothing
+     * (typo3/cms-core 14.3.14, DataHandler::process_datamap(): the checks end
+     * at line 949, this hook is called at line 1017, updateDB() at line 1031).
+     * The advance after the write stays.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    public function processDatamap_postProcessFieldArray(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+        string $status,
+        string $table,
+        string|int $id,
+        array &$fieldArray,
+        DataHandler $dataHandler,
+    ): void {
+        if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {
+            return;
+        }
+
+        /** @phpstan-ignore property.internal */
+        $submitted = $dataHandler->datamap[self::TABLE][$id] ?? [];
+        if ($submitted === []) {
+            return;
+        }
+
+        $this->advanceRevision((int) $id);
+        $this->advancedBeforeWrite[(int) $id] = true;
     }
 
     /**
@@ -629,6 +653,9 @@ final class SecretTcaHook
     {
         $revertedUids            = array_keys($this->revertedCreations);
         $this->revertedCreations = [];
+
+        // An edit that was refused after the advance leaves no flag behind.
+        $this->advancedBeforeWrite = [];
 
         foreach ($revertedUids as $uid) {
             if ($this->purgeMmRelations($uid)) {

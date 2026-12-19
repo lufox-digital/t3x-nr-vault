@@ -248,6 +248,31 @@ final class SecretTcaHookAclTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Core refuses an edit of a record on a page the editor may not edit, after
+     * the pre-process hook ran. The refused edit must leave the revision alone:
+     * a store that read the row before it must not be refused for nothing.
+     */
+    #[Test]
+    public function anEditThatCoreRefusesForMissingPagePermissionLeavesTheRevisionUnchanged(): void
+    {
+        $this->setUpBackendUser(self::WRITER_UID);
+        [$secretUid] = $this->seedSecretOwnedByOther();
+        $before      = $this->loadSecretRow($secretUid)['revision'];
+
+        $this->getConnectionPool()->getConnectionForTable('pages')->update(
+            'pages',
+            ['perms_user' => 0, 'perms_group' => 0, 'perms_everybody' => 0],
+            ['uid' => self::PAGE_UID],
+        );
+
+        $this->submitDatamap($secretUid, ['description' => 'refused by core']);
+
+        $row = $this->loadSecretRow($secretUid);
+        self::assertSame('seeded description', $row['description'], 'core must have refused the edit');
+        self::assertSame($before, $row['revision']);
+    }
+
+    /**
      * The column values seedSecretOwnedByOther() writes, as they read back
      * from the database. Shared by the seed and the assertions so a changed
      * seed cannot leave an assertion comparing against a stale constant.
@@ -415,6 +440,7 @@ final class SecretTcaHookAclTest extends AbstractVaultFunctionalTestCase
                 'context',
                 'expires_at',
                 'metadata',
+                'revision',
             )
             ->from(self::SECRET_TABLE)
             ->where(

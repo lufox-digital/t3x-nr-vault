@@ -28,6 +28,7 @@ use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Event\SecretAccessedEvent;
 use Netresearch\NrVault\Event\SecretCreatedEvent;
 use Netresearch\NrVault\Event\SecretDeletedEvent;
@@ -73,6 +74,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         private ?LoggerInterface $logger = null,
         private ?SiteSecretNamespaceValidator $siteNamespaceValidator = null,
         private ?VaultMutationTransaction $mutationTransaction = null,
+        private ?SecretRepositoryInterface $secretRepository = null,
     ) {}
 
     /**
@@ -637,8 +639,28 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             lastReadAt: $existing?->getLastReadAt() ?? 0,
             // The row is written only if it still has the revision it was
             // read at (#576): a store that was overtaken is refused.
-            revision: $existing?->getRevision() ?? 0,
+            revision: $this->revisionOf($existing),
         );
+    }
+
+    /**
+     * The revision a store of $existing is compared against. A custom adapter
+     * that predates the revision column reports 0 for every row it returns;
+     * writing that back would be refused on every second store, because the
+     * row has moved on. The row's own revision is read instead.
+     */
+    private function revisionOf(?Secret $existing): int
+    {
+        if (!$existing instanceof Secret) {
+            return 0;
+        }
+
+        $uid = $existing->getUid();
+        if ($existing->getRevision() === 0 && $uid !== null && $this->secretRepository instanceof SecretRepositoryInterface) {
+            return $this->secretRepository->findRevisionByUid($uid) ?? 0;
+        }
+
+        return $existing->getRevision();
     }
 
     /**

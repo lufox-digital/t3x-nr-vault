@@ -390,8 +390,9 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
         $dataHandler->start([], []);
 
-        $fieldArray = ['allowed_groups' => '11'];
-        $hook->processDatamap_preProcessFieldArray($fieldArray, self::SECRET_TABLE, $recordUid, $dataHandler);
+        $fieldArray           = ['allowed_groups' => '11'];
+        $dataHandler->datamap = [self::SECRET_TABLE => [$recordUid => $fieldArray]];
+        $hook->processDatamap_postProcessFieldArray('update', self::SECRET_TABLE, $recordUid, $fieldArray, $dataHandler);
         self::assertSame($before + 1, (int) $this->readColumn($recordUid, 'revision'));
 
         $hook->processDatamap_afterDatabaseOperations('update', self::SECRET_TABLE, $recordUid, [], $dataHandler);

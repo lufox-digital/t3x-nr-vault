@@ -21,6 +21,7 @@ use Netresearch\NrVault\Crypto\EncryptedData;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\EncryptionException;
@@ -1885,6 +1886,47 @@ final class VaultServiceTest extends TestCase
             ->willReturnArgument(0);
 
         $this->subject->store($identifier, $secretValue);
+    }
+
+    /**
+     * A custom adapter that predates the revision column returns revision 0
+     * for an existing row. Both stores of a row must reach the adapter at the
+     * row's own revision, or every second store would be refused.
+     */
+    #[Test]
+    public function storeUsesTheRowsRevisionWhenTheAdapterReportsZero(): void
+    {
+        $existing = $this->createSecretEntity('legacy', uid: 42);
+        self::assertSame(0, $existing->getRevision());
+
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->method('findRevisionByUid')->willReturnOnConsecutiveCalls(5, 6);
+
+        $subject = new VaultService(
+            $this->adapter,
+            $this->encryptionService,
+            $this->accessControlService,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+            secretRepository: $repository,
+        );
+
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->method('retrieve')->willReturn($existing);
+        $this->accessControlService->method('canWrite')->willReturn(true);
+
+        $sent = [];
+        $this->adapter->method('store')->willReturnCallback(static function (Secret $s) use (&$sent): Secret {
+            $sent[] = $s->getRevision();
+
+            return $s->withRevision($s->getRevision() + 1);
+        });
+
+        $subject->store('legacy', 'first');
+        $subject->store('legacy', 'second');
+
+        self::assertSame([5, 6], $sent);
     }
 
     /**
