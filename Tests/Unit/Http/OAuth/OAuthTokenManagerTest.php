@@ -386,8 +386,7 @@ final class OAuthTokenManagerTest extends TestCase
                 default                    => null,
             });
 
-        $response = $this->createMock(ResponseInterface::class);
-        $response->method('getStatusCode')->willReturn(401);
+        $response = new Response(401);
 
         $this->httpClient
             ->method('sendRequest')
@@ -673,13 +672,7 @@ final class OAuthTokenManagerTest extends TestCase
                 default                    => null,
             });
 
-        // Create response with invalid JSON
-        $stream = $this->createMock(StreamInterface::class);
-        $stream->method('__toString')->willReturn('not valid json {');
-
-        $response = $this->createMock(ResponseInterface::class);
-        $response->method('getStatusCode')->willReturn(200);
-        $response->method('getBody')->willReturn($stream);
+        $response = new Response(200, [], 'not valid json {');
 
         $this->httpClient
             ->method('sendRequest')
@@ -689,6 +682,58 @@ final class OAuthTokenManagerTest extends TestCase
         $this->expectExceptionMessageToContain('Invalid JSON response from OAuth server');
 
         $this->subject->getAccessToken($config);
+    }
+
+    #[Test]
+    public function getAccessTokenRejectsAResponseDeclaredOverTheProtocolLimit(): void
+    {
+        $config = OAuthConfig::clientCredentials(
+            tokenEndpoint: self::TOKEN_ENDPOINT,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+        );
+        $this->programCredentialReads();
+
+        $this->httpClient
+            ->method('sendRequest')
+            ->willReturn(new Response(
+                200,
+                ['Content-Length' => (string) (64 * 1024 + 1)],
+                '{}',
+            ));
+
+        $this->expectException(OAuthException::class);
+        $this->expectExceptionMessageToContain('65536-byte limit');
+
+        $this->subject->getAccessToken($config);
+    }
+
+    #[Test]
+    public function oversizedErrorDoesNotSupplyAnOAuthErrorCode(): void
+    {
+        $config = OAuthConfig::clientCredentials(
+            tokenEndpoint: self::TOKEN_ENDPOINT,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+        );
+        $this->programCredentialReads();
+
+        // Without the size check, the valid JSON would supply invalid_grant.
+        $this->httpClient
+            ->expects(self::once())
+            ->method('sendRequest')
+            ->willReturn(new Response(
+                400,
+                ['Content-Length' => '65537'],
+                '{"error":"invalid_grant"}',
+            ));
+
+        try {
+            $this->subject->getAccessToken($config);
+            self::fail('Expected an OAuth error response.');
+        } catch (OAuthException $e) {
+            self::assertNull($e->oauthError);
+        }
     }
 
     #[Test]
@@ -1269,11 +1314,7 @@ final class OAuthTokenManagerTest extends TestCase
         );
         $this->programCredentialReads();
 
-        $errorResponse = $this->createMock(ResponseInterface::class);
-        $errorResponse->method('getStatusCode')->willReturn(401);
-        $errorBody = $this->createMock(StreamInterface::class);
-        $errorBody->method('__toString')->willReturn('{"error":"invalid_client"}');
-        $errorResponse->method('getBody')->willReturn($errorBody);
+        $errorResponse = new Response(401, [], '{"error":"invalid_client"}');
         $this->httpClient->method('sendRequest')->willReturn($errorResponse);
 
         try {
@@ -1310,11 +1351,7 @@ final class OAuthTokenManagerTest extends TestCase
         );
         $this->programCredentialReads();
 
-        $errorResponse = $this->createMock(ResponseInterface::class);
-        $errorResponse->method('getStatusCode')->willReturn(400);
-        $errorBody = $this->createMock(StreamInterface::class);
-        $errorBody->method('__toString')->willReturn('{"error":"echoed-bare-credential-value"}');
-        $errorResponse->method('getBody')->willReturn($errorBody);
+        $errorResponse = new Response(400, [], '{"error":"echoed-bare-credential-value"}');
         $this->httpClient->method('sendRequest')->willReturn($errorResponse);
 
         try {
@@ -1771,16 +1808,9 @@ final class OAuthTokenManagerTest extends TestCase
             ->willReturn($mockRequest);
     }
 
-    private function createSuccessfulTokenResponse(array $data): ResponseInterface&MockObject
+    private function createSuccessfulTokenResponse(array $data): ResponseInterface
     {
-        $stream = $this->createMock(StreamInterface::class);
-        $stream->method('__toString')->willReturn(json_encode($data));
-
-        $response = $this->createMock(ResponseInterface::class);
-        $response->method('getStatusCode')->willReturn(200);
-        $response->method('getBody')->willReturn($stream);
-
-        return $response;
+        return new Response(200, [], json_encode($data, JSON_THROW_ON_ERROR));
     }
 
     private function managerUsingRealFactories(): OAuthTokenManager

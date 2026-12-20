@@ -34,8 +34,6 @@ use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestInterface;
-use Psr\Http\Message\ResponseInterface;
-use Psr\Http\Message\StreamInterface;
 use ReflectionClass;
 
 #[CoversClass(VaultHttpClient::class)]
@@ -1175,16 +1173,11 @@ final class VaultHttpClientTest extends TestCase
     #[Test]
     public function oauthSendSetsBearerHeaderAndAuditsUnderTheOauth2Identifier(): void
     {
-        $tokenResponseBody = $this->createMock(StreamInterface::class);
-        $tokenResponseBody->method('__toString')->willReturn(json_encode([
+        $tokenResponse = new Response(200, [], json_encode([
             'access_token' => 'issued-access-token',
             'token_type'   => 'Bearer',
             'expires_in'   => 3600,
         ], JSON_THROW_ON_ERROR));
-
-        $tokenResponse = $this->createMock(ResponseInterface::class);
-        $tokenResponse->method('getStatusCode')->willReturn(200);
-        $tokenResponse->method('getBody')->willReturn($tokenResponseBody);
 
         $tokenEndpointClient = $this->createMock(ClientInterface::class);
         $tokenEndpointClient->method('sendRequest')->willReturn($tokenResponse);
