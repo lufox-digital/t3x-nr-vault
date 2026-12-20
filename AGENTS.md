@@ -28,7 +28,7 @@
 | Lint (syntax) | `make lint` | `php -l` across sources |
 | CS check | `make cgl` | php-cs-fixer --dry-run |
 | CS fix | `make fix` | alias of `make cgl-fix` |
-| PHPStan | `make phpstan` | Without Docker, run `.Build/bin/phpstan analyse --configuration=phpstan.neon --memory-limit=2G`. See [PHPStan extension registration](#phpstan-extension-registration) if configuration fails. |
+| PHPStan | `make phpstan` | Without Docker, run `.Build/bin/phpstan analyse --configuration=phpstan.neon --memory-limit=2G`. Only for an intentional `composer install --no-plugins` with no registered extensions, use `--configuration=Build/phpstan.no-plugins.neon` as a local fallback. It loads rules manually and fails with duplicate includes if automatic registration is active. |
 | Rector (dry-run) | `make rector` | |
 | Unit tests | `make test-unit` | `composer ci:test:php:unit` |
 | Functional tests | `make test-functional` | `composer ci:test:php:functional` |
@@ -40,12 +40,6 @@
 **Test execution ALWAYS goes through `Build/Scripts/runTests.sh`** (or the composer wrappers around it, e.g. `composer test:unit` / `test:functional`) — the TYPO3 core-style containerized runner with its own ephemeral containers. NEVER run tests inside DDEV (`ddev exec phpunit`); DDEV is the dev *environment*, not the test runner. Single file: `Build/Scripts/runTests.sh -s unit Tests/Unit/Path/ToTest.php`.
 
 Direct composer (without make): `composer ci` — unit + fuzz + phpstan (includes the phpat architecture rules via `phpat.neon`) + arch (`ci:test:php:arch`, the unit-test base-class scan — not phpat) + doc-cli drift + evidence + cgl; `composer ci:test:php:functional` — functional suite; `composer ci:cgl` — fix code style.
-
-### PHPStan extension registration
-
-If PHPStan rejects the `ergebnis` or `typo3` parameters, check `EXTENSIONS` in `.Build/vendor/phpstan/extension-installer/src/GeneratedConfig.php`. The installer can be present with an empty list if Composer stopped before registration, for example during CaptainHook setup. Fix the installation error, rerun `composer install` with plugins enabled, then rerun `make phpstan`.
-
-For an intentional `composer install --no-plugins` with no registered extensions, run `.Build/bin/phpstan analyse --configuration=Build/phpstan.no-plugins.neon --memory-limit=2G` as a local fallback. It includes the rules manually. With automatic registration active, those includes load twice and PHPStan stops before analysis. Report a fallback run separately from the regular CI check.
 
 ## Workflow
 1. **Before coding**: Read nearest `AGENTS.md` + inspect its Golden Samples (`Classes/AGENTS.md`, `Tests/AGENTS.md`, …).
@@ -89,7 +83,7 @@ docs/            → Agent-facing docs: ARCHITECTURE.md, exec-plans/
 - **Opengrep vs Rector on `unlink`**: Rector's first-class-callable rewrite turns cleanup loops into `array_map(unlink(...), …)`, which Opengrep flags. Sidestep both — use `GeneralUtility::rmdir($path, true)` for tempdir cleanup.
 - **An Opengrep code-scanning alert on an intentional finding**: a `// nosemgrep: <rule-id>` comment on the line keeps it out of both the gate and the uploaded SARIF (the shared `security.yml` drops suppressed results). For an alert that is already open, dismiss it with `gh api repos/lufox-digital/t3x-nr-vault/code-scanning/alerts/<N> -X PATCH -f state=dismissed -f "dismissed_reason=<reason>" -f "dismissed_comment=<why>"`, where `<reason>` is `false positive`, `won't fix` or `used in tests`. A rebase or CS fix that moves an unsuppressed flagged line opens a new alert number for the same finding; treat it as the old one, not as a new issue.
 - **A `.Build` copied from a sibling worktree can predate a dev dependency**: the unit suite then dies with `Interface "TYPO3\CMS\Dashboard\Widgets\…" not found`-style errors that look like code breakage. Run `./Build/Scripts/runTests.sh -s composerUpdate` in the new worktree before trusting any red. (Observed: a copied `.Build` lacked `typo3/cms-dashboard`; 12 widget tests errored on pristine `main`.)
-- **Check the Composer exit status if CaptainHook skips hook installation in a linked worktree.** A skip can leave existing hooks in effect. If installation fails, check [PHPStan extension registration](#phpstan-extension-registration) even if unit tests run. Verify the commit subject and code style before pushing if the hooks are missing.
+- **If PHPStan rejects `ergebnis` or `typo3`**, check `EXTENSIONS` in `.Build/vendor/phpstan/extension-installer/src/GeneratedConfig.php`. A CaptainHook failure can leave this list empty even when unit tests run. Fix the installation error, rerun `composer install` with plugins enabled, then run `make phpstan`. Report fallback results separately. In a linked worktree, CaptainHook may simply skip installation. Check Composer's exit status and verify the commit subject and code style manually if hooks are missing.
 - **`make ci` does not include Rector** (cgl + phpstan + unit + fuzz only), and CI's Rector dry-run is a required gate. `SimplifyQuoteEscapeRector` flags every `\'` escape in a single-quoted string — an assertion message with an apostrophe costs a full CI round trip. When adding or editing PHP files, run `make rector` before pushing. (Cost two round trips in one day, 2026-08-18.)
 - **CI's Rector job resolves the newest Rector release, so a new rule can turn `main` red without a commit.** Rector 2.6.7 added `DirnameDirConcatStringToDirectStringPathRector` and failed `main` (`6fa9b9c`) and every open PR over the two test bootstraps. When the log names files your change did not touch, check `main`'s latest CI run first. A local `.Build` usually lags the release: to confirm a fix, `composer require rector/rector:<version>` into a scratch directory and run that directory's `vendor/bin/rector process <files> --dry-run` (it is not on `PATH`) with a config holding only that rule (`RectorConfig::configure()->withRules([...])`) — the repo's `rector.php` needs the TYPO3 Rector sets and will not load there. Old code reports "would have been changed", fixed code "Rector is done!".
 
