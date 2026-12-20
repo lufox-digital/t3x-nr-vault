@@ -18,7 +18,9 @@ use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Promise\Utils as PromiseUtils;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use Netresearch\NrVault\Audit\AuditContextInterface;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Audit\HttpCallContext;
 use Netresearch\NrVault\Exception\OAuthException;
 use Netresearch\NrVault\Exception\RequestCancelledException;
 use Netresearch\NrVault\Http\CancellableTransport;
@@ -426,6 +428,7 @@ final class OAuthTokenManagerCancellableTest extends TestCase
 
         self::assertCount(1, $rows);
         self::assertFalse($rows[0][2]);
+        self::assertSame(200, $rows[0][4]);
     }
 
     #[Test]
@@ -530,11 +533,11 @@ final class OAuthTokenManagerCancellableTest extends TestCase
     /**
      * A manager whose injected cancellable transport bottoms out in
      * `$transfer` and whose audit rows are captured into `$rows` as
-     * `[identifier, action, success, error]`.
+     * `[identifier, action, success, error, status]`.
      *
-     * @param list<array{0: string, 1: string, 2: bool, 3: ?string}> $rows
+     * @param list<array{0: string, 1: string, 2: bool, 3: ?string, 4: ?int}> $rows
      *
-     * @param-out list<array{0: string, 1: string, 2: bool, 3: ?string}> $rows
+     * @param-out list<array{0: string, 1: string, 2: bool, 3: ?string, 4: ?int}> $rows
      */
     private function managerWith(
         TokenTransfer $transfer,
@@ -554,8 +557,13 @@ final class OAuthTokenManagerCancellableTest extends TestCase
                     string $action,
                     bool $success,
                     ?string $error = null,
+                    ?string $reason = null,
+                    ?string $hashBefore = null,
+                    ?string $hashAfter = null,
+                    ?AuditContextInterface $context = null,
                 ) use (&$rows): void {
-                    $rows[] = [$identifier, $action, $success, $error];
+                    $status = $context instanceof HttpCallContext ? $context->statusCode : null;
+                    $rows[] = [$identifier, $action, $success, $error, $status];
                 },
             );
 

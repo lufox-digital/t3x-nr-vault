@@ -401,7 +401,7 @@ final class OAuthTokenManager
         $auditMessage = self::TOKEN_REQUEST_UNEXPECTED_MESSAGE;
 
         try {
-            $response    = $this->dispatchTokenRequest($config, $params, $cancellationSignal);
+            $response    = $this->dispatchTokenRequest($config, $params, $cancellationSignal, $auditStatus);
             $auditStatus = $response->getStatusCode();
             $this->assertSuccessResponse($response);
             $body = $this->decodeTokenBody($response);
@@ -572,7 +572,8 @@ final class OAuthTokenManager
     private function dispatchTokenRequest(
         OAuthConfig $config,
         OAuthTokenRequestParams $params,
-        ?CancellationSignalInterface $cancellationSignal = null,
+        ?CancellationSignalInterface $cancellationSignal,
+        int &$auditStatus,
     ): ResponseInterface {
         // Gate the host BEFORE building the request body so the bearer
         // `client_secret` never gets serialised when the host is rejected
@@ -612,7 +613,7 @@ final class OAuthTokenManager
             ->withBody($body);
 
         if ($cancellationSignal instanceof CancellationSignalInterface) {
-            return $this->dispatchCancellable($request, $cancellationSignal);
+            return $this->dispatchCancellable($request, $cancellationSignal, $auditStatus);
         }
 
         return $this->httpClient->sendRequest($request);
@@ -648,6 +649,7 @@ final class OAuthTokenManager
     private function dispatchCancellable(
         RequestInterface $request,
         CancellationSignalInterface $cancellationSignal,
+        int &$auditStatus,
     ): ResponseInterface {
         $transport = $this->cancellableTransport
             ?? $this->secureHttpClientFactory->createCancellable();
@@ -707,6 +709,9 @@ final class OAuthTokenManager
 
             if ($rejected) {
                 if ($sink->overflowed()) {
+                    // The failed transfer cannot return its response to fetchToken().
+                    $auditStatus = $progress->head()?->getStatusCode() ?? 0;
+
                     throw OAuthException::requestFailed(sprintf(
                         'response body exceeds the %d-byte limit',
                         self::RESPONSE_LIMIT_BYTES,
