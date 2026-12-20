@@ -1,0 +1,1 @@
+- Bound OAuth, HashiCorp KV, and Vault Transit response bodies before JSON decoding to prevent hostile endpoints from exhausting PHP worker memory.

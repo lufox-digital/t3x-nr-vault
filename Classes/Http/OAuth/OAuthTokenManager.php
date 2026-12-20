@@ -11,9 +11,9 @@ namespace Netresearch\NrVault\Http\OAuth;
 
 use DateTimeImmutable;
 use GuzzleHttp\Psr7\HttpFactory;
-use GuzzleHttp\Psr7\Utils;
 use GuzzleHttp\RequestOptions;
 use JsonException;
+use LengthException;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Audit\HttpCallContext;
@@ -24,9 +24,11 @@ use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Http\CancellableTransport;
 use Netresearch\NrVault\Http\CancellationSignalInterface;
 use Netresearch\NrVault\Http\SecureHttpClientFactory;
+use Netresearch\NrVault\Http\StreamingSink;
 use Netresearch\NrVault\Http\StreamingTransfer;
 use Netresearch\NrVault\Http\TransferProgress;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Utility\BoundedResponseBody;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -55,6 +57,8 @@ use function sprintf;
  */
 final class OAuthTokenManager
 {
+    private const RESPONSE_LIMIT_BYTES = 64 * 1024;
+
     private const REDACT_REPLACEMENT = '$1[REDACTED]';
 
     /**
@@ -397,7 +401,7 @@ final class OAuthTokenManager
         $auditMessage = self::TOKEN_REQUEST_UNEXPECTED_MESSAGE;
 
         try {
-            $response    = $this->dispatchTokenRequest($config, $params, $cancellationSignal);
+            $response    = $this->dispatchTokenRequest($config, $params, $cancellationSignal, $auditStatus);
             $auditStatus = $response->getStatusCode();
             $this->assertSuccessResponse($response);
             $body = $this->decodeTokenBody($response);
@@ -568,7 +572,8 @@ final class OAuthTokenManager
     private function dispatchTokenRequest(
         OAuthConfig $config,
         OAuthTokenRequestParams $params,
-        ?CancellationSignalInterface $cancellationSignal = null,
+        ?CancellationSignalInterface $cancellationSignal,
+        int &$auditStatus,
     ): ResponseInterface {
         // Gate the host BEFORE building the request body so the bearer
         // `client_secret` never gets serialised when the host is rejected
@@ -608,7 +613,7 @@ final class OAuthTokenManager
             ->withBody($body);
 
         if ($cancellationSignal instanceof CancellationSignalInterface) {
-            return $this->dispatchCancellable($request, $cancellationSignal);
+            return $this->dispatchCancellable($request, $cancellationSignal, $auditStatus);
         }
 
         return $this->httpClient->sendRequest($request);
@@ -644,6 +649,7 @@ final class OAuthTokenManager
     private function dispatchCancellable(
         RequestInterface $request,
         CancellationSignalInterface $cancellationSignal,
+        int &$auditStatus,
     ): ResponseInterface {
         $transport = $this->cancellableTransport
             ?? $this->secureHttpClientFactory->createCancellable();
@@ -655,11 +661,11 @@ final class OAuthTokenManager
         $promise = null;
 
         try {
-            // A sink and an `on_headers` callback only so that progress can be
-            // counted for the idle bound; the token response is read whole, as
-            // before.
-            $sink     = Utils::streamFor(Utils::tryFopen('php://temp', 'w+'));
-            $progress = new TransferProgress(static fn (): int => $sink->getSize() ?? 0);
+            // Count the decoded bytes at the transport sink as well as when the
+            // response is parsed. A compressed or chunked endpoint therefore
+            // cannot defer the protocol limit until after the transfer ends.
+            $sink     = new StreamingSink(self::RESPONSE_LIMIT_BYTES);
+            $progress = new TransferProgress($sink->bytesAccepted(...));
 
             $promise = $transport->client()->sendAsync($request, [
                 RequestOptions::ALLOW_REDIRECTS => false,
@@ -702,6 +708,16 @@ final class OAuthTokenManager
             $settledValue = $transfer->settledValue();
 
             if ($rejected) {
+                if ($sink->overflowed()) {
+                    // The failed transfer cannot return its response to fetchToken().
+                    $auditStatus = $progress->head()?->getStatusCode() ?? 0;
+
+                    throw OAuthException::requestFailed(sprintf(
+                        'response body exceeds the %d-byte limit',
+                        self::RESPONSE_LIMIT_BYTES,
+                    ));
+                }
+
                 // A throwable reason (the SSRF middleware's RequestException,
                 // a connect failure) is rethrown as itself so fetchToken()'s
                 // ClientExceptionInterface handling treats it exactly like a
@@ -750,15 +766,15 @@ final class OAuthTokenManager
 
     private function extractOauthErrorField(ResponseInterface $response): ?string
     {
-        $rawBody = (string) $response->getBody();
-        if ($rawBody === '') {
-            return null;
-        }
-
         try {
+            $rawBody = BoundedResponseBody::read($response, self::RESPONSE_LIMIT_BYTES);
+            if ($rawBody === '') {
+                return null;
+            }
+
             /** @var array<string, mixed>|null $errorBody */
             $errorBody = json_decode($rawBody, true, 512, JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
+        } catch (JsonException|LengthException) {
             return null;
         }
 
@@ -782,8 +798,18 @@ final class OAuthTokenManager
      */
     private function decodeTokenBody(ResponseInterface $response): array
     {
-        /** @var array<string, mixed>|null $body */
-        $body = json_decode((string) $response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        try {
+            /** @var array<string, mixed>|null $body */
+            $body = json_decode(
+                BoundedResponseBody::read($response, self::RESPONSE_LIMIT_BYTES),
+                true,
+                512,
+                JSON_THROW_ON_ERROR,
+            );
+        } catch (LengthException $e) {
+            throw OAuthException::requestFailed($e->getMessage());
+        }
+
         if (!is_array($body) || !isset($body['access_token'])) {
             throw OAuthException::missingAccessToken();
         }

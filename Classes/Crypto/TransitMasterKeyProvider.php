@@ -10,9 +10,11 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Crypto;
 
 use JsonException;
+use LengthException;
 use Netresearch\NrVault\Configuration\Dto\TransitConfig;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Exception\MasterKeyException;
+use Netresearch\NrVault\Utility\BoundedResponseBody;
 use Netresearch\NrVault\Utility\ExplicitAllowedHostPolicy;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
@@ -67,6 +69,8 @@ use function strlen;
 final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
 {
     private const KEY_LENGTH = 32; // 256 bits
+
+    private const RESPONSE_LIMIT_BYTES = 64 * 1024;
 
     private const OPERATION_ENCRYPT = 'encrypt';
 
@@ -355,8 +359,12 @@ final class TransitMasterKeyProvider extends AbstractMasterKeyProvider
         }
 
         try {
+            $raw = BoundedResponseBody::read($response, self::RESPONSE_LIMIT_BYTES);
+
             /** @var mixed $decoded */
-            $decoded = json_decode((string) $response->getBody(), true, 32, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+        } catch (LengthException $e) {
+            throw MasterKeyException::transitMalformedResponse($operation, $e->getMessage());
         } catch (JsonException) {
             throw MasterKeyException::transitMalformedResponse($operation, 'response body is not valid JSON');
         }

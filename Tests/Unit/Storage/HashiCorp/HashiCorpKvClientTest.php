@@ -100,6 +100,22 @@ final class HashiCorpKvClientTest extends TestCase
     }
 
     #[Test]
+    public function readRefusesAResponseDeclaredOverTheEnvelopeLimit(): void
+    {
+        $http = new RecordingHttpClient(new Response(
+            200,
+            ['Content-Length' => (string) (16 * 1024 * 1024 + 1)],
+            '{}',
+        ));
+
+        $this->expectException(HashiCorpException::class);
+        $this->expectExceptionCode(1794400008);
+        $this->expectExceptionMessageToContain('16777216-byte limit');
+
+        $this->client($http)->read('api_key');
+    }
+
+    #[Test]
     public function writeSendsTheDataUnderTheDataKey(): void
     {
         $http = new RecordingHttpClient(RecordingHttpClient::json(200, ['data' => ['version' => 4]]));

@@ -776,6 +776,24 @@ final class TransitMasterKeyProviderTest extends TestCase
     }
 
     #[Test]
+    public function getMasterKeyRejectsAResponseDeclaredOverTheProtocolLimit(): void
+    {
+        $this->writeWrappedKeyFile();
+
+        $provider = $this->createProvider($this->clientReturning(new Response(
+            200,
+            ['Content-Length' => (string) (64 * 1024 + 1)],
+            '{}',
+        )));
+
+        $this->expectException(MasterKeyException::class);
+        $this->expectExceptionCode(1754100006);
+        $this->expectExceptionMessageToContain('65536-byte limit');
+
+        $provider->getMasterKey();
+    }
+
+    #[Test]
     public function getMasterKeyReadsPlaintextFromAMultiFieldDataObject(): void
     {
         // Vault answers with `key_version` alongside `plaintext`; the whole data

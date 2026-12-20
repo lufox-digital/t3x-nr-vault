@@ -10,7 +10,9 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Storage\HashiCorp;
 
 use JsonException;
+use LengthException;
 use Netresearch\NrVault\Exception\HashiCorpException;
+use Netresearch\NrVault\Utility\BoundedResponseBody;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
@@ -34,6 +36,9 @@ use function sprintf;
  */
 final readonly class HashiCorpHttp
 {
+    /** Large enough for an encrypted secret envelope, but never worker-sized. */
+    private const RESPONSE_LIMIT_BYTES = 16 * 1024 * 1024;
+
     public function __construct(
         private ClientInterface $httpClient,
         private RequestFactoryInterface $requestFactory,
@@ -86,8 +91,17 @@ final readonly class HashiCorpHttp
         }
 
         $status = $response->getStatusCode();
-        $raw    = (string) $response->getBody();
-        if ($status < 200 || $status >= 300 || $raw === '') {
+        if ($status < 200 || $status >= 300) {
+            return ['status' => $status, 'json' => []];
+        }
+
+        try {
+            $raw = BoundedResponseBody::read($response, self::RESPONSE_LIMIT_BYTES);
+        } catch (LengthException $e) {
+            throw HashiCorpException::malformedResponse($operation, $e->getMessage());
+        }
+
+        if ($raw === '') {
             return ['status' => $status, 'json' => []];
         }
 
