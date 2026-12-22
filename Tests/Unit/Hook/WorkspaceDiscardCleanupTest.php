@@ -16,6 +16,7 @@ use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
+use Netresearch\NrVault\Tests\Unit\Traits\ReusedObjectIdTrait;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -37,6 +38,8 @@ use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 #[AllowMockObjectsWithoutExpectations]
 final class WorkspaceDiscardCleanupTest extends TestCase
 {
+    use ReusedObjectIdTrait;
+
     private const TABLE = 'tx_test';
 
     private const FIELDS = ['api_key', 'api_token'];
@@ -153,6 +156,43 @@ final class WorkspaceDiscardCleanupTest extends TestCase
         $this->subject->reset($this->dataHandler);
         $this->subject->settle($this->dataHandler);
         $this->subject->settle($other);
+    }
+
+    /**
+     * A command that threw is never ended. A DataHandler that is gone leaves
+     * no candidate to a later one with the same object id.
+     */
+    #[Test]
+    public function aNewDataHandlerInheritsNoCandidateFromAFreedOneWithTheSameObjectId(): void
+    {
+        $this->stubQueries(holders: 0);
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->beginCommand($freed);
+            $this->subject->collect(self::TABLE, 9, self::VERSION_ROW, self::FIELDS);
+        }, $this->dataHandler->BE_USER);
+
+        $this->subject->settle($reused);
+    }
+
+    /**
+     * The nested command threw and its DataHandler is gone: a discard belongs
+     * to the outer command, which still runs.
+     */
+    #[Test]
+    public function aDiscardAfterANestedCommandThrewBelongsToTheOuterCommand(): void
+    {
+        $this->stubQueries(holders: 0);
+        $this->vaultService->expects(self::once())->method('delete')->with(self::EXISTING_UUID);
+
+        $this->subject->beginCommand($this->dataHandler);
+        $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->beginCommand($freed);
+        }, $this->dataHandler->BE_USER);
+        $this->subject->collect(self::TABLE, 9, self::VERSION_ROW, self::FIELDS);
+
+        $this->subject->settle($this->dataHandler);
     }
 
     #[Test]

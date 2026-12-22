@@ -21,6 +21,7 @@ use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
+use Netresearch\NrVault\Tests\Unit\Traits\ReusedObjectIdTrait;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -32,6 +33,7 @@ use Psr\Log\LoggerInterface;
 use ReflectionProperty;
 use RuntimeException;
 use Throwable;
+use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
@@ -55,6 +57,7 @@ use function sprintf;
 final class FlexFormVaultHookTest extends TestCase
 {
     use DeletedRecordCleanupTrait;
+    use ReusedObjectIdTrait;
 
     private const UUID_PATTERN = '/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i';
 
@@ -1286,6 +1289,56 @@ final class FlexFormVaultHookTest extends TestCase
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $this->dataHandler);
 
         self::assertNotSame('', $this->flexValueOf($fieldArray));
+    }
+
+    #[Test]
+    public function aCopyThatThrewLeavesNoDuplicationContextForTheNextCommandMap(): void
+    {
+        $this->stubVaultSecretDataStructure();
+        $this->dataHandler->dontProcessTransformations = true;
+
+        $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $this->dataHandler);
+        $this->subject->processCmdmap_beforeStart($this->dataHandler);
+
+        $fieldArray = $this->flexFieldArrayWithValue('a-submitted-secret');
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $this->dataHandler);
+
+        self::assertMatchesRegularExpression(self::UUID_PATTERN, $this->flexValueOf($fieldArray), 'The value becomes a new secret, not a discarded duplicate');
+    }
+
+    #[Test]
+    public function aCopyThatThrewLeavesNoDuplicationContextOnceItsDataHandlerIsGone(): void
+    {
+        $this->stubVaultSecretDataStructure();
+        $this->dataHandler->dontProcessTransformations = true;
+
+        $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->processCmdmap_preProcess('copy', 'tt_content', 42, null, $freed);
+        }, self::createStub(BackendUserAuthentication::class));
+
+        $fieldArray = $this->flexFieldArrayWithValue('a-submitted-secret');
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 'NEW1', $this->dataHandler);
+
+        self::assertMatchesRegularExpression(self::UUID_PATTERN, $this->flexValueOf($fieldArray), 'The value becomes a new secret, not a discarded duplicate');
+    }
+
+    /**
+     * The write callback of a data map that threw never came: its secret is not
+     * stored by a new DataHandler with the same object id.
+     */
+    #[Test]
+    public function aNewDataHandlerStoresNoSecretQueuedForAFreedOneWithTheSameObjectId(): void
+    {
+        $this->stubVaultSecretDataStructure();
+        $this->vaultService->expects(self::never())->method('store');
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $fieldArray = $this->flexFieldArrayWithValue('a-submitted-secret');
+            $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 5, $freed);
+            self::assertMatchesRegularExpression(self::UUID_PATTERN, $this->flexValueOf($fieldArray), 'The secret was queued');
+        }, self::createStub(BackendUserAuthentication::class));
+
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 5, [], $reused);
     }
 
     // ---- storeFlexFormSecret via processDatamap_afterDatabaseOperations ----

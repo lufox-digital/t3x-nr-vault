@@ -23,6 +23,7 @@ use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
+use Netresearch\NrVault\Tests\Unit\Traits\ReusedObjectIdTrait;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -55,6 +56,7 @@ use WeakReference;
 final class FlexFormWorkspaceSecretTest extends TestCase
 {
     use DeletedRecordCleanupTrait;
+    use ReusedObjectIdTrait;
 
     private const TABLE = 'tx_flex_workspace_probe';
 
@@ -610,6 +612,29 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->subject->processCmdmap_postProcess('delete', self::TABLE, self::VERSION_UID, null, $this->dataHandler, false);
 
         self::assertSame([], $this->deleted);
+    }
+
+    /**
+     * The version XML a publish that threw replaced, and the secrets of a
+     * discard that threw, are settled by no later DataHandler with the same
+     * object id.
+     */
+    #[Test]
+    public function aNewDataHandlerSettlesNothingOfAFreedOneWithTheSameObjectId(): void
+    {
+        $this->seedPublish();
+        $this->links[self::VERSION_IDENTIFIER] = $this->link(self::VERSION_UID);
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'publish', 'swapWith' => self::VERSION_UID], $freed);
+            $this->subject->processCmdmap_discardAction(self::TABLE, self::VERSION_UID, ['uid' => self::VERSION_UID, 't3ver_wsid' => 1, 't3ver_oid' => self::LIVE_UID, 'flex_a' => $this->flexXml(self::VERSION_IDENTIFIER)]);
+        }, $this->dataHandler->BE_USER);
+        self::assertSame(['xml:' . self::LIVE_IDENTIFIER], $this->updates->getArrayCopy(), 'The publish rewrote the version');
+
+        $this->subject->processCmdmap_postProcess('move', self::TABLE, 3, 1, $reused, false);
+
+        self::assertCount(1, $this->updates, 'The version XML is not written back');
+        self::assertSame([], $this->deleted, 'No secret is deleted');
     }
 
     private function sectionXml(?string $identifier): string
