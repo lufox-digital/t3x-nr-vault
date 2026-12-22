@@ -18,6 +18,7 @@ use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -205,10 +206,19 @@ final class AuditControllerTest extends TestCase
      * up as a test failure rather than as an unverifiable chain.
      */
     #[Test]
-    public function theCancellationActionValuesAreFrozen(): void
+    #[DataProvider('cancellationActionValueProvider')]
+    public function theCancellationActionValuesAreFrozen(AuditAction $action, string $persisted): void
     {
-        self::assertSame('http_call_cancelled', AuditAction::HttpCallCancelled->value);
-        self::assertSame('http_call_cancelled_before_send', AuditAction::HttpCallCancelledBeforeSend->value);
+        self::assertSame($persisted, $action->value);
+    }
+
+    /**
+     * @return iterable<string, array{AuditAction, string}>
+     */
+    public static function cancellationActionValueProvider(): iterable
+    {
+        yield 'in flight' => [AuditAction::HttpCallCancelled, 'http_call_cancelled'];
+        yield 'before send' => [AuditAction::HttpCallCancelledBeforeSend, 'http_call_cancelled_before_send'];
     }
 
     /**
