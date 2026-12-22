@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Tests\Unit\Configuration;
 use Netresearch\NrVault\Configuration\SecurityProfile;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 
 #[CoversClass(SecurityProfile::class)]
@@ -29,11 +30,25 @@ final class SecurityProfileTest extends TestCase
         self::assertTrue(SecurityProfile::Hardened->isHardened());
     }
 
+    /**
+     * `ExtensionConfiguration::getSecurityProfile()` looks the stored setting up
+     * with `tryFrom()`, so a changed backing value makes an existing
+     * configuration unreadable.
+     */
     #[Test]
-    public function profilesAreBackedByStableConfigurationValues(): void
+    #[DataProvider('configurationValueProvider')]
+    public function profilesAreBackedByStableConfigurationValues(string $configured, SecurityProfile $expected): void
     {
-        self::assertSame('standard', SecurityProfile::Standard->value);
-        self::assertSame('hardened', SecurityProfile::Hardened->value);
+        self::assertSame($expected, SecurityProfile::tryFrom($configured));
+    }
+
+    /**
+     * @return iterable<string, array{string, SecurityProfile}>
+     */
+    public static function configurationValueProvider(): iterable
+    {
+        yield 'standard' => ['standard', SecurityProfile::Standard];
+        yield 'hardened' => ['hardened', SecurityProfile::Hardened];
     }
 
     #[Test]

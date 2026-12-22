@@ -421,7 +421,7 @@ Notes on the model:
    narrowed to the ``cliAllowedOperations`` allowlist (default:
    ``secret.use,secret.create,secret.rotate``). High-risk operations are
    excluded by default: ``vault:retrieve`` (needs ``secret.reveal``),
-   ``vault:delete`` / the scheduled orphan cleanup (``secret.delete``),
+   ``vault:delete`` / ``vault:cleanup-orphans`` (``secret.delete``),
    ``vault:rotate-master-key`` (``master_key.rotate``) and the audit
    export require adding the respective operation to the allowlist — or,
    preferably, a named technical actor via

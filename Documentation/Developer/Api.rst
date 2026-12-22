@@ -980,7 +980,9 @@ caller unchanged
    A client obtained from :php:`VaultServiceInterface::http()` supports
    cancellation on any platform with ``curl_multi_*``, through the withers
    included (``cancellationSurvivesTheWithersAndTheProductionFactory()``);
-   without that extension it degrades. Ask
+   without those functions it completes the call blocking. Without ext-curl
+   altogether, a request to a host name is refused, because the checked address
+   cannot be pinned (:ref:`adr-026-dns-rebinding-defence`). Ask
    :php:`supportsCancellation()` rather than assuming either.
 
 How long a call may run follows the transport's total ``timeout``. With one

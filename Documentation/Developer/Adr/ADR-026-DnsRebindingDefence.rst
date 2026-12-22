@@ -129,8 +129,9 @@ Positive
 Negative
 --------
 
--  curl-specific. Stream handler users get the original (pre-pin)
-   defence only.
+-  curl-specific. Without ext-curl, with the ``stream`` option or through a
+   forward proxy, requests to host names are refused (see
+   `Pinless transfers`_).
 -  Every usable IPv4 and IPv6 answer must pass the same range policy. A
    dangerous answer rejects the whole request unless the exact hostname is
    explicitly allowlisted. Accepted dual-stack addresses share one pin entry
