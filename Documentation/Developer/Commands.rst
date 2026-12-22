@@ -1767,7 +1767,7 @@ cli.allowed_operations
 
    Of the seven high-risk entries, five currently change what a CLI command
    can do: ``secret.reveal`` (``vault:retrieve``), ``secret.delete``
-   (``vault:delete`` and the orphan cleanup), ``master_key.rotate``
+   (``vault:delete``, ``vault:cleanup-orphans``), ``master_key.rotate``
    (``vault:rotate-master-key``), ``audit.view`` (``vault:audit``,
    ``vault:audit --verify``, ``vault:audit-verify``) and
    ``secret.manage_policy`` (``vault:store --groups`` on an existing secret

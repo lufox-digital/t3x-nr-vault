@@ -154,6 +154,7 @@ Re-composing preserves both and yields the ``$multi`` reference the loop needs.
 The capability gate is ``curl_multi_exec``, not ``curl_init``.
 ``CurlMultiHandler``'s constructor is lazy and only fatals on first property access, so gating on the wrong function would turn the documented curl-less degraded mode into a hard failure.
 Without ``curl_multi_exec`` the factory returns ``null`` and ``sendCancellable()`` completes the call blocking, with an ordinary audit row.
+Without ext-curl altogether, that blocking send refuses a host name, because the checked address cannot be pinned (:ref:`adr-026-dns-rebinding-defence`).
 That blocking fallback is the same private helper ``sendRequest()`` uses, not a second copy of it: two copies of the send-and-audit body would let the audit behaviour differ by which method a consumer entered through.
 
 **A caller's client is never replaced by a cancellable transport** (``anInjectedGuzzleClientIsNeverSwappedForACancellableTransport()``, ``anInjectedTransportNeverDisplacesACallerSuppliedClient()``).

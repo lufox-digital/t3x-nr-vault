@@ -372,8 +372,10 @@ CLI access
    operations), the audit trail then names the responsible identity. Reading or
    verifying the audit log writes no row, so there the actor narrows the
    grant but records nothing.
-   Note that the scheduled orphan cleanup deletes secrets and therefore
-   needs ``secret.delete`` when it runs as the bare CLI actor.
+   Note that :bash:`vault:cleanup-orphans` deletes secrets and therefore needs
+   ``secret.delete`` when it runs as the bare CLI actor. The scheduled orphan
+   cleanup does not use this list: it runs with the rights of the backend user
+   who created the task, and that user needs ``secret.delete``.
 
    Five of the seven change what a CLI command can do: ``secret.reveal``
    (:bash:`vault:retrieve`), ``secret.delete`` (:bash:`vault:delete`),
@@ -1096,9 +1098,16 @@ through Vault and the local blob replaced:
 
 .. note::
 
-   The provider talks to Vault through TYPO3's HTTP client, so
-   :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']` settings (proxy, TLS verification,
-   timeouts) apply. Use an ``https`` address: the Vault token travels in the
+   The provider talks to Vault through nr-vault's own hardened HTTP client. The
+   TLS and ``connect_timeout`` settings in
+   :php:`$GLOBALS['TYPO3_CONF_VARS']['HTTP']` apply; the total timeout is fixed
+   at 10 seconds and redirects are not followed.
+   A request to a Vault host name through a forward proxy is refused, because
+   the proxy would resolve the name itself. Give the Vault host a direct route.
+   If ``HTTP.proxy`` is set, use its array form and list the exact host name
+   under ``no``; if the proxy comes from the environment, list it in
+   ``NO_PROXY``.
+   Only an ``https`` address is accepted: the Vault token travels in the
    ``X-Vault-Token`` request header.
 
 .. _configuration-access-control:

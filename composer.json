@@ -55,7 +55,7 @@
     },
     "suggest": {
         "aws/aws-sdk-php": "Required for storageAdapter = aws (AWS Secrets Manager); selecting it without the SDK installed fails with a configuration error",
-        "ext-curl": "Enables the CURLOPT_RESOLVE DNS pin and the cancellable outbound send (VaultHttpClient::sendCancellable()); without it both degrade, they do not fail",
+        "ext-curl": "Required for outbound requests to host names (APIs, OAuth, audit webhook, HashiCorp Vault, AWS): the checked address is pinned with CURLOPT_RESOLVE, and without the extension such requests are refused. Also enables the cancellable outbound send (VaultHttpClient::sendCancellable())",
         "typo3/cms-dashboard": "Adds vault secret count and audit activity widgets to the TYPO3 dashboard",
         "typo3/cms-install": "Offers the audit-log HMAC migration wizard on TYPO3 13, whose upgrade API lives in EXT:install; TYPO3 14 needs nothing, its upgrade API is in EXT:core"
     },
