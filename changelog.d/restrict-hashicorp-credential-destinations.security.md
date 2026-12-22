@@ -1,1 +1,0 @@
-- Require a literal, filesystem-controlled HTTP host allowlist entry before HashiCorp storage or Transit reads local credentials.

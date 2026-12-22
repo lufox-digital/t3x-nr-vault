@@ -1,1 +1,0 @@
-- Require HTTPS for OAuth token endpoints, with an explicit plaintext exception limited to canonical loopback IPs.

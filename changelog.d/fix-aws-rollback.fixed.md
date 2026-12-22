@@ -1,1 +1,0 @@
-- Retry a conditional AWS rollback even when a stale read shows the previous version. Two unacknowledged moves now trigger a critical log with both version IDs for reconciliation (#587).

@@ -1,1 +1,0 @@
-- `ConcurrentModificationException` (code `1797544803`), thrown by `VaultService::store()` and `rotate()` when another write changed the secret after it was read. `Secret` gets a `revision` property, `getRevision()` and `withRevision()`; `revision` is a new optional trailing constructor parameter (#576).

@@ -1,1 +1,0 @@
-- Harden Vault Transit master-key requests with HTTPS-only origins, a literal TYPO3 host allowlist, DNS-pinned no-redirect transport, and deployment-controlled token environment-variable names.
