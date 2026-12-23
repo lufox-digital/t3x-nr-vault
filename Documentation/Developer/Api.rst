@@ -175,9 +175,10 @@ The main service for interacting with the vault.
 
       The secret is gone for every vault operation, and there is no restore
       operation. The row is a **soft delete**, though: it is marked
-      ``deleted`` and keeps its ciphertext and wrapped DEK, in the database
-      and in every backup, until it is removed at the database level or a
-      later secret with the same identifier is deleted, whose row replaces it.
+      ``deleted`` and keeps its ciphertext and wrapped DEK until it is
+      removed at the database level or a later secret with the same identifier
+      is deleted, whose row replaces it. A backup that contains the row keeps
+      it either way.
       ``vault:rotate-master-key`` does not re-wrap deleted rows, so destroying
       the master key they were wrapped under makes them unreadable. See
       :ref:`operations-decommissioning-secrets`.
