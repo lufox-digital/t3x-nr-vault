@@ -238,22 +238,11 @@ final readonly class WorkspaceSecretDrafts
      * draft, and a frontend-accessible secret resolves in the workspace
      * preview. The access and its audit entry are saved together: a failure
      * throws and leaves the draft as it was.
-     *
-     * Returns what gives the draft its earlier access back. It throws and
-     * changes nothing when the draft was written in the meantime.
-     *
-     * @return Closure(): void
      */
-    public function copyAccess(string $liveIdentifier, string $draftIdentifier): Closure
+    public function copyAccess(string $liveIdentifier, string $draftIdentifier): void
     {
         try {
-            $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
-            $draft = $this->secretRepository->findByIdentifierIncludingDisabled($draftIdentifier);
-            if (!$live instanceof Secret || !$draft instanceof Secret) {
-                throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
-            }
-
-            $saved = $this->saveAccess($draft, $live, 'Workspace draft takes the access of the live secret');
+            $this->saveAccess($liveIdentifier, $draftIdentifier);
         } catch (Throwable $e) {
             try {
                 $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, false, 'The access of the live secret could not be copied to the workspace draft', 'Workspace draft');
@@ -263,10 +252,31 @@ final readonly class WorkspaceSecretDrafts
 
             throw $e;
         }
+    }
 
-        return function () use ($saved, $draft): void {
-            $this->saveAccess($saved, $draft, 'Workspace draft gets its earlier access back');
-        };
+    /**
+     * Run $rotate, which rotates the draft under the draft's own access, and
+     * give the draft the access of the live secret in the same transaction:
+     * its earlier value is never readable with that access, and a failure of
+     * either part leaves both as they were. $accessCopied stays false where
+     * there is no shared transaction (a custom adapter or audit service); the
+     * caller copies the access afterwards.
+     *
+     * @template T
+     *
+     * @param callable(): T $rotate
+     *
+     * @return T
+     */
+    public function rotateTakingAccess(string $liveIdentifier, string $draftIdentifier, callable $rotate, bool &$accessCopied): mixed
+    {
+        return $this->mutationTransaction->withLastStep(
+            function () use ($liveIdentifier, $draftIdentifier, &$accessCopied): void {
+                $this->saveAccess($liveIdentifier, $draftIdentifier);
+                $accessCopied = true;
+            },
+            $rotate,
+        );
     }
 
     /**
@@ -372,33 +382,43 @@ final readonly class WorkspaceSecretDrafts
     }
 
     /**
-     * Save the secret with the access of another one, together with the audit
-     * entry. Returns the secret as saved.
+     * Save the draft with the access of the live secret, together with the
+     * audit entry.
      */
-    private function saveAccess(Secret $secret, Secret $accessOf, string $reason): Secret
+    private function saveAccess(string $liveIdentifier, string $draftIdentifier): void
     {
-        $saved = $secret;
-        $save  = function () use (&$saved, $secret, $accessOf, $reason): void {
-            $saved = $this->secretRepository->save($secret->withAccess($accessOf->getOwnerUid(), $accessOf->getAllowedGroups(), $accessOf->getWriteGroups(), $accessOf->isFrontendAccessible()));
-            $this->auditLogService->log($secret->getIdentifier(), AuditAction::MetadataUpdate->value, true, null, $reason);
+        $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
+        $draft = $this->secretRepository->findByIdentifierIncludingDisabled($draftIdentifier);
+        if (!$live instanceof Secret || !$draft instanceof Secret) {
+            throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
+        }
+
+        $saved = $draft;
+        $save  = function () use (&$saved, $draft, $live, $draftIdentifier): void {
+            $saved = $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+            $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, true, null, 'Workspace draft takes the access of the live secret');
         };
+
+        if ($this->mutationTransaction->isActive()) {
+            $save();
+
+            return;
+        }
 
         if ($this->sharesOneTransaction()) {
             $this->mutationTransaction->run($save);
 
-            return $saved;
+            return;
         }
 
         try {
             $save();
         } catch (AuditWriteException $e) {
             // Without a shared transaction the saved access is taken back.
-            $this->secretRepository->save($saved->withAccess($secret->getOwnerUid(), $secret->getAllowedGroups(), $secret->getWriteGroups(), $secret->isFrontendAccessible()));
+            $this->secretRepository->save($saved->withAccess($draft->getOwnerUid(), $draft->getAllowedGroups(), $draft->getWriteGroups(), $draft->isFrontendAccessible()));
 
             throw $e;
         }
-
-        return $saved;
     }
 
     /**

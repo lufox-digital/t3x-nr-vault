@@ -9,12 +9,10 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
-use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
-use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -296,39 +294,6 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         self::assertSame([1, [], [], false], $this->accessOf($draftId));
         self::assertSame($before?->getRevision(), $this->get(SecretRepositoryInterface::class)->findByIdentifier($draftId)?->getRevision(), 'The write itself is rolled back');
         self::assertFalse($connection->isTransactionActive());
-    }
-
-    #[Test]
-    public function aCopiedAccessCanBeTakenBack(): void
-    {
-        $draftId = $this->draftOfAnotherOwner();
-
-        $takeBack = $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
-        self::assertSame([5, [3], [4], true], $this->accessOf($draftId));
-        $takeBack();
-
-        self::assertSame([1, [], [], false], $this->accessOf($draftId));
-        self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid());
-    }
-
-    /**
-     * Another request rotated the secret meanwhile: its value must not be
-     * overwritten with the one read before the copy.
-     */
-    #[Test]
-    public function aCopiedAccessIsNotTakenBackOverALaterWrite(): void
-    {
-        $draftId  = $this->draftOfAnotherOwner();
-        $vault    = $this->get(VaultServiceInterface::class);
-        $takeBack = $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
-        $vault->rotate($draftId, 'later-value', 'test');
-
-        try {
-            $takeBack();
-            self::fail('The later write must be kept');
-        } catch (ConcurrentModificationException) {
-            self::assertSame('later-value', $vault->retrieve($draftId));
-        }
     }
 
     /**

@@ -9,7 +9,6 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Task;
 
-use Closure;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
@@ -28,11 +27,10 @@ use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\CallbackDataHandlerHook;
+use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
-use Symfony\Component\DependencyInjection\Container;
 use TYPO3\CMS\Core\Database\Connection;
-use TYPO3\CMS\Core\EventDispatcher\ListenerProvider;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
 use UnexpectedValueException;
 
@@ -50,6 +48,8 @@ use UnexpectedValueException;
 #[CoversClass(WorkspaceSecretDrafts::class)]
 final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
 {
+    use EventListenerTrait;
+
     private const TABLE = 'tx_nrvaulttest_versioned';
 
     private const FLEX_TABLE = 'tx_nrvaulttest_versionedflex';
@@ -61,6 +61,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     private const WORKSPACE = 1;
 
     private const OTHER_WORKSPACE = 2;
+
+    private const LISTENER_MESSAGE = 'Internal detail of a listener';
 
     /** @var list<string> */
     protected array $testExtensionsToLoad = [
@@ -140,8 +142,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * #680, #681 (2): the version's own secret is rotated only once it has the
-     * access of the live secret.
+     * #680, #681 (2): the version's own secret is rotated and takes the access
+     * of the live secret in one step.
      */
     #[Test]
     public function aFailedAccessCopyOfAReusedDraftKeepsItsValue(): void
@@ -156,7 +158,35 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
         self::assertSame($ownId, $this->fieldOf($versionUid));
         self::assertSame('own-value', $this->vaultService->retrieve($ownId), 'The value the editor is told was not saved is not in the vault');
         self::assertNull($this->recordedFor($liveUid), 'Nothing is recorded');
-        self::assertSame(1, $this->logEntriesLike('%api_key" was not saved%'));
+        self::assertSame(1, $this->logEntriesLike('%Vault error for field "api_key"%'));
+    }
+
+    /**
+     * Value and access change together: the audit log has both entries, and the
+     * earlier value never had the access of the live secret.
+     */
+    #[Test]
+    public function aReusedDraftTakesTheAccessOfTheLiveSecretWithItsNewValue(): void
+    {
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion('live-value');
+        $ownId                           = $this->giveOwnSecret($liveUid, $versionUid, 'own-value');
+        $repository                      = $this->get(SecretRepositoryInterface::class);
+        $repository->save($this->secret($liveId)->withAccess(5, [3], [4], true));
+        $ownerAtRotation = null;
+        $this->listen(SecretRotatedEvent::class, function () use ($ownId, &$ownerAtRotation): void {
+            $ownerAtRotation = $this->secret($ownId)->getOwnerUid();
+        });
+
+        $this->actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changed('new-value', $ownId, 'own-value')]);
+
+        $draft = $this->secret($ownId);
+        self::assertSame([5, [3], [4], true], [$draft->getOwnerUid(), $draft->getAllowedGroups(), $draft->getWriteGroups(), $draft->isFrontendAccessible()]);
+        self::assertSame(5, $ownerAtRotation, 'The access is committed with the value, before any listener runs');
+        self::assertSame('new-value', $this->vaultService->retrieve($ownId));
+        self::assertSame($ownId, $this->recordedFor($liveUid));
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::AUDIT_TABLE);
+        self::assertSame(1, $connection->count('*', self::AUDIT_TABLE, ['secret_identifier' => $ownId, 'action' => 'rotate']));
+        self::assertSame(1, $connection->count('*', self::AUDIT_TABLE, ['secret_identifier' => $ownId, 'action' => 'metadata_update']));
     }
 
     /**
@@ -299,6 +329,29 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * A copy that cannot be written deletes the secrets it created. A listener
+     * that throws on that delete is told apart from a delete that failed.
+     */
+    #[Test]
+    public function aFailedFlexFormCopyReportsAListenerFailureOfItsCleanup(): void
+    {
+        $uid = $this->createRecord(self::FLEX_TABLE, ['settings' => ['data' => ['sDEF' => ['lDEF' => ['apiKey' => ['vDEF' => ['value' => 'flex-value']]]]]]]);
+        $this->listen(SecretCreatedEvent::class, function (): void {
+            $this->rename(self::FLEX_TABLE, 'flex_away');
+        });
+        $this->listen(SecretDeletedEvent::class, function (): never {
+            $this->rename('flex_away', self::FLEX_TABLE);
+
+            throw new UnexpectedValueException(self::LISTENER_MESSAGE, 1798052492);
+        });
+
+        $this->actionService->copyRecord(self::FLEX_TABLE, $uid, 1);
+
+        self::assertCount(1, $this->vaultService->list(), 'Only the secret of the source is left');
+        self::assertSame(1, $this->logEntriesLike('%was saved, but%under reference%'));
+    }
+
+    /**
      * The form of the secret itself: the row and its value are kept.
      */
     #[Test]
@@ -309,7 +362,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
         $this->actionService->createNewRecord(self::SECRET_TABLE, 0, ['identifier' => 'form_secret', 'secret_input' => 'form-value']);
 
         self::assertSame('form-value', $this->vaultService->retrieve('form_secret'));
-        self::assertSame(1, $this->logEntriesLike('%was saved, but%'));
+        self::assertSame(1, $this->logEntriesLike('%was saved, but%under reference%'));
+        self::assertSame(0, $this->logEntriesLike('%' . self::LISTENER_MESSAGE . '%'), 'The editor does not see what the listener said');
     }
 
     #[Test]
@@ -324,7 +378,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
 
         self::assertFalse($this->vaultService->exists('form_secret'));
         self::assertSame(0, $this->logEntriesLike('%the record was preserved%'));
-        self::assertSame(1, $this->logEntriesLike('%was saved, but%'));
+        self::assertSame(1, $this->logEntriesLike('%was saved, but%under reference%'));
+        self::assertSame(0, $this->logEntriesLike('%' . self::LISTENER_MESSAGE . '%'));
     }
 
     private function publishAndExpectLiveValue(int $liveUid, string $value): void
@@ -341,23 +396,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     private function failOn(string $event): void
     {
         $this->listen($event, static function (): never {
-            throw new UnexpectedValueException('The listener failed', 1798052490);
+            throw new UnexpectedValueException(self::LISTENER_MESSAGE, 1798052490);
         });
-    }
-
-    /**
-     * @param class-string          $event
-     * @param Closure(object): void $listener
-     */
-    private function listen(string $event, Closure $listener): void
-    {
-        $container = $this->getContainer();
-        self::assertInstanceOf(Container::class, $container);
-        $container->set('test.listener.' . md5($event), $listener);
-        /** @phpstan-ignore classConstant.internalClass */
-        $provider = $this->get(ListenerProvider::class);
-        /** @phpstan-ignore method.internal */
-        $provider->addListener($event, 'test.listener.' . md5($event));
     }
 
     /**
