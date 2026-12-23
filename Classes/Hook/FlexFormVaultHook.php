@@ -1025,6 +1025,7 @@ final class FlexFormVaultHook
                 $table,
                 $flexFieldName,
                 $newUid,
+                $dataHandler,
             );
             foreach ($positions as $positionToClear) {
                 $this->setValueAtPath($copyArray, $positionToClear['path'], '');
@@ -1078,13 +1079,11 @@ final class FlexFormVaultHook
         string $table,
         string $flexFieldName,
         int $newUid,
+        DataHandler $dataHandler,
     ): void {
         foreach ($clonedIdentifiers as $clonedIdentifier) {
             try {
-                $this->vaultService->delete(
-                    $clonedIdentifier,
-                    'Record copy rolled back',
-                );
+                $this->failureReporter->runChange(fn () => $this->vaultService->delete($clonedIdentifier, 'Record copy rolled back'), $dataHandler, $table, $newUid, $flexFieldName);
             } catch (Throwable $compensationError) {
                 // Clearing has not completed yet. Its outcome determines
                 // whether a surviving clone is unreferenced; report the

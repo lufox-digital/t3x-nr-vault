@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Command;
 
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Seeder\AuditChainSeeder;
 use Netresearch\NrVault\Seeder\DemoDataProvider;
@@ -81,7 +82,11 @@ final class VaultSeedDemoCommand extends Command
             // Soft delete (deleted=1); UNIQUE KEY (identifier, deleted) lets reseed
             // insert fresh deleted=0 rows. Dev-only: tombstone rows accumulate.
             foreach ($existing as $identifier) {
-                $this->vaultService->delete($identifier, 'demo reseed');
+                try {
+                    $this->vaultService->delete($identifier, 'demo reseed');
+                } catch (MutationNotificationException $e) {
+                    $io->warning($e->getMessage());
+                }
             }
 
             $io->writeln(sprintf('Removed %d existing demo secrets.', count($existing)));
@@ -252,7 +257,12 @@ final class VaultSeedDemoCommand extends Command
                 $options['owner'] = $owners[$index % count($owners)];
             }
 
-            $this->vaultService->store($spec->identifier, $spec->value, $options);
+            try {
+                $this->vaultService->store($spec->identifier, $spec->value, $options);
+            } catch (MutationNotificationException) {
+                // Stored; the vault service logged the listener's exception.
+            }
+
             $this->backdateSecret($spec, $now);
 
             foreach ($this->eventsFor($spec, $now) as $event) {

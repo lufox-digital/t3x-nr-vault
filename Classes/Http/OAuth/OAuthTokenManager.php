@@ -18,6 +18,7 @@ use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Audit\HttpCallContext;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\OAuthException;
 use Netresearch\NrVault\Exception\RequestCancelledException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -870,6 +871,9 @@ final class OAuthTokenManager
                     'source' => 'oauth_refresh',
                 ]);
             }
+        } catch (MutationNotificationException) {
+            // The token is stored; the vault service logged the listener's
+            // exception.
         } catch (Throwable $storeException) {
             $this->handleRefreshTokenStorageFailure($config, $storeException);
         }

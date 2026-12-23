@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Command;
 
 use Netresearch\NrVault\Domain\Dto\OrphanReference;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Service\OrphanReferenceCheckerInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -254,14 +255,19 @@ final class VaultCleanupOrphansCommand extends Command
     private function deleteOrphans(SymfonyStyle $io, array $orphans): int
     {
         $io->section('Deleting orphaned secrets...');
-        $deleted = 0;
-        $failed  = 0;
-        $errors  = [];
+        $deleted    = 0;
+        $failed     = 0;
+        $unnotified = 0;
+        $errors     = [];
 
         foreach ($orphans as $orphan) {
             try {
                 $this->vaultService->delete($orphan['identifier'], 'Orphan cleanup');
                 ++$deleted;
+            } catch (MutationNotificationException) {
+                // The secret is deleted; only a listener of the event failed.
+                ++$deleted;
+                ++$unnotified;
             } catch (VaultException $e) {
                 ++$failed;
                 $errors[] = sprintf('%s: %s', $orphan['identifier'], $e->getMessage());
@@ -280,6 +286,10 @@ final class VaultCleanupOrphansCommand extends Command
             foreach (array_slice($errors, 0, 10) as $error) {
                 $io->text('<error>✗</error> ' . $error);
             }
+        }
+
+        if ($unnotified > 0) {
+            $io->warning(sprintf('The secrets are deleted. For %d of them a listener failed after the delete; the log names the exception.', $unnotified));
         }
 
         if ($failed > 0) {
