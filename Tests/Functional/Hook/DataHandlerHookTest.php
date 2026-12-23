@@ -16,6 +16,7 @@ use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\ReplacedSecretCleanup;
@@ -580,6 +581,7 @@ final class DataHandlerHookTest extends AbstractVaultFunctionalTestCase
             $this->get(RecordDeleteCleanup::class),
             $this->get(WorkspaceSecretDrafts::class),
             $this->get(ReplacedSecretCleanup::class),
+            $this->get(PreparedVersionRows::class),
         );
 
         // Pre-seed the field cache via reflection (setAccessible is a no-op since PHP 8.1)

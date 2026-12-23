@@ -14,6 +14,7 @@ use InvalidArgumentException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
@@ -125,6 +126,7 @@ final class FlexFormVaultHookTest extends TestCase
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
             $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
+            new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class)),
         );
     }
 

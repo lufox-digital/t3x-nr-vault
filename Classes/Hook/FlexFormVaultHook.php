@@ -120,10 +120,11 @@ final class FlexFormVaultHook
     private WeakMap $discardedFlexSecrets;
 
     /**
-     * The versions whose FlexForm XML a publish set to the live identifiers:
-     * the XML they held, and the identifiers it displaced.
+     * The versions whose FlexForm XML a publish set to the live identifiers,
+     * and the identifiers it displaced. {@see PreparedVersionRows} holds the
+     * XML they held.
      *
-     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{xml: string, displaced: list<string>, live: int}>>>> table => version uid => column
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{displaced: list<string>, live: int}>>>> table => version uid => column
      */
     private WeakMap $keptLiveFlexSecrets;
 
@@ -146,6 +147,7 @@ final class FlexFormVaultHook
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
+        private readonly PreparedVersionRows $preparedVersionRows,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
@@ -452,8 +454,9 @@ final class FlexFormVaultHook
      * nested in itself, so what it still holds from a command that threw before
      * processCmdmap_postProcess() is left over, and is dropped here. Core has no
      * try/finally for that, and processCmdmap_afterFinish() is not called after
-     * a throw. The version XML a publish had rewritten before it threw is not
-     * restored; see the known limit of the changelog.
+     * a throw. The version XML a publish had rewritten before it threw is put
+     * back by {@see PreparedVersionRows}, which {@see DataHandlerHook} calls for
+     * both hooks.
      */
     public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
@@ -1921,11 +1924,11 @@ final class FlexFormVaultHook
 
         $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
         if ($newXml !== $versionXml) {
-            $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
+            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $newXml);
         }
 
         $this->keptLiveFlexSecrets[$dataHandler] ??= [];
-        $this->keptLiveFlexSecrets[$dataHandler][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
+        $this->keptLiveFlexSecrets[$dataHandler][$table][$versionUid][$column] = ['displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
     }
 
     /**
@@ -1946,10 +1949,12 @@ final class FlexFormVaultHook
                     try {
                         $connection = $this->connectionPool->getConnectionForTable($table);
                         if ($connection->count('uid', $table, ['uid' => $versionUid]) > 0) {
-                            $connection->update($table, [$column => $entry['xml']], ['uid' => $versionUid]);
+                            $this->preparedVersionRows->takeBack($table, $versionUid, $column);
 
                             continue;
                         }
+
+                        $this->preparedVersionRows->forget($table, $versionUid, $column);
                     } catch (Throwable $e) {
                         $this->reportFlexWorkspaceFailure($dataHandler, $e, $table, $versionUid, $column, '', 'flexform_publish_settle');
 

@@ -211,6 +211,7 @@ final class DataHandlerHook
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceSecretDrafts $workspaceDrafts,
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
+        private readonly PreparedVersionRows $preparedVersionRows,
     ) {
         $this->pendingSecrets       = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
@@ -581,6 +582,12 @@ final class DataHandlerHook
         }
 
         if ($command === 'version') {
+            // For both vault hooks: this one runs first.
+            $versionUid = is_array($value) ? ($value['swapWith'] ?? null) : null;
+            if (is_numeric($versionUid)) {
+                $this->preparedVersionRows->restoreVersion($table, (int) $versionUid);
+            }
+
             $this->keepLiveSecretsOnPublish($table, $id, $value, $dataHandler);
 
             return;
@@ -869,12 +876,14 @@ final class DataHandlerHook
      * They are dropped here, and the secrets they name are kept. A copy or
      * localize that threw also leaves its duplication context armed, which
      * would make the datamap pass discard a later scalar vault value; it is
-     * dropped too.
+     * dropped too. A version whose publish threw gets back what it held, here
+     * for both vault hooks.
      */
     public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $this->workspaceDiscardCleanup->reset($dataHandler);
         $this->recordDeleteCleanup->reset($dataHandler);
+        $this->preparedVersionRows->restoreLeftOver($dataHandler);
 
         unset(
             $this->discardedVersions[$dataHandler],
@@ -1521,10 +1530,9 @@ final class DataHandlerHook
         }
 
         try {
-            $connection = $this->connectionPool->getConnectionForTable($table);
-            $live       = $this->unrestrictedRow($table, $vaultFields, ['uid' => (int) $id]);
-            $version    = $this->unrestrictedRow($table, ['t3ver_oid', 't3ver_wsid', 't3ver_state', ...$vaultFields], ['uid' => (int) $versionUid]);
-            $versionOf  = is_array($version) ? ($version['t3ver_oid'] ?? 0) : 0;
+            $live      = $this->unrestrictedRow($table, $vaultFields, ['uid' => (int) $id]);
+            $version   = $this->unrestrictedRow($table, ['t3ver_oid', 't3ver_wsid', 't3ver_state', ...$vaultFields], ['uid' => (int) $versionUid]);
+            $versionOf = is_array($version) ? ($version['t3ver_oid'] ?? 0) : 0;
             if (!is_numeric($versionOf) || (int) $versionOf !== (int) $id) {
                 return;
             }
@@ -1572,7 +1580,7 @@ final class DataHandlerHook
 
                 $this->keptLiveSecrets[$dataHandler] ??= [];
                 $this->keptLiveSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $draftId;
-                $connection->update($table, [$fieldName => $liveId], ['uid' => (int) $versionUid]);
+                $this->preparedVersionRows->write($dataHandler, $table, (int) $versionUid, $workspace, $fieldName, $draftId, $liveId);
             }
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'publish_lookup', 'The vault fields of this record could not be compared with the live record before publishing; check that the live record kept its secrets.');
@@ -1833,10 +1841,12 @@ final class DataHandlerHook
         try {
             $connection = $this->connectionPool->getConnectionForTable($table);
             if ($connection->count('uid', $table, ['uid' => $versionUid]) > 0) {
-                $connection->update($table, [$fieldName => $identifier], ['uid' => $versionUid]);
+                $this->preparedVersionRows->takeBack($table, $versionUid, $fieldName);
 
                 return;
             }
+
+            $this->preparedVersionRows->forget($table, $versionUid, $fieldName);
         } catch (Throwable $e) {
             $this->workspaceDiscardCleanup->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: true);
 

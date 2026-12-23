@@ -12,18 +12,31 @@ namespace Netresearch\NrVault\Tests\Functional\Fixtures;
 use Closure;
 
 /**
- * Runs a callback once between the vault hooks' look at a submitted record and
- * the write of that record, so a test can make a later step fail.
+ * Runs a callback once inside a DataHandler run, so a test can make a later
+ * step fail: between the vault hooks' look at a submitted record and the write
+ * of that record, or between their preparation of a command and the command.
  */
 final class CallbackDataHandlerHook
 {
     /** @var (Closure(): void)|null */
     public static ?Closure $beforeWrite = null;
 
+    /** @var (Closure(): void)|null */
+    public static ?Closure $beforeCommand = null;
+
     public function processDatamap_postProcessFieldArray(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $callback          = self::$beforeWrite;
         self::$beforeWrite = null;
+        if ($callback instanceof Closure) {
+            $callback();
+        }
+    }
+
+    public function processCmdmap(): void
+    {
+        $callback            = self::$beforeCommand;
+        self::$beforeCommand = null;
         if ($callback instanceof Closure) {
             $callback();
         }
