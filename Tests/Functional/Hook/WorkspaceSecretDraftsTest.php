@@ -17,6 +17,7 @@ use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 
 /**
@@ -244,6 +245,36 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
 
         $drafts->forget(self::TABLE, $liveUid, self::WORKSPACE, self::FIELD, self::VERSION);
         self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'The row of the version goes');
+    }
+
+    /**
+     * Two requests clear the same field. The delete of one succeeds, the other
+     * one fails on the changed secret and undoes its clear: the record must not
+     * name the deleted draft.
+     */
+    #[Test]
+    #[DataProvider('draftsAtTheUndoOfAClear')]
+    public function aClearIsUndoneOnlyWhileItsDraftExists(bool $deletedByAnother): void
+    {
+        $drafts                       = $this->get(WorkspaceSecretDrafts::class);
+        [$liveUid, $liveId, $draftId] = $this->stagedChange();
+        $undo                         = $drafts->recordClear(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, 1);
+        if ($deletedByAnother) {
+            $this->get(VaultServiceInterface::class)->delete($draftId);
+        }
+
+        $undo();
+
+        self::assertSame($deletedByAnother ? '' : $draftId, $drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE));
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function draftsAtTheUndoOfAClear(): iterable
+    {
+        yield 'the draft is still there' => [false];
+        yield 'another request deleted it' => [true];
     }
 
     #[Test]

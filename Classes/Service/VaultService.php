@@ -1446,12 +1446,16 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 // The change is committed: the caller must be able to tell
                 // this from a change that failed. The message of a foreign
                 // listener is left out, it can hold anything.
-                $this->logger?->error('Vault change saved, but a listener of its event failed', [
-                    'event'          => $event::class,
-                    'exceptionClass' => $e::class,
-                    'code'           => $e->getCode(),
-                    'thrownIn'       => $e->getFile() . ':' . $e->getLine(),
-                ]);
+                try {
+                    $this->logger?->error('Vault change saved, but a listener of its event failed', [
+                        'event'          => $event::class,
+                        'exceptionClass' => $e::class,
+                        'code'           => $e->getCode(),
+                        'thrownIn'       => $e->getFile() . ':' . $e->getLine(),
+                    ]);
+                } catch (Throwable) {
+                    // The caller must learn that the change is saved, logged or not.
+                }
 
                 throw MutationNotificationException::forListenerFailure($e);
             }

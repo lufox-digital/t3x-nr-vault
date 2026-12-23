@@ -16,6 +16,7 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\LoggerInterface;
+use Psr\Log\LogLevel;
 use RuntimeException;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
@@ -27,8 +28,9 @@ final class PreparedVersionRowsTest extends TestCase
     private const TABLE = 'tx_test';
 
     /**
-     * One row that cannot be put back does not keep the others from it, and
-     * it is tried again. Neither identifier reaches the log.
+     * One row that cannot be put back does not keep the others from it, also
+     * when the failure cannot be logged, and it is tried again. Neither
+     * identifier reaches the log.
      */
     #[Test]
     public function aRowThatCannotBePutBackIsLoggedAndTriedAgain(): void
@@ -53,10 +55,11 @@ final class PreparedVersionRowsTest extends TestCase
         $pool = self::createStub(ConnectionPool::class);
         $pool->method('getConnectionForTable')->willReturn($connection);
         $logger = $this->createMock(LoggerInterface::class);
-        $logger->expects(self::once())->method('error')->with(
+        $logger->expects(self::once())->method('log')->with(
+            LogLevel::ERROR,
             self::stringContains('could not be put back'),
             ['table' => self::TABLE, 'uid' => 8, 'column' => 'api_key', 'exceptionClass' => RuntimeException::class],
-        );
+        )->willThrowException(new RuntimeException('disk full', 1798052521));
         $subject     = new PreparedVersionRows($pool, $logger, self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);
         $subject->write($dataHandler, self::TABLE, 8, 7, 1, 'api_key', 'held-1', ['held-1'], 'written');

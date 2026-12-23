@@ -131,7 +131,9 @@ final readonly class WorkspaceSecretDrafts
     /**
      * Record that the workspace cleared the field, before the draft it held is
      * deleted. Returns what puts the earlier record back when that delete
-     * fails: it changes the row only while it still holds this clear.
+     * fails: it changes the row only while it still holds a clear of this
+     * version, and names the earlier draft only while that exists. Another
+     * request that clears the field too may have deleted it.
      *
      * @return Closure(): void
      */
@@ -146,6 +148,10 @@ final readonly class WorkspaceSecretDrafts
             if ($earlier === null) {
                 $connection->delete(self::TABLE, $clear);
 
+                return;
+            }
+
+            if ($earlier['identifier'] !== '' && !$this->secretRepository->findByIdentifierIncludingDisabled($earlier['identifier']) instanceof Secret) {
                 return;
             }
 
