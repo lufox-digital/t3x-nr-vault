@@ -15,6 +15,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Result;
+use LogicException;
 use Netresearch\NrVault\Audit\VaultMutationTransaction;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
@@ -197,6 +198,46 @@ final class VaultMutationTransactionTest extends TestCase
                 );
             },
         );
+    }
+
+    /**
+     * Every action after the commit runs. The first exception is thrown, a
+     * later one is logged.
+     */
+    #[Test]
+    public function anActionThatThrowsAfterTheCommitDoesNotStopTheLaterOnes(): void
+    {
+        $active     = false;
+        $connection = $this->sqliteConnection($active);
+        $connection->expects(self::once())->method('commit');
+        $connection->expects(self::never())->method('rollBack');
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::once())->method('error')->with('A further action after a committed vault change failed.', ['exception' => LogicException::class]);
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+        $subject  = new VaultMutationTransaction($pool, $logger);
+        $first    = new RuntimeException('first', 1798052495);
+        $ran      = [];
+        $failure  = null;
+        $mutation = static function () use ($subject, $first, &$ran): void {
+            foreach (['a' => $first, 'b' => new LogicException('second', 1798052496), 'c' => null] as $name => $throws) {
+                $subject->afterCommit(static function () use ($name, $throws, &$ran): void {
+                    $ran[] = $name;
+                    if ($throws !== null) {
+                        throw $throws;
+                    }
+                });
+            }
+        };
+
+        try {
+            $subject->run($mutation);
+        } catch (RuntimeException $e) {
+            $failure = $e;
+        }
+
+        self::assertSame($first, $failure);
+        self::assertSame(['a', 'b', 'c'], $ran);
     }
 
     #[Test]

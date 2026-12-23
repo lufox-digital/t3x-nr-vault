@@ -28,7 +28,9 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\CallbackDataHandlerHook;
 use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
+use Netresearch\NrVault\Tests\Functional\Fixtures\TransactionProbe\TransactionProbeSink;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
@@ -68,6 +70,7 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     protected array $testExtensionsToLoad = [
         'netresearch/nr-vault',
         __DIR__ . '/../Fixtures/Extensions/nr_vault_test',
+        __DIR__ . '/../Fixtures/Extensions/vault_transaction_probe_sink',
     ];
 
     /** @var list<string> */
@@ -101,6 +104,8 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
     protected function tearDown(): void
     {
         CallbackDataHandlerHook::$beforeWrite = null;
+        TransactionProbeSink::$observations   = [];
+        TransactionProbeSink::$fails          = false;
 
         try {
             self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid(), 'The audit chain must verify after the scenario');
@@ -187,6 +192,48 @@ final class WorkspaceDraftFailureTest extends AbstractVaultFunctionalTestCase
         $connection = $this->getConnectionPool()->getConnectionForTable(self::AUDIT_TABLE);
         self::assertSame(1, $connection->count('*', self::AUDIT_TABLE, ['secret_identifier' => $ownId, 'action' => 'rotate']));
         self::assertSame(1, $connection->count('*', self::AUDIT_TABLE, ['secret_identifier' => $ownId, 'action' => 'metadata_update']));
+    }
+
+    /**
+     * The audit sinks hear of both entries, after the commit, whatever a
+     * listener or a sink does in between.
+     */
+    #[Test]
+    #[DataProvider('failuresAfterTheCommit')]
+    public function theAuditSinksHearOfTheAccessChangeOfAReusedDraft(bool $listenerFails, bool $sinkFails, int $warnings): void
+    {
+        [$liveUid, $versionUid] = $this->createSharingVersion('live-value');
+        $ownId                  = $this->giveOwnSecret($liveUid, $versionUid, 'own-value');
+        if ($listenerFails) {
+            $this->failOn(SecretRotatedEvent::class);
+        }
+
+        TransactionProbeSink::$observations = [];
+        TransactionProbeSink::$fails        = $sinkFails;
+
+        $this->actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changed('new-value', $ownId, 'own-value')]);
+
+        $changes = array_values(array_filter(
+            TransactionProbeSink::$observations,
+            static fn (array $observation): bool => in_array($observation['action'], ['rotate', 'metadata_update'], true),
+        ));
+        self::assertSame([
+            ['action' => 'rotate', 'transactionActive' => false],
+            ['action' => 'metadata_update', 'transactionActive' => false],
+        ], $changes);
+        self::assertSame('new-value', $this->vaultService->retrieve($ownId));
+        self::assertSame($ownId, $this->recordedFor($liveUid));
+        self::assertSame($warnings, $this->logEntriesLike('%was saved, but%under reference%'));
+    }
+
+    /**
+     * @return iterable<string, array{bool, bool, int}>
+     */
+    public static function failuresAfterTheCommit(): iterable
+    {
+        yield 'a listener throws' => [true, false, 1];
+        yield 'the sink throws' => [false, true, 0];
+        yield 'both throw' => [true, true, 1];
     }
 
     /**
