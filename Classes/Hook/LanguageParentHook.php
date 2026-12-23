@@ -140,6 +140,14 @@ final class LanguageParentHook
     }
 
     /**
+     * Whether a user may edit a record that another one shares its secret with.
+     */
+    public function mayEditRecord(string $table, int $uid, BackendUserAuthentication $backendUser): bool
+    {
+        return $backendUser->isAdmin() || $this->mayEdit($table, $this->rowOf($table, $uid), null, $backendUser);
+    }
+
+    /**
      * Core's own copy instance runs inside another DataHandler and changes no
      * texts. Nothing a user submits sets either, and a user's data map runs
      * before the commands of the same request.

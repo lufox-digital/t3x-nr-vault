@@ -213,6 +213,7 @@ final class DataHandlerHook
         private readonly WorkspaceSecretDrafts $workspaceDrafts,
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
         private readonly PreparedVersionRows $preparedVersionRows,
+        private readonly LanguageParentHook $languageParentHook,
     ) {
         $this->pendingSecrets       = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
@@ -335,6 +336,12 @@ final class DataHandlerHook
                 continue;
             }
 
+            // A synchronised field: core copies the stored value of the parent
+            // or the source, which is an identifier and not a typed value.
+            if ($this->isIdentifierOfFollowedRecord($fieldArray, $table, $fieldName, $id, $dataHandler)) {
+                continue;
+            }
+
             $pending = $this->pendingSecretExtractor->extract($fieldArray[$fieldName]);
 
             // Skip if empty and no existing value
@@ -348,6 +355,17 @@ final class DataHandlerHook
             if (!$this->isFieldWritable($table, $fieldName)) {
                 unset($fieldArray[$fieldName]);
                 $this->logDeniedWrite($table, $id, $fieldName, $dataHandler);
+                continue;
+            }
+
+            $pending = $this->ownValueInsteadOfShared($table, $fieldName, $id, $fieldArray[$fieldName], $pending, $dataHandler);
+            if (!$pending instanceof PendingSecret) {
+                if ($pending === '') {
+                    $fieldArray[$fieldName] = '';
+                } else {
+                    unset($fieldArray[$fieldName]);
+                }
+
                 continue;
             }
 
@@ -2292,6 +2310,132 @@ final class DataHandlerHook
         return is_string($versionValue)
             ? $versionValue
             : $this->translationSharedSecretResolver->readColumn($table, $parentUid, $fieldName);
+    }
+
+    /**
+     * Is the value the identifier that the parent or the source of the record
+     * stores? It is never stored as the value of a secret. The record takes it
+     * over, and shares the secret from now on, only when it holds it already or
+     * when the user may write the field and edit the other record. Otherwise the
+     * field keeps what it holds. What is submitted decides nothing here.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function isIdentifierOfFollowedRecord(array &$fieldArray, string $table, string $fieldName, string|int $id, ?DataHandler $dataHandler): bool
+    {
+        $value = $fieldArray[$fieldName] ?? null;
+        if (!is_string($value) || $value === '' || !$dataHandler instanceof DataHandler || !$this->vaultFieldResolver->isSynchronisedColumn($table, $fieldName)) {
+            return false;
+        }
+
+        $uid = RecordId::uidOf($id);
+
+        try {
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            $holders   = array_filter(
+                [...$this->parentAndSource($table, $id, $fieldArray), ...$this->parentAndSource($table, $id, [])],
+                fn (int $followed): bool => $this->storedValueOf($table, $fieldName, $followed, $workspace) === $value,
+            );
+            if ($holders === []) {
+                return false;
+            }
+
+            $stored = $uid > 0 ? $this->storedValueOf($table, $fieldName, $uid, $workspace) : '';
+            if ($stored === $value) {
+                return true;
+            }
+
+            foreach ($this->isFieldWritable($table, $fieldName) ? $holders : [] as $holder) {
+                /** @phpstan-ignore property.internal */
+                if ($this->languageParentHook->mayEditRecord($table, $holder, $dataHandler->BE_USER)) {
+                    if ($stored !== '') {
+                        $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $fieldName, $stored, false);
+                    }
+
+                    return true;
+                }
+            }
+
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, $uid, $uid === 0 ? 1 : 2, null, 1, 'Vault field "' . $fieldName . '" was left out: it would share the vault secret of the record it follows, and you may not edit that record or not write the field. The other changes are saved.');
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'synchronised_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
+        }
+
+        unset($fieldArray[$fieldName]);
+
+        return true;
+    }
+
+    /**
+     * A synchronised field that holds the secret of its parent or source gets a
+     * value of its own: a new secret for a typed value, and an empty field for a
+     * clear. The shared secret stays as it is. The change of the other record,
+     * which core hands on unchanged, reaches the shared secret.
+     *
+     * In a workspace the change is refused: publishing applies it to the secret
+     * of the live record, which is the shared one.
+     *
+     * @return PendingSecret|string|null '' to empty the field, null to leave it out
+     */
+    private function ownValueInsteadOfShared(string $table, string $fieldName, string|int $id, mixed $submitted, PendingSecret $pending, ?DataHandler $dataHandler): PendingSecret|string|null
+    {
+        $identifier = $pending->isNew ? $pending->replacedIdentifier : $pending->identifier;
+        if ($identifier === '' || !$dataHandler instanceof DataHandler || !$this->vaultFieldResolver->isSynchronisedColumn($table, $fieldName)) {
+            return $pending;
+        }
+
+        try {
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            /** @phpstan-ignore property.internal */
+            $records  = $dataHandler->datamap[$table] ?? null;
+            $isShared = false;
+            foreach ($this->parentAndSource($table, $id, []) as $followed) {
+                $record = is_array($records) ? $records[$followed] ?? null : null;
+                if (is_array($record) && ($record[$fieldName] ?? null) === $submitted) {
+                    return $pending;
+                }
+
+                $isShared = $isShared || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followed, 0), $this->storedValueOf($table, $fieldName, $followed, $workspace)], true);
+            }
+
+            if (!$isShared || !$this->isStoredIdentifier($table, $fieldName, $identifier, $id, $dataHandler)) {
+                return $pending;
+            }
+
+            if ($workspace <= 0) {
+                return $pending->value === '' ? '' : PendingSecret::createNew($pending->value, IdentifierValidator::generateUuid(), $identifier);
+            }
+
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, 'Vault field "' . $fieldName . '" was not saved: it shares the secret of the record it had followed. It can get a value of its own in the live workspace only.');
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, RecordId::uidOf($id), 'synchronised_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
+        }
+
+        return null;
+    }
+
+    /**
+     * The uids of the parent and the source of a record: of the submitted
+     * pointers where there are any, else of the stored ones.
+     *
+     * @param array<string, mixed> $fieldArray
+     *
+     * @return list<int>
+     */
+    private function parentAndSource(string $table, string|int $id, array $fieldArray): array
+    {
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
+        $tca  = $GLOBALS['TCA'] ?? [];
+        $uids = [];
+        foreach ([$tca[$table]['ctrl']['transOrigPointerField'] ?? '', $tca[$table]['ctrl']['translationSource'] ?? ''] as $pointer) {
+            if ($pointer !== '') {
+                $uids[] = RecordId::uidOfPointer($fieldArray[$pointer] ?? $this->translationSharedSecretResolver->readColumn($table, RecordId::uidOf($id), $pointer));
+            }
+        }
+
+        return array_values(array_filter($uids, static fn (int $uid): bool => $uid > 0));
     }
 
     /**
