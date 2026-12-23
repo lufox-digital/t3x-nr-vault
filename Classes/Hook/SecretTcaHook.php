@@ -24,6 +24,7 @@ use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use WeakMap;
 
 use function array_key_exists;
 use function in_array;
@@ -194,26 +195,31 @@ final class SecretTcaHook
     /**
      * Pending secrets to store after database operations.
      *
-     * @var array<string, mixed> Map of temporary ID => secret value
+     * Keyed by the DataHandler, as all state here: core calls no hook for a
+     * record it refuses to write, or when a run throws, so an entry can outlive
+     * its record. It must reach neither another DataHandler nor the next run of
+     * this one.
+     *
+     * @var WeakMap<DataHandler, array<string, mixed>> record id => secret value
      */
-    private array $pendingSecrets = [];
+    private WeakMap $pendingSecrets;
 
     /**
      * Commands fully handled in processCmdmap_preProcess(), keyed
      * "<command>:<uid>" — a `delete` performed through VaultService (ACL,
      * operation permission and compensated audit included) or refused by it,
      * and every command in REFUSED_COMMANDS. All of those must make core skip
-     * its own branch of the cmdmap switch in processCmdmap(). Entries are
-     * consumed (unset) when the cancel is applied so a DI-shared hook
-     * instance cannot leak a stale entry across DataHandler runs.
+     * its own branch of the cmdmap switch in processCmdmap(). An entry
+     * stays until the next command of its kind on the record starts, see
+     * forgetHandled().
      *
      * Keyed by command as well as uid because one cmdmap may legitimately
      * carry several commands for the same record; a uid-only key would let
      * the first of them cancel the second.
      *
-     * @var array<string, true>
+     * @var WeakMap<DataHandler|self, array<string, true>> DataHandler (this hook without one) => command and uid
      */
-    private array $handledCommands = [];
+    private WeakMap $handledCommands;
 
     /**
      * Original values of the real columns a datamap UPDATE submits, captured
@@ -222,9 +228,9 @@ final class SecretTcaHook
      * the mutation and its audit entry are all-or-nothing (SEC-3), mirroring
      * VaultService::compensateAuditFailure().
      *
-     * @var array<string, array<string, mixed>>
+     * @var WeakMap<DataHandler, array<string, array<string, mixed>>>
      */
-    private array $originalMetadata = [];
+    private WeakMap $originalMetadata;
 
     /**
      * Pre-change MM relation rows for every privileged MM column a datamap
@@ -238,9 +244,9 @@ final class SecretTcaHook
      * had no groups", which the rollback restores by deleting the rows the
      * failed change added.
      *
-     * @var array<string, array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>>>
+     * @var WeakMap<DataHandler, array<string, array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>>>>
      */
-    private array $originalMmRelations = [];
+    private WeakMap $originalMmRelations;
 
     /**
      * UIDs whose record creation was rolled back — because the creation audit
@@ -252,11 +258,12 @@ final class SecretTcaHook
      * them in dbAnalysisStoreExec() — after every afterDatabaseOperations()
      * hook has run. The row is therefore deleted BEFORE its MM rows are
      * written, and without this purge the reverted creation would leave
-     * orphaned relation rows pointing at a uid that no longer exists.
+     * orphaned relation rows pointing at a uid that no longer exists. A nested
+     * DataHandler ends its run before that, so it must not purge these.
      *
-     * @var array<int, true>
+     * @var WeakMap<DataHandler, array<int, true>>
      */
-    private array $revertedCreations = [];
+    private WeakMap $revertedCreations;
 
     /**
      * UIDs whose revision processDatamap_postProcessFieldArray() advanced
@@ -264,9 +271,9 @@ final class SecretTcaHook
      * field array: DataHandler can drop an unchanged column (an edit that only
      * swaps one group for another), and the hook then sees an empty array.
      *
-     * @var array<int, true>
+     * @var WeakMap<DataHandler, array<int, true>>
      */
-    private array $submittedBeforeWrite = [];
+    private WeakMap $submittedBeforeWrite;
 
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
@@ -281,7 +288,26 @@ final class SecretTcaHook
          */
         private readonly ?ConnectionPool $connectionPool = null,
         private readonly ?SiteSecretNamespaceValidator $siteNamespaceValidator = null,
-    ) {}
+    ) {
+        $this->pendingSecrets       = new WeakMap();
+        $this->handledCommands      = new WeakMap();
+        $this->originalMetadata     = new WeakMap();
+        $this->originalMmRelations  = new WeakMap();
+        $this->revertedCreations    = new WeakMap();
+        $this->submittedBeforeWrite = new WeakMap();
+    }
+
+    /**
+     * Called before a data map run: a run that threw never reached
+     * processDatamap_afterAllOperations(), and what it left must not reach the
+     * next run of the same DataHandler. The relations of the creations it
+     * reverted are not purged: core writes them only at the end of a run, so
+     * they exist only when another hook threw after that.
+     */
+    public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $this->forgetDatamapRun($dataHandler);
+    }
 
     /**
      * Called before database operations.
@@ -428,7 +454,8 @@ final class SecretTcaHook
         // The actual encryption happens in afterDatabaseOperations when we have the identifier
         if (isset($fieldArray['secret_input']) && $fieldArray['secret_input'] !== '') {
             // Store the secret temporarily keyed by record id
-            $this->pendingSecrets[(string) $id] = $fieldArray['secret_input'];
+            $this->pendingSecrets[$dataHandler] ??= [];
+            $this->pendingSecrets[$dataHandler][(string) $id] = $fieldArray['secret_input'];
         }
 
         // Always remove secret_input from fieldArray - it's not a real database column
@@ -446,17 +473,17 @@ final class SecretTcaHook
             if ($columns !== []) {
                 $original = $this->readRecord((int) $id, $columns);
                 if ($original !== null) {
-                    $this->originalMetadata[(string) $id] = array_intersect_key(
+                    $this->originalMetadata[$dataHandler] ??= [];
+                    $this->originalMetadata[$dataHandler][(string) $id] = array_intersect_key(
                         $original,
                         array_flip($columns),
                     );
                 }
 
                 // Assigned unconditionally, empty result included: a save that
-                // submits no ACL column must clear any snapshot a previous
-                // save left behind on a DI-shared instance, never inherit it
-                // and "restore" a state two edits old.
-                $this->originalMmRelations[(string) $id] = $this->snapshotMmRelations((int) $id, $columns);
+                // submits no ACL column records that no tier has a snapshot.
+                $this->originalMmRelations[$dataHandler] ??= [];
+                $this->originalMmRelations[$dataHandler][(string) $id] = $this->snapshotMmRelations((int) $id, $columns);
             }
         }
     }
@@ -493,7 +520,8 @@ final class SecretTcaHook
         // Recorded whatever the advance does: the advance after the write
         // depends on the datamap having been submitted, not on this one
         // having worked.
-        $this->submittedBeforeWrite[(int) $id] = true;
+        $this->submittedBeforeWrite[$dataHandler] ??= [];
+        $this->submittedBeforeWrite[$dataHandler][(int) $id] = true;
         $this->advanceRevisionOrLog((int) $id, $dataHandler);
     }
 
@@ -523,8 +551,10 @@ final class SecretTcaHook
 
         $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
 
-        $advancedBefore = isset($this->submittedBeforeWrite[$uid]);
-        unset($this->submittedBeforeWrite[$uid]);
+        $submittedBeforeWrite = $this->submittedBeforeWrite[$dataHandler] ?? [];
+        $advancedBefore       = isset($submittedBeforeWrite[$uid]);
+        unset($submittedBeforeWrite[$uid]);
+        $this->submittedBeforeWrite[$dataHandler] = $submittedBeforeWrite;
 
         if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
             $this->advanceRevisionOrLog($uid, $dataHandler);
@@ -546,14 +576,16 @@ final class SecretTcaHook
         $secretStored   = false;
 
         // Handle pending secret encryption
-        if (isset($this->pendingSecrets[$originalId])) {
-            $secretValue = $this->pendingSecrets[$originalId];
+        $pendingSecrets = $this->pendingSecrets[$dataHandler] ?? [];
+        if (isset($pendingSecrets[$originalId])) {
+            $secretValue = $pendingSecrets[$originalId];
             // Drop the property's copy; $secretValue keeps the only remaining
             // reference and is wiped with sodium_memzero() in the finally block
             // below, once it has been consumed. Wiping the property here would,
             // via copy-on-write, also zero $secretValue before it is stored —
             // so the cleartext is scrubbed (CWE-316) without corrupting it.
-            unset($this->pendingSecrets[$originalId]);
+            unset($pendingSecrets[$originalId]);
+            $this->pendingSecrets[$dataHandler] = $pendingSecrets;
 
             // Ensure secretValue is a string
             if (!is_string($secretValue)) {
@@ -606,9 +638,8 @@ final class SecretTcaHook
         // and metadata-only column changes. Both are all-or-nothing here as
         // well (SEC-3): if the audit write fails, the database change is
         // reverted so no mutation persists without a tamper-evident record.
-        $originalMetadata    = $this->originalMetadata[$originalId] ?? null;
-        $originalMmRelations = $this->originalMmRelations[$originalId] ?? [];
-        unset($this->originalMetadata[$originalId], $this->originalMmRelations[$originalId]);
+        $originalMetadata    = $this->originalMetadata[$dataHandler][$originalId] ?? null;
+        $originalMmRelations = $this->originalMmRelations[$dataHandler][$originalId] ?? [];
 
         if ($status === 'new') {
             $this->completeRecordCreation(
@@ -649,16 +680,13 @@ final class SecretTcaHook
      * is idempotent: deleting by uid_local removes whatever was written for
      * that uid, in whichever order the store was flushed.
      *
-     * Entries are consumed so a DI-shared hook instance cannot carry a stale
-     * uid into a later DataHandler run (same discipline as $pendingSecrets).
+     * Only what this DataHandler's run queued is purged, and nothing of the
+     * run stays for the next one.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        $revertedUids            = array_keys($this->revertedCreations);
-        $this->revertedCreations = [];
-
-        // An edit that was refused after the advance leaves no flag behind.
-        $this->submittedBeforeWrite = [];
+        $revertedUids = array_keys($this->revertedCreations[$dataHandler] ?? []);
+        $this->forgetDatamapRun($dataHandler);
 
         foreach ($revertedUids as $uid) {
             if ($this->purgeMmRelations($uid)) {
@@ -712,6 +740,8 @@ final class SecretTcaHook
             return;
         }
 
+        $this->forgetHandled($command . ':' . (is_numeric($id) ? (int) $id : 0), $dataHandler);
+
         if (array_key_exists($command, self::REFUSED_COMMANDS)) {
             $this->refuseCommand($command, $id, $dataHandler);
 
@@ -735,7 +765,7 @@ final class SecretTcaHook
         // exactly as on the programmatic path. Core's own deleteAction is
         // skipped in processCmdmap() in every outcome: on success the service
         // already soft-deleted the record, on refusal it must survive.
-        $this->handledCommands[$command . ':' . $uid] = true;
+        $this->markHandled($command . ':' . $uid, $dataHandler);
 
         try {
             $this->vaultService->delete($secret->getIdentifier(), 'Deleted via FormEngine');
@@ -771,10 +801,6 @@ final class SecretTcaHook
      * delete already soft-deleted the record, a refused delete must leave it
      * untouched, and a refused command must not be carried out at all.
      * (DataHandler runs this hook before the command switch.).
-     *
-     * The flag is consumed so a DI-shared hook instance cannot leak a stale
-     * entry into a later DataHandler run (same discipline as
-     * $pendingSecrets).
      */
     public function processCmdmap(// NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
         string $command,
@@ -791,10 +817,48 @@ final class SecretTcaHook
 
         $uid = is_numeric($id) ? (int) $id : 0;
         $key = $command . ':' . $uid;
-        if (($this->handledCommands[$key] ?? false) === true) {
-            unset($this->handledCommands[$key]);
+        if (isset($this->handledCommands[$dataHandler][$key]) || isset($this->handledCommands[$this][$key])) {
             $commandIsProcessed = true;
         }
+    }
+
+    private function forgetDatamapRun(DataHandler $dataHandler): void
+    {
+        unset(
+            $this->pendingSecrets[$dataHandler],
+            $this->originalMetadata[$dataHandler],
+            $this->originalMmRelations[$dataHandler],
+            $this->revertedCreations[$dataHandler],
+            $this->submittedBeforeWrite[$dataHandler],
+        );
+    }
+
+    private function markHandled(string $key, ?DataHandler $dataHandler): void
+    {
+        $run = $dataHandler ?? $this;
+        $this->handledCommands[$run] ??= [];
+        $this->handledCommands[$run][$key] = true;
+    }
+
+    /**
+     * Drop what an earlier command of this kind on the record left. This is the
+     * only place that drops an entry: another hook may run a command map, or the
+     * same command, on this DataHandler between a refusal and its cancellation,
+     * and the refused command must not reach core.
+     */
+    private function forgetHandled(string $key, ?DataHandler $dataHandler): void
+    {
+        foreach ([$dataHandler ?? $this, $this] as $run) {
+            $handled = $this->handledCommands[$run] ?? [];
+            unset($handled[$key]);
+            $this->handledCommands[$run] = $handled;
+        }
+    }
+
+    private function queueRelationPurge(int $uid, DataHandler $dataHandler): void
+    {
+        $this->revertedCreations[$dataHandler] ??= [];
+        $this->revertedCreations[$dataHandler][$uid] = true;
     }
 
     /**
@@ -821,7 +885,7 @@ final class SecretTcaHook
         // Flagged before anything can fail, and for uid 0 as well: the
         // cancellation is what makes the refusal real, so it must not depend
         // on the record read or the audit write below succeeding.
-        $this->handledCommands[$command . ':' . $uid] = true;
+        $this->markHandled($command . ':' . $uid, $dataHandler);
 
         $record     = $this->readRecord($uid, ['identifier'], true);
         $identifier = is_string($record['identifier'] ?? null) ? $record['identifier'] : '';
@@ -900,7 +964,7 @@ final class SecretTcaHook
     {
         $reverted = $this->revertRow($uid, null);
         if ($reverted) {
-            $this->revertedCreations[$uid] = true;
+            $this->queueRelationPurge($uid, $dataHandler);
         }
 
         /** @phpstan-ignore method.internal */
@@ -948,7 +1012,7 @@ final class SecretTcaHook
                 // the purge for after dbAnalysisStoreExec(). Only a genuinely
                 // removed row gets queued — if the revert failed the record
                 // still exists and its relations rightfully belong to it.
-                $this->revertedCreations[$uid] = true;
+                $this->queueRelationPurge($uid, $dataHandler);
             }
 
             /** @phpstan-ignore method.internal */

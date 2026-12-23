@@ -2289,9 +2289,8 @@ final class FlexFormVaultHook
 
             if ($captureAt !== null && $dataHandler instanceof DataHandler) {
                 $this->sharedBeforeWrite ??= new WeakMap();
-                $perRun = $this->sharedBeforeWrite[$dataHandler] ?? [];
-                $perRun[$table][$captureAt][$flexFieldName] ??= $array;
-                $this->sharedBeforeWrite[$dataHandler] = $perRun;
+                $this->sharedBeforeWrite[$dataHandler] ??= [];
+                $this->sharedBeforeWrite[$dataHandler][$table][$captureAt][$flexFieldName] ??= $array;
             }
 
             return $array;

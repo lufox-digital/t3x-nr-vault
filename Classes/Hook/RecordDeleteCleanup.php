@@ -101,13 +101,12 @@ final class RecordDeleteCleanup
         string $identifier,
         bool $embedded,
     ): void {
-        $candidates                 = $this->candidates[$dataHandler] ?? [];
-        $candidates[$table][$uid][] = [
+        $this->candidates[$dataHandler] ??= [];
+        $this->candidates[$dataHandler][$table][$uid][] = [
             'field'      => $fieldName,
             'identifier' => $identifier,
             'embedded'   => $embedded,
         ];
-        $this->candidates[$dataHandler] = $candidates;
     }
 
     /**

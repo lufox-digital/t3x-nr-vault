@@ -112,8 +112,8 @@ final class DataHandlerHook
      * processCmdmap_preProcess() and that must therefore be cancelled in
      * processCmdmap(): deleting the record while its secret survives would
      * orphan the secret AND hide the failed (possibly denied) vault delete
-     * behind an apparently successful record removal. Entries are consumed
-     * when the cancel is applied.
+     * behind an apparently successful record removal. An entry stays until the
+     * next delete of the record starts.
      *
      * @var WeakMap<DataHandler, array<string, array<int, true>>>
      */
@@ -186,10 +186,12 @@ final class DataHandlerHook
      * Versions whose discard core was asked for in this command. What the
      * workspace recorded for one is dropped in processCmdmap_postProcess(),
      * once the version row is gone: a discard core refuses keeps its record.
+     * A nested DataHandler ends its command before core removed the versions of
+     * the outer one, so it must leave those alone.
      *
-     * @var list<array{table: string, uid: int, live: int, workspace: int}>
+     * @var WeakMap<DataHandler, list<array{table: string, uid: int, live: int, workspace: int}>>
      */
-    private array $discardedVersions = [];
+    private WeakMap $discardedVersions;
 
     public function __construct(
         private readonly ConnectionPool $connectionPool,
@@ -216,6 +218,7 @@ final class DataHandlerHook
         $this->publishedVersions    = new WeakMap();
         $this->publishedDrafts      = new WeakMap();
         $this->publishedClears      = new WeakMap();
+        $this->discardedVersions    = new WeakMap();
     }
 
     /**
@@ -553,10 +556,9 @@ final class DataHandlerHook
             return;
         }
 
-        // What an earlier delete of the record left when another hook ended it
-        // with a throw before processCmdmap(). Not dropped at the start of a
-        // command map: another hook may start one on this DataHandler between
-        // a refusal and its cancellation, and core must not delete then.
+        // The only place that drops a refusal: another hook may run a command
+        // map, or the same delete, on this DataHandler between a refusal and
+        // its cancellation, and core must not delete then.
         $denied = $this->deniedDeletions[$dataHandler] ?? [];
         unset($denied[$table][(int) $id]);
         $this->deniedDeletions[$dataHandler] = $denied;
@@ -710,9 +712,11 @@ final class DataHandlerHook
 
         // What the workspace recorded for a discarded version goes with it,
         // once core has removed the version (see forgetDiscardedVersions()).
-        $version = $vaultFields === [] ? null : $this->workspaceDiscardCleanup->versionToDiscard($table, $uid, $record);
-        if ($version !== null) {
-            $this->discardedVersions[] = ['table' => $table, 'uid' => $version['uid'], 'live' => $version['live'], 'workspace' => $version['workspace']];
+        $version     = $vaultFields === [] ? null : $this->workspaceDiscardCleanup->versionToDiscard($table, $uid, $record);
+        $dataHandler = $this->workspaceDiscardCleanup->innermostCommandHandler();
+        if ($version !== null && $dataHandler instanceof DataHandler) {
+            $this->discardedVersions[$dataHandler] ??= [];
+            $this->discardedVersions[$dataHandler][] = ['table' => $table, 'uid' => $version['uid'], 'live' => $version['live'], 'workspace' => $version['workspace']];
         }
     }
 
@@ -735,12 +739,9 @@ final class DataHandlerHook
             return;
         }
 
-        $uid    = is_numeric($id) ? (int) $id : 0;
-        $denied = $this->deniedDeletions[$dataHandler] ?? [];
-        if (($denied[$table][$uid] ?? false) === true) {
-            unset($denied[$table][$uid]);
-            $this->deniedDeletions[$dataHandler] = $denied;
-            $commandIsProcessed                  = true;
+        $uid = is_numeric($id) ? (int) $id : 0;
+        if (isset($this->deniedDeletions[$dataHandler][$table][$uid])) {
+            $commandIsProcessed = true;
         }
     }
 
@@ -773,7 +774,7 @@ final class DataHandlerHook
     ): void {
         $this->workspaceDiscardCleanup->endCommand($dataHandler);
         $this->recordDeleteCleanup->endCommand($dataHandler);
-        $this->forgetDiscardedVersions();
+        $this->forgetDiscardedVersions($dataHandler);
         $this->logDiscardForgetFailures($dataHandler);
         $isDuplication = in_array($command, self::DUPLICATION_COMMANDS, true);
 
@@ -827,8 +828,8 @@ final class DataHandlerHook
     }
 
     /**
-     * Called when a DataHandler starts a command map. A DataHandler is never
-     * nested in itself, so an entry it still has on the stack, and its
+     * Called when a DataHandler starts a command map. Core never nests a
+     * DataHandler in itself, so an entry it still has on the stack, and its
      * candidates, are left over from a command that threw before
      * processCmdmap_postProcess(); core has no try/finally to report that.
      * They are dropped here, and the secrets they name are kept. A copy or
@@ -840,9 +841,9 @@ final class DataHandlerHook
     {
         $this->workspaceDiscardCleanup->reset($dataHandler);
         $this->recordDeleteCleanup->reset($dataHandler);
-        $this->discardedVersions = [];
 
         unset(
+            $this->discardedVersions[$dataHandler],
             $this->keptLiveSecrets[$dataHandler],
             $this->publishedDrafts[$dataHandler],
             $this->publishedClears[$dataHandler],
@@ -858,10 +859,10 @@ final class DataHandlerHook
      * logDiscardForgetFailures(); a record that stays is applied only to a
      * publish of the version it names.
      */
-    private function forgetDiscardedVersions(): void
+    private function forgetDiscardedVersions(DataHandler $dataHandler): void
     {
-        $versions                = $this->discardedVersions;
-        $this->discardedVersions = [];
+        $versions = $this->discardedVersions[$dataHandler] ?? [];
+        unset($this->discardedVersions[$dataHandler]);
         foreach ($versions as $version) {
             try {
                 if ($this->connectionPool->getConnectionForTable($version['table'])->count('uid', $version['table'], ['uid' => $version['uid']]) > 0) {
