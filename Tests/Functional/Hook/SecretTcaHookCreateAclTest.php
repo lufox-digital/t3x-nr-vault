@@ -277,6 +277,65 @@ final class SecretTcaHookCreateAclTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Core writes a relation that names a record of the same run after the
+     * record itself, behind every hook that could correct the owner.
+     *
+     * @param string|list<string> $submittedOwner
+     */
+    #[Test]
+    #[DataProvider('ownersWithAPlaceholder')]
+    public function anOwnerWithAPlaceholderIsNotWrittenLater(string|array $submittedOwner): void
+    {
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+
+        foreach (['' => 'without_a_value', 'a value' => 'with_a_value'] as $value => $identifier) {
+            $dataHandler = $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => $identifier, 'secret_input' => $value, 'owner_uid' => $submittedOwner]);
+
+            $record = $this->findRecord($identifier);
+            self::assertIsArray($record, $this->errorLogText($dataHandler));
+            self::assertSame(self::EDITOR_WITH_CREATE, (int) $record['owner_uid']);
+        }
+    }
+
+    /**
+     * An existing secret of somebody else: the owner is dropped before core
+     * sees it, in every form.
+     *
+     * @param string|list<string> $submittedOwner
+     */
+    #[Test]
+    #[DataProvider('ownersWithAPlaceholder')]
+    public function anExistingOwnerWithAPlaceholderIsNotWrittenLater(string|array $submittedOwner): void
+    {
+        $this->setUpBackendUser(1);
+        $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => 'of_the_admin', 'secret_input' => 'a value', 'owner_uid' => '1', 'write_groups' => '31', 'scope_pid' => '1']);
+        $uid = $this->findRecord('of_the_admin')['uid'] ?? 0;
+        self::assertIsNumeric($uid);
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::SECRET_TABLE => [(int) $uid => ['description' => 'Changed', 'owner_uid' => $submittedOwner, 'allowed_groups' => ['30', 'NEWx'], 'write_groups' => ['30', 'NEWx'], 'scope_pid' => ['0', 'NEWx']]]], []);
+        $dataHandler->process_datamap();
+
+        $row = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE)->select(['description', 'owner_uid', 'scope_pid'], self::SECRET_TABLE, ['uid' => (int) $uid])->fetchAssociative();
+        self::assertSame(['description' => 'Changed', 'owner_uid' => 1, 'scope_pid' => 1], $row, $this->errorLogText($dataHandler));
+        self::assertSame(0, $this->countRows(self::READ_MM_TABLE));
+        self::assertSame(1, $this->countRows(self::WRITE_MM_TABLE));
+    }
+
+    /**
+     * @return iterable<string, array{string|list<string>}>
+     */
+    public static function ownersWithAPlaceholder(): iterable
+    {
+        yield 'a list' => [['1', 'NEWx']];
+        yield 'a list with the name of the table' => [['be_users_1', 'NEWx']];
+        yield 'a string' => ['1,NEWx'];
+        yield 'a list that names this record' => [['1', 'NEW1']];
+        yield 'a string that names this record' => ['be_users_1,NEW1'];
+    }
+
+    /**
      * An administrator may create a secret for somebody else.
      */
     #[Test]

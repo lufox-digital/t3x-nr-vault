@@ -1785,9 +1785,9 @@ final class SecretTcaHook
      *
      * Policy (default-DENY for the ambiguous delegation case):
      *  - Admin / system maintainer: unrestricted (no coercion).
-     *  - NEW record by a non-admin: processDatamap_postProcessFieldArray() sets
-     *    owner_uid to the current backend user (the submitted value is not
-     *    trusted); the other privileged columns are left as submitted (a
+     *  - NEW record by a non-admin: owner_uid is set to the current backend user
+     *    here and in processDatamap_postProcessFieldArray() (the submitted value
+     *    is not trusted); the other privileged columns are left as submitted (a
      *    creator legitimately scopes the secret they own).
      *  - EXISTING record edited by the owner holding secret.manage_policy:
      *    unrestricted.
@@ -1823,8 +1823,14 @@ final class SecretTcaHook
         $isNew = str_starts_with((string) $id, 'NEW');
 
         if ($isNew) {
-            // The owner is set in processDatamap_postProcessFieldArray(): core
-            // still drops the exclude fields the user has no grant for.
+            // Who is no administrator owns what he creates. The submitted
+            // value must not reach core: it writes a relation that names a
+            // record of the same run ("NEW…") after the last hook that could
+            // correct it. processDatamap_postProcessFieldArray() sets the
+            // owner again, because core still drops the exclude fields the
+            // user has no grant for.
+            $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
+
             return true;
         }
 
