@@ -124,7 +124,7 @@ Tests/
   functional -d mariadb`; CI on Linux is unaffected.
 
 ## Security
-- **Never commit real secrets** — fixtures use clearly synthetic values. The `betterleaks` job in `.github/workflows/checks.yml` scans every PR against the root `.gitleaks.toml`, so a fixture that trips a rule fails CI. Automated scanning is a backstop, not a substitute: a synthetic value the config happens to allow is still your responsibility to review.
+- **Never commit real secrets** — fixtures use clearly synthetic values. The `betterleaks` job in `.github/workflows/checks.yml` scans every PR against the root `.gitleaks.toml`, so a fixture that trips a rule fails CI. Automated scanning is a backstop, not a substitute: a synthetic value the config happens to allow is still your responsibility to review. Before a push, scan the commits of the checked-out branch: `git fetch origin && gitleaks git --log-opts="origin/main..HEAD" --redact --verbose`. The CaptainHook `pre-push` hook scans every branch and tag that the push sends in the same way, but it skips the scan where `gitleaks` is not installed, and a linked git worktree can lack the hooks.
 - **Master keys in tests** are generated per-test (`sodium_crypto_secretbox_keygen()`), never hard-coded.
 - **Do not** test against production vault backends.
 - **Audit logs** in tests must still verify HMAC chain integrity when the code path produces entries.
