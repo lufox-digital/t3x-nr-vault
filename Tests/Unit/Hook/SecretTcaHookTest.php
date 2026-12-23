@@ -540,9 +540,8 @@ final class SecretTcaHookTest extends TestCase
             $dataHandler,
         );
 
+        // owner_uid must be forced to the current backend user (7), not 42.
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
-        $hook->processDatamap_postProcessFieldArray('new', 'tx_nrvault_secret', 'NEW123', $fieldArray, $dataHandler);
-        // owner_uid must be the current backend user (7), not 42.
         self::assertSame(7, $fieldArray['owner_uid']);
     }
 
@@ -886,6 +885,8 @@ final class SecretTcaHookTest extends TestCase
 
         self::assertIsArray($fieldArray);
         self::assertSame('allowed_identifier', $fieldArray['identifier']);
+        // ... and the creator owns what they created.
+        self::assertSame(7, $fieldArray['owner_uid']);
         self::assertSame([], $messages);
     }
 
