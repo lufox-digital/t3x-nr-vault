@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 use Netresearch\NrVault\Form\Element\VaultSecretElement;
 use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
+use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\LanguageParentHook;
@@ -54,6 +55,13 @@ defined('TYPO3') || exit;
         'nodeName' => 'vaultSecretInput',
         'priority' => 40,
         'class'    => VaultSecretInputElement::class,
+    ];
+
+    // The revision a form of tx_nrvault_secret was opened with
+    $GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['nodeRegistry'][1735400002] = [
+        'nodeName' => 'vaultSecretRevision',
+        'priority' => 40,
+        'class'    => VaultSecretRevision::class,
     ];
 
     // DataHandler hooks for TCA vaultSecret field operations

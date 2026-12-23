@@ -18,6 +18,9 @@ use Closure;
  */
 final class CallbackDataHandlerHook
 {
+    /** @var (Closure(): void)|null after the vault hooks accepted a submitted record, before core checks its values */
+    public static ?Closure $beforeCheck = null;
+
     /** @var (Closure(): void)|null */
     public static ?Closure $beforeWrite = null;
 
@@ -26,6 +29,15 @@ final class CallbackDataHandlerHook
 
     /** @var (Closure(): void)|null after the vault hooks saw the record core is about to delete */
     public static ?Closure $onDelete = null;
+
+    public function processDatamap_preProcessFieldArray(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $callback          = self::$beforeCheck;
+        self::$beforeCheck = null;
+        if ($callback instanceof Closure) {
+            $callback();
+        }
+    }
 
     public function processDatamap_postProcessFieldArray(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {

@@ -36,6 +36,7 @@ use Netresearch\NrVault\Event\SecretRotatedEvent;
 use Netresearch\NrVault\Event\SecretUpdatedEvent;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
@@ -181,16 +182,20 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         $this->assertDeletePermitted($identifier, $secret);
     }
 
+    /**
+     * @param int|null $expectedRevision rotate only a secret that has this revision
+     */
     public function rotate(
         string $identifier,
         #[SensitiveParameter]
         string $newSecret,
         string $reason = '',
+        ?int $expectedRevision = null,
     ): void {
         try {
             $this->mutate(
-                function () use ($identifier, $newSecret, $reason): void {
-                    $this->doRotate($identifier, $newSecret, $reason);
+                function () use ($identifier, $newSecret, $reason, $expectedRevision): void {
+                    $this->doRotate($identifier, $newSecret, $reason, $expectedRevision);
                 },
             );
         } finally {
@@ -1208,7 +1213,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         string $identifier,
         #[SensitiveParameter]
         string $newSecret,
-        string $reason = '',
+        string $reason,
+        ?int $expectedRevision,
     ): void {
         // Administrative lookup — a disabled secret must still be rotatable,
         // and a credential taken out of service is a likely rotation target.
@@ -1241,6 +1247,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         if ($newSecret === '') {
             throw ValidationException::emptySecret();
+        }
+
+        if ($expectedRevision !== null && $this->revisionOf($secret) !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
         }
 
         try {

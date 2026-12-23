@@ -19,6 +19,8 @@ use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Container\ContainerInterface;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use TYPO3\CMS\Backend\Form\AbstractNode;
+use TYPO3\CMS\Backend\Form\NodeFactory;
 use TYPO3\CMS\Core\Cache\Frontend\FrontendInterface;
 use TYPO3\CMS\Core\Imaging\Icon;
 use TYPO3\CMS\Core\Imaging\IconFactory;
@@ -76,6 +78,7 @@ final class VaultSecretInputElementTest extends TestCase
         );
 
         $subject = new VaultSecretInputElement($iconFactory);
+        $subject->injectNodeFactory($this->nodeFactory());
         $subject->setData([
             'parameterArray' => [
                 'itemFormElName' => 'data[tx_nrvault_secret][7][secret]',
@@ -165,6 +168,7 @@ final class VaultSecretInputElementTest extends TestCase
         );
 
         $subject = new VaultSecretInputElement($iconFactory);
+        $subject->injectNodeFactory($this->nodeFactory());
         $subject->setData([
             'parameterArray' => [
                 'itemFormElName' => 'data[tx_nrvault_secret][7][secret]',
@@ -177,5 +181,15 @@ final class VaultSecretInputElementTest extends TestCase
         self::assertIsString($html);
 
         return $html;
+    }
+
+    private function nodeFactory(): NodeFactory
+    {
+        $node = self::createStub(AbstractNode::class);
+        $node->method('render')->willReturn(['html' => '']);
+        $nodeFactory = self::createStub(NodeFactory::class);
+        $nodeFactory->method('create')->willReturn($node);
+
+        return $nodeFactory;
     }
 }

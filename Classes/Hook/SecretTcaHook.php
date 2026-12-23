@@ -15,9 +15,12 @@ use Netresearch\NrVault\Configuration\SiteSecretNamespaceValidator;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\MutationNotificationException;
+use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\RecordId;
@@ -274,6 +277,14 @@ final class SecretTcaHook
      */
     private WeakMap $submittedBeforeWrite;
 
+    /**
+     * The revision the row has after each save of a form, as long as only this
+     * hook advances it.
+     *
+     * @var WeakMap<DataHandler, array<int, int>>
+     */
+    private WeakMap $claimedRevisions;
+
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
         private readonly AuditLogServiceInterface $auditService,
@@ -295,6 +306,7 @@ final class SecretTcaHook
         $this->originalMmRelations  = new WeakMap();
         $this->revertedCreations    = new WeakMap();
         $this->submittedBeforeWrite = new WeakMap();
+        $this->claimedRevisions     = new WeakMap();
     }
 
     /**
@@ -413,6 +425,12 @@ final class SecretTcaHook
         // resolve through different reads, so this closes the case where they
         // disagree rather than trusting one of them for both.
         if (!$this->enforcePrivilegedColumnPolicy($fieldArray, $id, $dataHandler)) {
+            $fieldArray = null;
+
+            return;
+        }
+
+        if (!$this->claimRevision($fieldArray, $id, $dataHandler)) {
             $fieldArray = null;
 
             return;
@@ -562,6 +580,8 @@ final class SecretTcaHook
             $this->advanceRevisionOrLog($uid, $dataHandler);
         }
 
+        $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
+
         // Get the secret identifier for operations
         $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
         if ($record === null) {
@@ -617,8 +637,14 @@ final class SecretTcaHook
                         $this->vaultService->store($identifier, $secretValue);
                         $secretStored = true;
                     } else {
-                        // Existing record - rotate the secret
-                        $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit');
+                        // Existing record - rotate the secret, for a form only
+                        // while the row has the revision this save left it at
+                        if ($claimed !== null && $this->vaultService instanceof VaultService) {
+                            $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit', $claimed);
+                        } else {
+                            $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit');
+                        }
+
                         $secretStored = true;
                     }
                 } catch (MutationNotificationException $e) {
@@ -633,7 +659,9 @@ final class SecretTcaHook
                         2,
                         null,
                         1,
-                        'Failed to store secret: ' . $e->getMessage(),
+                        $claimed !== null && $e instanceof ConcurrentModificationException
+                            ? 'The vault secret was changed by another write during this save. The new value was not stored; the other changes were saved. Reload the form and check them.'
+                            : 'Failed to store secret: ' . $e->getMessage(),
                     );
                 } finally {
                     // Scrub the local plaintext copy (success or failure).
@@ -853,6 +881,7 @@ final class SecretTcaHook
             $this->originalMmRelations[$dataHandler],
             $this->revertedCreations[$dataHandler],
             $this->submittedBeforeWrite[$dataHandler],
+            $this->claimedRevisions[$dataHandler],
         );
     }
 
@@ -1224,6 +1253,48 @@ final class SecretTcaHook
     }
 
     /**
+     * A form submits the revision it was opened with. One UPDATE compares and
+     * advances it, before core writes anything: the group relations come first,
+     * inside checkValue(). When another write was faster, no row matches and
+     * the save is refused. A save without a revision is not compared.
+     *
+     * A save that is refused or fails after this leaves the higher revision
+     * behind. That is harmless: it only makes other writes that read the row
+     * before read it again.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function claimRevision(array &$fieldArray, string|int $id, DataHandler $dataHandler): bool
+    {
+        $opened = $fieldArray[VaultSecretRevision::FIELD] ?? null;
+        unset($fieldArray[VaultSecretRevision::FIELD]);
+        if ($opened === null || RecordId::isNew($id)) {
+            return true;
+        }
+
+        $uid = RecordId::uidOf($id);
+
+        try {
+            $revision = is_scalar($opened) ? (int) $opened : -1;
+            if (is_scalar($opened) && (string) $revision === (string) $opened && $this->advanceRevision($uid, $revision) === 1) {
+                $this->claimedRevisions[$dataHandler] ??= [];
+                $this->claimedRevisions[$dataHandler][$uid] = $revision + 1;
+
+                return true;
+            }
+
+            $message = 'The vault secret was changed since the form was opened. Nothing was saved. Reload the form and enter your change again.';
+        } catch (Throwable) {
+            $message = 'The vault could not check whether the secret was changed since the form was opened. Nothing was saved.';
+        }
+
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(self::TABLE, $uid, 2, null, 1, $message);
+
+        return false;
+    }
+
+    /**
      * The advance of a form edit must not stop the save before its audit
      * entry: the edit goes on without the advance, as without the revision
      * check. A store that read the row before the edit is then not refused.
@@ -1232,6 +1303,9 @@ final class SecretTcaHook
     {
         try {
             $this->advanceRevision($uid);
+            if (isset($this->claimedRevisions[$dataHandler][$uid])) {
+                ++$this->claimedRevisions[$dataHandler][$uid];
+            }
 
             return true;
         } catch (Throwable) {
@@ -1270,17 +1344,21 @@ final class SecretTcaHook
      * before this edit is then refused instead of overwriting the edit (#576).
      * Done before the value of the same save is rotated, so that rotation reads
      * the row as the edit left it.
+     *
+     * @param int|null $expected advance only a row that has this revision
+     *
+     * @return int the number of rows advanced
      */
-    private function advanceRevision(int $uid): void
+    private function advanceRevision(int $uid, ?int $expected = null): int
     {
         if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
-            return;
+            return 0;
         }
 
-        $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
-            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
-            [$uid],
-            [Connection::PARAM_INT],
+        return (int) $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
+            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?' . ($expected === null ? '' : ' AND revision = ?'),
+            $expected === null ? [$uid] : [$uid, $expected],
+            $expected === null ? [Connection::PARAM_INT] : [Connection::PARAM_INT, Connection::PARAM_INT],
         );
     }
 

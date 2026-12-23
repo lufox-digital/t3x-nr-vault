@@ -1,0 +1,1 @@
+- The backend form of a secret no longer overwrites a change that somebody else made while the form was open. Such a save is refused as a whole, and the editor is told to reload the form. A value typed into the form is not stored either when another write changes the secret during the save. `DataHandler` calls without `opened_revision` behave as before (#670).
