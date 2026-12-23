@@ -69,8 +69,11 @@ defined('TYPO3') || exit;
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = FlexFormVaultHook::class;
 
-    // A new language parent must not bring a secret the user has no right to
+    // A new language parent needs the right to edit it where it shares vault fields
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = LanguageParentHook::class;
+
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = LanguageParentHook::class;
 
     // Hook for tx_nrvault_secret TCA operations (identifier immutability, audit logging)

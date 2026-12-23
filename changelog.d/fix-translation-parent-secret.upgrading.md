@@ -1,0 +1,1 @@
+- Code that sets the language parent of a record with vault fields through the DataHandler, as a user without administrator rights: that user needs the right to edit the parent record. Otherwise the pointer is left out and the DataHandler logs an error. Use the `localize` command to translate a record that the user may only see (#674).
