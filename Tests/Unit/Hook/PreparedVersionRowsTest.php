@@ -59,8 +59,8 @@ final class PreparedVersionRowsTest extends TestCase
         );
         $subject     = new PreparedVersionRows($pool, $logger, self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);
-        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held-1', ['held-1'], 'written');
-        $subject->write($dataHandler, self::TABLE, 9, 1, 'api_key', 'held-2', ['held-2'], 'written');
+        $subject->write($dataHandler, self::TABLE, 8, 7, 1, 'api_key', 'held-1', ['held-1'], 'written');
+        $subject->write($dataHandler, self::TABLE, 9, 7, 1, 'api_key', 'held-2', ['held-2'], 'written');
 
         $subject->restoreLeftOver($dataHandler);
         self::assertSame([9], $putBack->getArrayCopy());
@@ -82,7 +82,7 @@ final class PreparedVersionRowsTest extends TestCase
         $pool->method('getConnectionForTable')->willReturn($connection);
         $subject     = new PreparedVersionRows($pool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);
-        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held', ['held'], 'written');
+        $subject->write($dataHandler, self::TABLE, 8, 7, 1, 'api_key', 'held', ['held'], 'written');
 
         $subject->forget(self::TABLE, 8, 'api_key');
         $subject->restoreLeftOver($dataHandler);

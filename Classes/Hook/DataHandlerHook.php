@@ -581,8 +581,13 @@ final class DataHandlerHook
             $this->duplicationCommands[$dataHandler] = ($this->duplicationCommands[$dataHandler] ?? 0) + 1;
         }
 
+        // For both vault hooks: this one runs first. The id is the live record
+        // of a publish, and either one of a discard or a delete.
+        if (is_numeric($id) && in_array($command, ['version', 'discard', 'delete'], true)) {
+            $this->preparedVersionRows->restoreVersion($table, (int) $id);
+        }
+
         if ($command === 'version') {
-            // For both vault hooks: this one runs first.
             $versionUid = is_array($value) ? ($value['swapWith'] ?? null) : null;
             if (is_numeric($versionUid)) {
                 $this->preparedVersionRows->restoreVersion($table, (int) $versionUid);
@@ -1580,7 +1585,7 @@ final class DataHandlerHook
 
                 $this->keptLiveSecrets[$dataHandler] ??= [];
                 $this->keptLiveSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $draftId;
-                $this->preparedVersionRows->write($dataHandler, $table, (int) $versionUid, $workspace, $fieldName, $draftId, [$draftId], $liveId);
+                $this->preparedVersionRows->write($dataHandler, $table, (int) $versionUid, (int) $id, $workspace, $fieldName, $draftId, [$draftId], $liveId);
             }
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'publish_lookup', 'The vault fields of this record could not be compared with the live record before publishing; check that the live record kept its secrets.');

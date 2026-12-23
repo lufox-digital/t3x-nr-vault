@@ -1926,7 +1926,7 @@ final class FlexFormVaultHook
 
         $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
         if ($newXml !== $versionXml) {
-            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $replaced, $newXml);
+            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $replaced, $newXml);
         }
 
         $this->keptLiveFlexSecrets[$dataHandler] ??= [];
