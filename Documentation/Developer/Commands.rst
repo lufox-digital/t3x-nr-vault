@@ -1824,9 +1824,10 @@ secrets.dead
 inventory.missing_secrets
    Every identifier the audit log records as created still has a row in
    ``tx_nrvault_secret``. Critical with the count otherwise. A delete is a soft
-   delete — the row stays with ``deleted = 1`` — and nothing removes a secret
-   row outright, so a create entry with nothing behind it is a lost row rather
-   than a deleted one, and the plaintext exists nowhere else. The comparison is
+   delete — the row stays with ``deleted = 1`` — and only a later deleted secret
+   with the same identifier replaces it, so a create entry with nothing behind
+   it is a lost row rather than a deleted one, and the plaintext exists nowhere
+   else. The comparison is
    zero against zero on a fresh installation, which is why an empty vault does
    not raise it. See :ref:`operations-backup-and-restore-verification` for what
    it does *not* catch.
