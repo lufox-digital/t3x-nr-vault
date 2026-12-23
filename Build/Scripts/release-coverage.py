@@ -124,7 +124,9 @@ def discover(root, suite="unit"):
     for directory in sorted(unit.iterdir()):
         if directory.is_symlink():
             continue
-        if directory.is_dir() and test_files(directory):
+        # split() refuses symlinked classes, so a directory of only those must reach it.
+        if directory.is_dir() and (test_files(directory) or directory.name in UNIT_PARTS
+                                   and any(directory.rglob("*Test.php"))):
             if not re.fullmatch(r"[A-Za-z0-9_-]+", directory.name) or directory.name == "__root":
                 raise ValueError("Invalid or reserved coverage shard name: " + directory.name)
             if directory.name in UNIT_PARTS:

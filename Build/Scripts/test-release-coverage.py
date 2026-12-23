@@ -117,6 +117,10 @@ class CoverageTest(unittest.TestCase):
         result = self.call("plan")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Symlinked test class", result.stderr)
+        (self.unit / "Hook/Nested/CaseTest.php").unlink()
+        result = self.call("plan")
+        self.assertEqual(result.returncode, 1, "A split directory of symlinks only must not be skipped")
+        self.assertIn("Symlinked test class", result.stderr)
 
     def test_split_audit_directory_keeps_per_test_isolation(self):
         self.shard("Audit")

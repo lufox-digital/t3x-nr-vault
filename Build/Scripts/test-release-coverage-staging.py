@@ -123,9 +123,11 @@ class CoverageStagingTest(unittest.TestCase):
                            r"        run: \|\n((?:          .*\n)+)")
         with tempfile.TemporaryDirectory() as name:
             git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
-            subprocess.run(["git", "init", "-q", name], check=True)
-            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], cwd=name, check=True)
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=name, check=True,
+            # In a Git hook, GIT_DIR and its siblings point to the calling repository.
+            clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            subprocess.run(["git", "init", "-q", name], check=True, env=clean)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], cwd=name, check=True, env=clean)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=name, check=True, env=clean,
                                   capture_output=True, text=True).stdout.strip()
             for job in ("coverage-unit", "coverage-functional", "coverage-merge"):
                 steps = guard.findall(jobs[job])
@@ -134,7 +136,7 @@ class CoverageStagingTest(unittest.TestCase):
                 for commit, expected in ((head, 0), ("0" * 40, 1), ("", 1)):
                     with self.subTest(job=job, commit=commit):
                         result = subprocess.run(["bash", "-e", "-c", steps[0]], cwd=name, check=False,
-                                                env=dict(os.environ, COMMIT=commit), capture_output=True)
+                                                env=dict(clean, COMMIT=commit), capture_output=True)
                         self.assertEqual(result.returncode, expected)
 
     def test_empty_or_unreadable_part_plan_never_counts_as_complete(self):
