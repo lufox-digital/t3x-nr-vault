@@ -228,7 +228,7 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     #[DataProvider('discardedVersions')]
     public function aDiscardAfterAFailedPublishLeavesNoDraftBehind(bool $translated, string $command): void
     {
-        if ($command !== 'flush' && (new Typo3Version())->getMajorVersion() < 14) {
+        if (!str_starts_with($command, 'flush') && (new Typo3Version())->getMajorVersion() < 14) {
             self::markTestSkipped('TYPO3 13.4 has no "discard" command; it discards with the version command');
         }
 
@@ -243,14 +243,14 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
             $versions   = [$versionUid, $this->versionOf($table, $translationUid)];
         } else {
             [$liveUid, $versionUid, , $draftId] = $this->createStagedDraft();
-            $versions                           = [$command === 'discard by the live uid' ? $liveUid : $versionUid];
+            $versions                           = [str_ends_with($command, 'by the live uid') ? $liveUid : $versionUid];
         }
 
         $failedDataHandler = $this->failPublish($table, $liveUid, $versionUid);
         $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
         foreach ($versions as $version) {
             $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-            $dataHandler->start([], [$table => [$version => $command === 'flush' ? ['version' => ['action' => 'flush']] : ['discard' => 1]]]);
+            $dataHandler->start([], [$table => [$version => str_starts_with($command, 'flush') ? ['version' => ['action' => 'flush']] : ['discard' => 1]]]);
             $dataHandler->process_cmdmap();
             self::assertSame(0, $this->getConnectionPool()->getConnectionForTable($table)->count('*', $table, ['uid' => $version, 't3ver_wsid' => self::WORKSPACE]), 'The version is gone');
         }
@@ -269,6 +269,7 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         yield 'with a translation' => [true, 'discard'];
         yield 'by the live uid' => [false, 'discard by the live uid'];
         yield 'by the version command' => [false, 'flush'];
+        yield 'by the live uid, by the version command' => [false, 'flush by the live uid'];
         yield 'with a translation, by the version command' => [true, 'flush'];
     }
 
