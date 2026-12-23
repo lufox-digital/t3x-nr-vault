@@ -114,14 +114,28 @@ class CoverageStagingTest(unittest.TestCase):
         self.assertEqual(self.check_parts(plan, dict(complete, **{"functional-2.cov": ""}))[0], 1)
         self.assertEqual(self.check_parts(plan, dict(complete, **{"unit-Extra.cov": "x"}))[0], 1)
 
-    def test_every_coverage_job_checks_out_the_planned_commit(self):
+    def test_every_coverage_job_refuses_a_commit_the_plan_did_not_split(self):
         text = WORKFLOW.read_text()
         jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
                                text[text.index("\njobs:\n") + 7:]))
-        for name in ("coverage-unit", "coverage-functional", "coverage-merge"):
-            with self.subTest(job=name):
-                self.assertIn("ref: ${{ needs.coverage-plan.outputs.commit }}", jobs[name])
-                self.assertNotIn("EVIDENCE_REF", jobs[name])
+        guard = re.compile(r"      - name: Check the planned commit\n        env:\n"
+                           r"          COMMIT: \${\{ needs\.coverage-plan\.outputs\.commit \}\}\n"
+                           r"        run: \|\n((?:          .*\n)+)")
+        with tempfile.TemporaryDirectory() as name:
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", name], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], cwd=name, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=name, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+            for job in ("coverage-unit", "coverage-functional", "coverage-merge"):
+                steps = guard.findall(jobs[job])
+                self.assertEqual(len(steps), 1, job)
+                self.assertLess(jobs[job].index("Check the planned commit"), jobs[job].index("composer install"))
+                for commit, expected in ((head, 0), ("0" * 40, 1), ("", 1)):
+                    with self.subTest(job=job, commit=commit):
+                        result = subprocess.run(["bash", "-e", "-c", steps[0]], cwd=name, check=False,
+                                                env=dict(os.environ, COMMIT=commit), capture_output=True)
+                        self.assertEqual(result.returncode, expected)
 
     def test_empty_or_unreadable_part_plan_never_counts_as_complete(self):
         for plan in ("[]", "", "null"):
