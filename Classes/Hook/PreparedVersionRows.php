@@ -26,7 +26,7 @@ use function in_array;
  *
  * Core calls no hook when a command throws. A row that was prepared for such a
  * publish is put back at the start of a later command map, before the same
- * version is published again, or when PHP ends. A process that is killed
+ * version is published again, discarded or deleted, or when PHP ends. A process that is killed
  * leaves the row as prepared.
  *
  * A row is put back only while it is still that version of that workspace and
@@ -36,7 +36,7 @@ use function in_array;
  */
 final class PreparedVersionRows implements PreparedValuesInterface
 {
-    /** @var array<string, array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}> */
+    /** @var array<string, array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, live: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}> */
     private array $rows = [];
 
     private bool $restoresAtShutdown = false;
@@ -53,7 +53,7 @@ final class PreparedVersionRows implements PreparedValuesInterface
      *
      * @param list<string> $replaced
      */
-    public function write(DataHandler $dataHandler, string $table, int $uid, int $workspace, string $column, string $held, array $replaced, string $written): void
+    public function write(DataHandler $dataHandler, string $table, int $uid, int $liveUid, int $workspace, string $column, string $held, array $replaced, string $written): void
     {
         $secrets = array_values(array_filter($replaced, $this->isStored(...)));
         $this->restoreAtShutdown();
@@ -63,6 +63,7 @@ final class PreparedVersionRows implements PreparedValuesInterface
             'dataHandler' => WeakReference::create($dataHandler),
             'table'       => $table,
             'uid'         => $uid,
+            'live'        => $liveUid,
             'workspace'   => $workspace,
             'column'      => $column,
             'held'        => $held,
@@ -139,11 +140,12 @@ final class PreparedVersionRows implements PreparedValuesInterface
     }
 
     /**
-     * This version is about to be published: an earlier publish of it is over.
+     * A command that publishes, discards or deletes this version, or a version
+     * of this live record, is about to run: an earlier publish of it is over.
      */
     public function restoreVersion(string $table, int $uid): void
     {
-        $this->restore(static fn (array $row): bool => $row['table'] === $table && $row['uid'] === $uid);
+        $this->restore(static fn (array $row): bool => $row['table'] === $table && in_array($uid, [$row['uid'], $row['live']], true));
     }
 
     /**
@@ -165,7 +167,7 @@ final class PreparedVersionRows implements PreparedValuesInterface
     }
 
     /**
-     * @param callable(array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}): bool $isLeftOver
+     * @param callable(array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, live: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}): bool $isLeftOver
      */
     private function restore(callable $isLeftOver): void
     {

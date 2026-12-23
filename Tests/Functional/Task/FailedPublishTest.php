@@ -220,6 +220,54 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * The version is discarded while its failed publish is still noted. The
+     * draft goes with the last version that holds it.
+     */
+    #[Test]
+    #[DataProvider('discardedVersions')]
+    public function aDiscardAfterAFailedPublishLeavesNoDraftBehind(bool $translated, string $command): void
+    {
+        $table = $translated ? self::TRANSLATED_TABLE : self::TABLE;
+        if ($translated) {
+            [$liveUid, $translationUid, $liveId] = $this->createTranslatedRecord();
+            $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+            $this->actionService->modifyRecord($table, $translationUid, ['title' => 'Translation of the version']);
+            $this->actionService->modifyRecord($table, $liveUid, ['api_token' => $this->changed($liveId)]);
+            $versionUid = $this->versionOf($table, $liveUid);
+            $draftId    = $this->columnOf($table, $versionUid, 'api_token');
+            $versions   = [$versionUid, $this->versionOf($table, $translationUid)];
+        } else {
+            [$liveUid, $versionUid, , $draftId] = $this->createStagedDraft();
+            $versions                           = [$command === 'discard by the live uid' ? $liveUid : $versionUid];
+        }
+
+        $failedDataHandler = $this->failPublish($table, $liveUid, $versionUid);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        foreach ($versions as $version) {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start([], [$table => [$version => $command === 'flush' ? ['version' => ['action' => 'flush']] : ['discard' => 1]]]);
+            $dataHandler->process_cmdmap();
+            self::assertSame(0, $this->getConnectionPool()->getConnectionForTable($table)->count('*', $table, ['uid' => $version, 't3ver_wsid' => self::WORKSPACE]), 'The version is gone');
+        }
+
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        self::assertNotSame([], $failedDataHandler->cmdmap, 'The failed DataHandler is still referenced');
+        self::assertFalse($this->vaultService->exists($draftId), 'No secret is left that no row holds');
+    }
+
+    /**
+     * @return iterable<string, array{bool, string}>
+     */
+    public static function discardedVersions(): iterable
+    {
+        yield 'without a translation' => [false, 'discard'];
+        yield 'with a translation' => [true, 'discard'];
+        yield 'by the live uid' => [false, 'discard by the live uid'];
+        yield 'by the version command' => [false, 'flush'];
+        yield 'with a translation, by the version command' => [true, 'flush'];
+    }
+
+    /**
      * Another process deleted the draft meanwhile. The version keeps naming the
      * live secret: a field that names a deleted secret refuses a new value.
      */

@@ -46,7 +46,7 @@ $rows        = new PreparedVersionRows($pool, new NullLogger(), new SecretReposi
 $dataHandler = (new ReflectionClass(DataHandler::class))->newInstanceWithoutConstructor();
 
 [$table, $versionUid, $workspace, $column, $held, $live] = $settings['row'];
-$rows->write($dataHandler, $table, $versionUid, $workspace, $column, $held, [$held], $live);
+$rows->write($dataHandler, $table, $versionUid, 0, $workspace, $column, $held, [$held], $live);
 $prepared = $pool->getConnectionForTable($table)->select([$column], $table, ['uid' => $versionUid])->fetchOne();
 echo 'prepared ' . (is_string($prepared) ? $prepared : '') . "\n";
 
