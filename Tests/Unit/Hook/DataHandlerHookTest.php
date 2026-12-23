@@ -33,6 +33,7 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Tests\Unit\Traits\DeletedRecordCleanupTrait;
+use Netresearch\NrVault\Tests\Unit\Traits\ReusedObjectIdTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
@@ -75,6 +76,7 @@ use function str_contains;
 final class DataHandlerHookTest extends TestCase
 {
     use DeletedRecordCleanupTrait;
+    use ReusedObjectIdTrait;
 
     private const CREATOR_COLUMN = 'nr_vault_creator_uid';
 
@@ -97,6 +99,8 @@ final class DataHandlerHookTest extends TestCase
     private const TEST_TITLE = 'Test Title';
 
     private const STORAGE_FAILED = 'Storage failed';
+
+    private const DELETE_DENIED = 'Delete permission denied';
 
     protected bool $resetSingletonInstances = true;
 
@@ -1560,6 +1564,235 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * The duplication context of a copy that threw ends with its DataHandler:
+     * another DataHandler that writes a new record stores the submitted value.
+     */
+    #[Test]
+    public function aCopyThatThrewLeavesNoDuplicationContextOnceItsDataHandlerIsGone(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->dataHandler->dontProcessTransformations = true;
+
+        $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->processCmdmap_preProcess('copy', 'tx_test', 42, null, $freed, false);
+        }, $this->backendUserIn(0));
+
+        $fieldArray = ['api_key' => 'a-submitted-secret'];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 'NEW1', $this->dataHandler);
+
+        self::assertIsString($fieldArray['api_key']);
+        self::assertMatchesRegularExpression(self::UUID_PATTERN, $fieldArray['api_key'], 'The value becomes a new secret, not a discarded duplicate');
+    }
+
+    /**
+     * What a publish that threw prepared (a kept live secret with its recorded
+     * draft, or a recorded clear) is settled by no later DataHandler with the
+     * same object id: it would apply the draft to the live secret, or delete
+     * the live secret.
+     *
+     * @param array<string, mixed> $version
+     * @param array<string, mixed> $recorded
+     */
+    #[Test]
+    #[DataProvider('publishesThatThrew')]
+    public function aPublishThatThrewLeavesNothingForANewDataHandlerWithTheSameObjectId(array $version, array $recorded): void
+    {
+        $this->mockVersionedTable();
+        $connection = $this->mockRows(['api_key' => self::EXISTING_UUID], $version, $recorded);
+        $connection->expects(self::never())->method('count');
+        $connection->expects(self::never())->method('delete');
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->processCmdmap_preProcess('version', 'tx_test', 7, ['action' => 'publish', 'swapWith' => 8], $freed, false);
+        }, $this->backendUserIn(1));
+
+        $this->subject->processCmdmap_preProcess('move', 'tx_test', 3, 1, $reused, false);
+        $this->subject->processCmdmap_postProcess('move', 'tx_test', 3, 1, $reused, false);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, array<string, mixed>}>
+     */
+    public static function publishesThatThrew(): iterable
+    {
+        $recorded = ['version_uid' => 8, 'live_identifier' => self::EXISTING_UUID, 'live_version' => 1];
+
+        yield 'a recorded draft' => [
+            ['t3ver_oid' => 7, 't3ver_wsid' => 1, 'api_key' => self::SECOND_UUID],
+            ['draft_identifier' => self::SECOND_UUID] + $recorded,
+        ];
+        yield 'a recorded clear' => [
+            ['t3ver_oid' => 7, 't3ver_wsid' => 1, 'api_key' => ''],
+            ['draft_identifier' => ''] + $recorded,
+        ];
+    }
+
+    /**
+     * Only an identifier the default record submitted in the same run may
+     * reach its translation. A data map that threw must not vouch for one in
+     * the run of a later DataHandler with the same object id.
+     */
+    #[Test]
+    public function aTranslationIsNotVouchedForByADataMapThatThrew(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $GLOBALS['TCA']['tx_test']['ctrl']['transOrigPointerField'] = 'l10n_parent';
+        $result                                                     = $this->createMock(Result::class);
+        $result->method('fetchAssociative')->willReturnOnConsecutiveCalls(
+            ['api_key' => self::EXISTING_UUID],
+            ['api_key' => self::SECOND_UUID],
+            ['l10n_state' => '{"api_key":"parent"}'],
+        );
+        $result->method('fetchOne')->willReturn(5);
+        $this->stubRowQueryBuilder($result);
+        $clear = ['api_key' => ['value' => '', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed) use ($clear): void {
+            $this->subject->processDatamap_preProcessFieldArray($clear, 'tx_test', 5, $freed);
+        }, $this->backendUserIn(0));
+
+        $this->subject->processDatamap_preProcessFieldArray($clear, 'tx_test', 6, $reused);
+
+        self::assertArrayNotHasKey('api_key', $clear, 'The foreign identifier is refused');
+    }
+
+    /**
+     * Core calls no hook for a record it refuses to write, or when the run
+     * throws. The secret submitted for it must not be stored by the write of
+     * another DataHandler, nor by the next run of the same one.
+     *
+     * @param bool|null $runEnded what the same DataHandler does in between: end its run, or start the next one after a throw; null for another DataHandler
+     */
+    #[Test]
+    #[DataProvider('laterWritesOfARefusedRecord')]
+    public function aSecretOfAWriteCoreRefusedIsNotStoredByALaterWrite(?bool $runEnded): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->stubConnection();
+        $this->vaultService->expects(self::never())->method('rotate');
+        $later = $runEnded === null ? $this->createMock(DataHandler::class) : $this->dataHandler;
+
+        $refused = ['api_key' => ['value' => 'refused', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($refused, 'tx_test', 42, $this->dataHandler);
+        self::assertSame(['api_key' => self::EXISTING_UUID], $refused, 'The secret was queued');
+        if ($runEnded === true) {
+            $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+        } elseif ($runEnded === false) {
+            $this->subject->processDatamap_beforeStart($this->dataHandler);
+        }
+
+        $fieldArray = ['title' => self::TEST_TITLE];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $later);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $later);
+    }
+
+    /**
+     * @return iterable<string, array{bool|null}>
+     */
+    public static function laterWritesOfARefusedRecord(): iterable
+    {
+        yield 'another DataHandler' => [null];
+        yield 'the next run of the same DataHandler' => [true];
+        yield 'the next run of the same DataHandler after a throw' => [false];
+    }
+
+    /**
+     * A delete is cancelled for the DataHandler that was refused.
+     */
+    #[Test]
+    public function aRefusedDeleteCancelsNoDeleteOfAnotherDataHandler(): void
+    {
+        $this->refuseDelete(1);
+
+        self::assertFalse($this->isDeleteCancelled($this->createMock(DataHandler::class)));
+    }
+
+    /**
+     * Another hook ended the refused delete with a throw before its
+     * cancellation. The next delete of the record is judged on its own.
+     */
+    #[Test]
+    public function aRefusedDeleteThatThrewCancelsNoLaterDeleteOfTheSameDataHandler(): void
+    {
+        $this->refuseDelete(1);
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+
+        self::assertFalse($this->isDeleteCancelled($this->dataHandler));
+    }
+
+    /**
+     * Another hook starts a command map on the same DataHandler between the
+     * refusal and its cancellation: core must still not delete the record.
+     */
+    #[Test]
+    public function aRefusedDeleteStaysRefusedWhenAnotherCommandMapStarts(): void
+    {
+        $this->refuseDelete(1);
+        $this->subject->processCmdmap_beforeStart($this->dataHandler);
+
+        self::assertTrue($this->isDeleteCancelled($this->dataHandler));
+    }
+
+    /**
+     * A direct call without a DataHandler registers the secret under the hook.
+     * What the DataHandler of the write callback registered itself, or an
+     * entry its last record left, does not hide it.
+     */
+    #[Test]
+    public function aSecretRegisteredWithoutADataHandlerIsStoredByOneThatWroteBefore(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $stored = [];
+        $this->vaultService->method('store')->willReturnCallback(static function (string $identifier, string $value) use (&$stored): void {
+            $stored[] = $value;
+        });
+        $this->dataHandler->substNEWwithIDs = ['NEW1' => 1, 'NEW2' => 2, 'NEW3' => 3];
+        $first                              = ['api_key' => 'first'];
+        $second                             = ['api_key' => 'second'];
+        $third                              = ['api_key' => 'third'];
+
+        $this->subject->processDatamap_preProcessFieldArray($first, 'tx_test', 'NEW1', $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW1', $first, $this->dataHandler);
+        $this->subject->processDatamap_preProcessFieldArray($third, 'tx_test', 'NEW3', $this->dataHandler);
+        $this->subject->processDatamap_preProcessFieldArray($second, 'tx_test', 'NEW2');
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW2', $second, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW3', $third, $this->dataHandler);
+
+        self::assertSame(['first', 'second', 'third'], $stored);
+    }
+
+    /**
+     * The refusal is kept for the DataHandler, not for its object id.
+     */
+    #[Test]
+    public function aRefusedDeleteCancelsNoDeleteOfANewDataHandlerWithTheSameObjectId(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->mockRows(['uid' => 42, 'api_key' => self::EXISTING_UUID]);
+        $this->vaultService->expects(self::once())->method('assertDeletable')->willThrowException(new VaultException(self::DELETE_DENIED, 1797976202));
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed): void {
+            $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $freed, false);
+        }, $this->backendUserIn(0));
+        $commandIsProcessed = false;
+        $this->subject->processCmdmap('delete', 'tx_test', 42, null, $commandIsProcessed, $reused, false);
+
+        self::assertFalse($commandIsProcessed);
+    }
+
+    /**
      * Logging a failure that throws (the DataHandler log here; the reporter
      * guards its own logger) must not stop the settle step: the next
      * candidate is still deleted.
@@ -2884,7 +3117,7 @@ final class DataHandlerHookTest extends TestCase
             ->method('assertDeletable')
             ->willReturnCallback(static function (string $identifier): void {
                 if ($identifier === self::SECOND_UUID) {
-                    throw new VaultException('Delete permission denied', 9660657200);
+                    throw new VaultException(self::DELETE_DENIED, 9660657200);
                 }
             });
 
@@ -3495,6 +3728,34 @@ final class DataHandlerHookTest extends TestCase
         $command = ['action' => 'publish', 'swapWith' => 8];
         $this->subject->processCmdmap_preProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
         $this->subject->processCmdmap_postProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
+    }
+
+    /**
+     * A delete of tx_test:42 whose secret refuses the first $refusals deletes.
+     */
+    private function refuseDelete(int $refusals): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $row = ['uid' => 42, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($row, $row);
+        $this->vaultService->method('assertDeletable')->willReturnCallback(static function () use (&$refusals): void {
+            if ($refusals-- > 0) {
+                throw new VaultException(self::DELETE_DENIED, 1797976201);
+            }
+        });
+        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 42, 3, null, 1, self::stringContains('The record was preserved'));
+
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+    }
+
+    private function isDeleteCancelled(DataHandler $dataHandler): bool
+    {
+        $commandIsProcessed = false;
+        $this->subject->processCmdmap('delete', 'tx_test', 42, null, $commandIsProcessed, $dataHandler, false);
+
+        return $commandIsProcessed;
     }
 
     /**

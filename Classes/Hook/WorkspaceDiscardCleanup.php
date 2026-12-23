@@ -15,15 +15,15 @@ use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use Throwable;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use WeakMap;
+use WeakReference;
 
 use function array_filter;
-use function array_key_last;
 use function array_splice;
 use function array_values;
 use function count;
 use function is_numeric;
 use function is_string;
-use function spl_object_id;
 
 /**
  * Deletes the vault secrets of workspace versions core discards.
@@ -39,9 +39,11 @@ final class WorkspaceDiscardCleanup
     /**
      * The DataHandlers whose command is in flight, innermost last. Core calls
      * processCmdmap_discardAction() without the DataHandler, so collect() takes
-     * it, and the workspace it discards in, from here.
+     * it, and the workspace it discards in, from here. Held weakly: a command
+     * that threw is never ended, and its DataHandler must not stay alive for
+     * that.
      *
-     * @var list<DataHandler>
+     * @var list<WeakReference<DataHandler>>
      */
     private array $commandHandlers = [];
 
@@ -49,11 +51,12 @@ final class WorkspaceDiscardCleanup
      * Vault fields of workspace versions a discard was asked for, collected in
      * processCmdmap_discardAction() and settled in processCmdmap_postProcess()
      * of the same DataHandler, once core has decided whether it removed the
-     * version.
+     * version. Keyed by the DataHandler itself, so an entry a command that threw
+     * left behind ends when PHP frees it.
      *
-     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => version uid => field => identifier
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, string>>>> table => version uid => field => identifier
      */
-    private array $discardedVersionSecrets = [];
+    private WeakMap $discardedVersionSecrets;
 
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
@@ -61,14 +64,16 @@ final class WorkspaceDiscardCleanup
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly VaultFailureReporter $failureReporter,
         private readonly VaultFieldResolver $vaultFieldResolver,
-    ) {}
+    ) {
+        $this->discardedVersionSecrets = new WeakMap();
+    }
 
     /**
      * A command of this DataHandler starts; {@see endCommand()} ends it.
      */
     public function beginCommand(DataHandler $dataHandler): void
     {
-        $this->commandHandlers[] = $dataHandler;
+        $this->commandHandlers[] = WeakReference::create($dataHandler);
     }
 
     /**
@@ -77,7 +82,7 @@ final class WorkspaceDiscardCleanup
     public function endCommand(DataHandler $dataHandler): void
     {
         for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
-            if ($this->commandHandlers[$i] === $dataHandler) {
+            if ($this->commandHandlers[$i]->get() === $dataHandler) {
                 array_splice($this->commandHandlers, $i, 1);
 
                 return;
@@ -87,15 +92,16 @@ final class WorkspaceDiscardCleanup
 
     /**
      * Drop what a command that threw left behind for this DataHandler: its
-     * entries on the stack and its candidates, whose secrets are kept.
+     * entries on the stack and its candidates, whose secrets are kept. Entries
+     * whose DataHandler is gone are dropped with them.
      */
     public function reset(DataHandler $dataHandler): void
     {
         $this->commandHandlers = array_values(array_filter(
             $this->commandHandlers,
-            static fn (DataHandler $handler): bool => $handler !== $dataHandler,
+            static fn (WeakReference $reference): bool => $reference->get() !== null && $reference->get() !== $dataHandler,
         ));
-        unset($this->discardedVersionSecrets[spl_object_id($dataHandler)]);
+        unset($this->discardedVersionSecrets[$dataHandler]);
     }
 
     /**
@@ -122,8 +128,8 @@ final class WorkspaceDiscardCleanup
      */
     public function collect(string $table, int $uid, array $record, array $vaultFields): void
     {
-        $dataHandler = $this->commandHandlers[array_key_last($this->commandHandlers) ?? -1] ?? null;
-        if ($vaultFields === [] || $dataHandler === null || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
+        $dataHandler = $this->innermostCommandHandler();
+        if ($vaultFields === [] || !$dataHandler instanceof DataHandler || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
             return;
         }
 
@@ -140,7 +146,8 @@ final class WorkspaceDiscardCleanup
         foreach ($vaultFields as $fieldName) {
             $identifier = $record[$fieldName] ?? '';
             if (is_string($identifier) && $identifier !== '') {
-                $this->discardedVersionSecrets[spl_object_id($dataHandler)][$table][(int) $versionUid][$fieldName] = $identifier;
+                $this->discardedVersionSecrets[$dataHandler] ??= [];
+                $this->discardedVersionSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $identifier;
             }
         }
     }
@@ -155,8 +162,8 @@ final class WorkspaceDiscardCleanup
      */
     public function versionToDiscard(string $table, int $uid, array $record): ?array
     {
-        $dataHandler = $this->commandHandlers[array_key_last($this->commandHandlers) ?? -1] ?? null;
-        if ($dataHandler === null || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
+        $dataHandler = $this->innermostCommandHandler();
+        if (!$dataHandler instanceof DataHandler || !$this->workspaceVersionLookup->isWorkspaceAware($table)) {
             return null;
         }
 
@@ -302,9 +309,8 @@ final class WorkspaceDiscardCleanup
      */
     public function settle(DataHandler $dataHandler): void
     {
-        $handlerId  = spl_object_id($dataHandler);
-        $candidates = $this->discardedVersionSecrets[$handlerId] ?? [];
-        unset($this->discardedVersionSecrets[$handlerId]);
+        $candidates = $this->discardedVersionSecrets[$dataHandler] ?? [];
+        unset($this->discardedVersionSecrets[$dataHandler]);
 
         foreach ($candidates as $table => $versions) {
             foreach ($versions as $versionUid => $fields) {
@@ -392,6 +398,18 @@ final class WorkspaceDiscardCleanup
             // Reporting must not stop the remaining candidates or the
             // duplication clone step that follows in postProcess.
         }
+    }
+
+    private function innermostCommandHandler(): ?DataHandler
+    {
+        for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
+            $dataHandler = $this->commandHandlers[$i]->get();
+            if ($dataHandler !== null) {
+                return $dataHandler;
+            }
+        }
+
+        return null;
     }
 
     /**

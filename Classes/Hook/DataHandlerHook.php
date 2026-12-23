@@ -28,14 +28,15 @@ use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
+use WeakMap;
 
 use function array_search;
+use function count;
 use function implode;
 use function in_array;
 use function is_array;
 use function is_numeric;
 use function is_string;
-use function spl_object_id;
 use function sprintf;
 
 /**
@@ -49,6 +50,11 @@ use function sprintf;
  * - Direct use of field value as vault identifier
  * - Reuse of secrets across multiple records (future)
  * - Portability (identifiers don't depend on table/field/uid)
+ *
+ * What a run of a DataHandler leaves for a later hook call is kept in WeakMaps
+ * keyed by that DataHandler, so it ends when PHP frees it: core calls no hook when a
+ * command or data map throws, and PHP gives the object id of a freed
+ * DataHandler to a later one.
  */
 final class DataHandlerHook
 {
@@ -69,11 +75,13 @@ final class DataHandlerHook
     private const NOTHING_DELETED_NOTICE = 'No secret of this record was deleted.';
 
     /**
-     * Pending secrets to be stored after database operations.
+     * Pending secrets to be stored after database operations. An entry
+     * outlives its record when core refuses the write or the run throws, so it
+     * must reach neither another DataHandler nor the next run of this one.
      *
-     * @var array<string, array<string|int, array<string, PendingSecret>>>
+     * @var WeakMap<DataHandler|self, array<string, array<string|int, array<string, PendingSecret>>>> DataHandler (this hook without one) => table => record id => field
      */
-    private array $pendingSecrets = [];
+    private WeakMap $pendingSecrets;
 
     /**
      * The DataHandler instances that are currently between the
@@ -89,9 +97,9 @@ final class DataHandlerHook
      * at an existing secret by submitting its identifier, bypassing that
      * secret's access control.
      *
-     * @var array<int, int> spl_object_id() of the DataHandler => commands in flight
+     * @var WeakMap<DataHandler, int> commands in flight
      */
-    private array $duplicationCommands = [];
+    private WeakMap $duplicationCommands;
 
     /** @var array<string, list<string>> Per-table cache of vault field names */
     private array $vaultFieldCache = [];
@@ -100,16 +108,16 @@ final class DataHandlerHook
     private array $sharedVaultFieldCache = [];
 
     /**
-     * Record deletes (keyed by table) whose vault-secret cleanup failed in
+     * Record deletes of a DataHandler (keyed by table) whose vault-secret cleanup failed in
      * processCmdmap_preProcess() and that must therefore be cancelled in
      * processCmdmap(): deleting the record while its secret survives would
      * orphan the secret AND hide the failed (possibly denied) vault delete
      * behind an apparently successful record removal. Entries are consumed
      * when the cancel is applied.
      *
-     * @var array<string, array<int, true>>
+     * @var WeakMap<DataHandler, array<string, array<int, true>>>
      */
-    private array $deniedDeletions = [];
+    private WeakMap $deniedDeletions;
 
     /**
      * Vault fields a publish would have changed on the live record: the live
@@ -118,9 +126,9 @@ final class DataHandlerHook
      * it held is settled in processCmdmap_postProcess() of the same
      * DataHandler.
      *
-     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => version uid => field => identifier the version held
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, string>>>> table => version uid => field => identifier the version held
      */
-    private array $keptLiveSecrets = [];
+    private WeakMap $keptLiveSecrets;
 
     /**
      * The identifier each record of the current data map run submitted for a
@@ -128,9 +136,9 @@ final class DataHandlerHook
      * record is written before its translations are processed, so a clear
      * pushed to a synchronized translation can only be compared with this.
      *
-     * @var array<int, array<string, array<int, array<string, string>>>> spl_object_id() of the DataHandler => table => uid => field => identifier
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, string>>>> table => uid => field => identifier
      */
-    private array $submittedIdentifiers = [];
+    private WeakMap $submittedIdentifiers;
 
     /**
      * What the workspace writes of this data map run staged over a live
@@ -138,33 +146,33 @@ final class DataHandlerHook
      * what the field held before the write (restored when storing fails). The
      * field is recorded in WorkspaceSecretDrafts once its secret is stored.
      *
-     * @var array<string, array<string|int, array<string, array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool}>>>
+     * @var WeakMap<DataHandler|self, array<string, array<string|int, array<string, array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool}>>>>
      */
-    private array $draftWrites = [];
+    private WeakMap $draftWrites;
 
     /**
      * The versions a publish handed over, so that what the workspace recorded
      * for them is dropped once core has published them.
      *
-     * @var array<int, array<string, array<int, array{live: int, workspace: int}>>> spl_object_id() of the DataHandler => table => version uid
+     * @var WeakMap<DataHandler, array<string, array<int, array{live: int, workspace: int}>>> table => version uid
      */
-    private array $publishedVersions = [];
+    private WeakMap $publishedVersions;
 
     /**
      * Recorded drafts a publish applies once core published the version, by
      * field: the live identifier to rotate and the live record.
      *
-     * @var array<int, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> spl_object_id() of the DataHandler => table => version uid => field
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> table => version uid => field
      */
-    private array $publishedDrafts = [];
+    private WeakMap $publishedDrafts;
 
     /**
      * Fields the workspace cleared that a publish applies once core published
      * the version: the live identifier to delete.
      *
-     * @var array<int, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> spl_object_id() of the DataHandler => table => version uid => field
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> table => version uid => field
      */
-    private array $publishedClears = [];
+    private WeakMap $publishedClears;
 
     /**
      * Discards whose record of staged secrets could not be dropped, logged
@@ -198,7 +206,17 @@ final class DataHandlerHook
         private readonly WorkspaceDiscardCleanup $workspaceDiscardCleanup,
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceSecretDrafts $workspaceDrafts,
-    ) {}
+    ) {
+        $this->pendingSecrets       = new WeakMap();
+        $this->duplicationCommands  = new WeakMap();
+        $this->deniedDeletions      = new WeakMap();
+        $this->keptLiveSecrets      = new WeakMap();
+        $this->submittedIdentifiers = new WeakMap();
+        $this->draftWrites          = new WeakMap();
+        $this->publishedVersions    = new WeakMap();
+        $this->publishedDrafts      = new WeakMap();
+        $this->publishedClears      = new WeakMap();
+    }
 
     /**
      * TYPO3 14 recreates scheduler tasks at execution time. Bind cleanup to
@@ -228,12 +246,23 @@ final class DataHandlerHook
     }
 
     /**
-     * Forget what the records of this data map run submitted: a DataHandler
-     * object can run another data map.
+     * Called before a data map run: a run that threw never reached
+     * processDatamap_afterAllOperations(), and what it left must not reach the
+     * next run of the same DataHandler.
+     */
+    public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
+    }
+
+    /**
+     * Forget what the records of this data map run submitted, and the secrets
+     * of records core did not write: a DataHandler object can run another data
+     * map.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        unset($this->submittedIdentifiers[spl_object_id($dataHandler)]);
+        unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
     }
 
     /**
@@ -252,11 +281,16 @@ final class DataHandlerHook
         ?DataHandler $dataHandler = null,
     ): void {
         $vaultFieldNames = $this->getVaultFieldNames($table);
+        $run             = $dataHandler ?? $this;
 
         foreach ($vaultFieldNames as $fieldName) {
             // A marker of an earlier write of this record and field never
             // outlives the write that set it: only a write staged below sets it.
-            unset($this->draftWrites[$table][$id][$fieldName]);
+            if (isset($this->draftWrites[$run][$table][$id][$fieldName])) {
+                $draftWrites = $this->draftWrites[$run];
+                unset($draftWrites[$table][$id][$fieldName]);
+                $this->draftWrites[$run] = $draftWrites;
+            }
 
             // Check if field is in the data being saved
             if (!isset($fieldArray[$fieldName])) {
@@ -330,13 +364,16 @@ final class DataHandlerHook
             }
 
             if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && is_numeric($id)) {
-                $this->submittedIdentifiers[spl_object_id($dataHandler)][$table][(int) $id][$fieldName] = $pending->identifier;
+                $this->submittedIdentifiers[$dataHandler] ??= [];
+                $this->submittedIdentifiers[$dataHandler][$table][(int) $id][$fieldName] = $pending->identifier;
             }
 
             // Store pending secret for post-processing
-            $this->pendingSecrets[$table][$id][$fieldName] = $pending;
+            $this->pendingSecrets[$run] ??= [];
+            $this->pendingSecrets[$run][$table][$id][$fieldName] = $pending;
             if (is_array($staged)) {
-                $this->draftWrites[$table][$id][$fieldName] = ['live' => $staged['live'], 'workspace' => $staged['workspace'], 'restore' => $staged['restore'], 'liveIdentifier' => $staged['liveIdentifier'], 'liveVersion' => $staged['liveVersion'], 'created' => $staged['created'], 'copyAccess' => $staged['copyAccess']];
+                $this->draftWrites[$run] ??= [];
+                $this->draftWrites[$run][$table][$id][$fieldName] = ['live' => $staged['live'], 'workspace' => $staged['workspace'], 'restore' => $staged['restore'], 'liveIdentifier' => $staged['liveIdentifier'], 'liveVersion' => $staged['liveVersion'], 'created' => $staged['created'], 'copyAccess' => $staged['copyAccess']];
             }
 
             // Store UUID in the database field (empty string if clearing)
@@ -368,8 +405,20 @@ final class DataHandlerHook
         // Process pending secrets for this record. In a workspace core writes
         // a live uid's data to its version and passes the version uid here,
         // while the pending secret was registered under the live uid (#582).
-        $pendingKey       = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler);
-        $pendingForRecord = $this->pendingSecrets[$table][$pendingKey] ?? [];
+        // A secret registered without a DataHandler is found under this hook.
+        $run        = $dataHandler;
+        $pendingKey = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler, $this->pendingSecrets[$run][$table] ?? []);
+        if (!isset($this->pendingSecrets[$run][$table][$pendingKey])) {
+            $run        = $this;
+            $pendingKey = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler, $this->pendingSecrets[$run][$table] ?? []);
+        }
+
+        $pendingSecrets   = $this->pendingSecrets[$run] ?? [];
+        $draftWrites      = $this->draftWrites[$run] ?? [];
+        $pendingForRecord = $pendingSecrets[$table][$pendingKey] ?? [];
+        if ($pendingForRecord === []) {
+            return;
+        }
 
         foreach ($pendingForRecord as $fieldName => $pending) {
             // Roll back the dangling UUID - clear the field so no orphan
@@ -382,7 +431,7 @@ final class DataHandlerHook
             }
 
             // A draft that fails to store leaves the version with what it held.
-            $draftWrite = $this->draftWrites[$table][$pendingKey][$fieldName] ?? null;
+            $draftWrite = $draftWrites[$table][$pendingKey][$fieldName] ?? null;
             if ($draftWrite !== null) {
                 $rollbackValue = $draftWrite['restore'];
             }
@@ -462,7 +511,9 @@ final class DataHandlerHook
         }
 
         // Clean up pending secrets
-        unset($this->pendingSecrets[$table][$pendingKey], $this->draftWrites[$table][$pendingKey]);
+        unset($pendingSecrets[$table][$pendingKey], $draftWrites[$table][$pendingKey]);
+        $this->pendingSecrets[$run] = $pendingSecrets;
+        $this->draftWrites[$run]    = $draftWrites;
     }
 
     /**
@@ -489,8 +540,7 @@ final class DataHandlerHook
         $this->recordDeleteCleanup->beginCommand($dataHandler);
 
         if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
-            $handlerId                             = spl_object_id($dataHandler);
-            $this->duplicationCommands[$handlerId] = ($this->duplicationCommands[$handlerId] ?? 0) + 1;
+            $this->duplicationCommands[$dataHandler] = ($this->duplicationCommands[$dataHandler] ?? 0) + 1;
         }
 
         if ($command === 'version') {
@@ -502,6 +552,14 @@ final class DataHandlerHook
         if ($command !== 'delete') {
             return;
         }
+
+        // What an earlier delete of the record left when another hook ended it
+        // with a throw before processCmdmap(). Not dropped at the start of a
+        // command map: another hook may start one on this DataHandler between
+        // a refusal and its cancellation, and core must not delete then.
+        $denied = $this->deniedDeletions[$dataHandler] ?? [];
+        unset($denied[$table][(int) $id]);
+        $this->deniedDeletions[$dataHandler] = $denied;
 
         // A table without vault fields of its own can still have inline
         // children that do, and a discard of its workspace version reaches them.
@@ -677,10 +735,12 @@ final class DataHandlerHook
             return;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
-        if (($this->deniedDeletions[$table][$uid] ?? false) === true) {
-            unset($this->deniedDeletions[$table][$uid]);
-            $commandIsProcessed = true;
+        $uid    = is_numeric($id) ? (int) $id : 0;
+        $denied = $this->deniedDeletions[$dataHandler] ?? [];
+        if (($denied[$table][$uid] ?? false) === true) {
+            unset($denied[$table][$uid]);
+            $this->deniedDeletions[$dataHandler] = $denied;
+            $commandIsProcessed                  = true;
         }
     }
 
@@ -782,13 +842,12 @@ final class DataHandlerHook
         $this->recordDeleteCleanup->reset($dataHandler);
         $this->discardedVersions = [];
 
-        $handlerId = spl_object_id($dataHandler);
         unset(
-            $this->keptLiveSecrets[$handlerId],
-            $this->publishedDrafts[$handlerId],
-            $this->publishedClears[$handlerId],
-            $this->publishedVersions[$handlerId],
-            $this->duplicationCommands[$handlerId],
+            $this->keptLiveSecrets[$dataHandler],
+            $this->publishedDrafts[$dataHandler],
+            $this->publishedClears[$dataHandler],
+            $this->publishedVersions[$dataHandler],
+            $this->duplicationCommands[$dataHandler],
         );
     }
 
@@ -944,7 +1003,7 @@ final class DataHandlerHook
 
             // The default record is written first, so a clear has emptied its
             // field by now: the comparison is with what it submitted.
-            return ($this->submittedIdentifiers[spl_object_id($dataHandler)][$table][$parentUid][$fieldName] ?? null) === $identifier;
+            return ($this->submittedIdentifiers[$dataHandler][$table][$parentUid][$fieldName] ?? null) === $identifier;
         } catch (Throwable) {
             return false;
         }
@@ -1375,13 +1434,13 @@ final class DataHandlerHook
                 return;
             }
 
-            $handlerId = spl_object_id($dataHandler);
             $workspace = is_array($version) && is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0;
             // A delete placeholder publishes a delete: nothing is applied to a
             // record that goes away.
             $placeholder = is_array($version) && is_numeric($version['t3ver_state'] ?? null) && (int) $version['t3ver_state'] === 2;
             if ($workspace > 0) {
-                $this->publishedVersions[$handlerId][$table][(int) $versionUid] = ['live' => (int) $id, 'workspace' => $workspace];
+                $this->publishedVersions[$dataHandler] ??= [];
+                $this->publishedVersions[$dataHandler][$table][(int) $versionUid] = ['live' => (int) $id, 'workspace' => $workspace];
             }
 
             foreach ($vaultFields as $fieldName) {
@@ -1403,18 +1462,21 @@ final class DataHandlerHook
                 $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, (int) $versionUid, $liveId, $dataHandler) : null;
                 $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
                 if ($recorded === '' && $draftId === '') {
-                    $this->publishedClears[$handlerId][$table][(int) $versionUid][$fieldName] = $plan;
+                    $this->publishedClears[$dataHandler] ??= [];
+                    $this->publishedClears[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
 
                     continue;
                 }
 
                 if ($recorded !== null && $recorded !== '' && $recorded === $draftId) {
-                    $this->publishedDrafts[$handlerId][$table][(int) $versionUid][$fieldName] = $plan;
+                    $this->publishedDrafts[$dataHandler] ??= [];
+                    $this->publishedDrafts[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
                 } elseif ($liveId === $draftId) {
                     continue;
                 }
 
-                $this->keptLiveSecrets[$handlerId][$table][(int) $versionUid][$fieldName] = $draftId;
+                $this->keptLiveSecrets[$dataHandler] ??= [];
+                $this->keptLiveSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $draftId;
                 $connection->update($table, [$fieldName => $liveId], ['uid' => (int) $versionUid]);
             }
         } catch (Throwable $e) {
@@ -1479,12 +1541,11 @@ final class DataHandlerHook
      */
     private function settleKeptLiveSecrets(DataHandler $dataHandler): void
     {
-        $handlerId = spl_object_id($dataHandler);
-        $kept      = $this->keptLiveSecrets[$handlerId] ?? [];
-        $drafts    = $this->publishedDrafts[$handlerId] ?? [];
-        $clears    = $this->publishedClears[$handlerId] ?? [];
-        $versions  = $this->publishedVersions[$handlerId] ?? [];
-        unset($this->keptLiveSecrets[$handlerId], $this->publishedDrafts[$handlerId], $this->publishedClears[$handlerId], $this->publishedVersions[$handlerId]);
+        $kept     = $this->keptLiveSecrets[$dataHandler] ?? [];
+        $drafts   = $this->publishedDrafts[$dataHandler] ?? [];
+        $clears   = $this->publishedClears[$dataHandler] ?? [];
+        $versions = $this->publishedVersions[$dataHandler] ?? [];
+        unset($this->keptLiveSecrets[$dataHandler], $this->publishedDrafts[$dataHandler], $this->publishedClears[$dataHandler], $this->publishedVersions[$dataHandler]);
 
         foreach ($kept as $table => $keptVersions) {
             foreach ($keptVersions as $versionUid => $fields) {
@@ -1704,11 +1765,13 @@ final class DataHandlerHook
      * workspace: a live uid's data is written to its version, and core passes
      * the version uid after the write, so the pending secrets are found under
      * the version's live uid (`t3ver_oid`).
+     *
+     * @param array<string|int, array<string, PendingSecret>> $pendingOfTable record id => field
      */
-    private function pendingKeyOf(string $table, string|int $id, int $uid, string $status, DataHandler $dataHandler): string|int
+    private function pendingKeyOf(string $table, string|int $id, int $uid, string $status, DataHandler $dataHandler, array $pendingOfTable): string|int
     {
-        if (isset($this->pendingSecrets[$table][$id])
-            || ($this->pendingSecrets[$table] ?? []) === []
+        if (isset($pendingOfTable[$id])
+            || $pendingOfTable === []
             || $status !== 'update'
             || $uid <= 0
             || !$this->workspaceVersionLookup->isWorkspaceAware($table)
@@ -1734,7 +1797,7 @@ final class DataHandlerHook
             }
         }
 
-        return $liveUid > 0 && isset($this->pendingSecrets[$table][$liveUid]) ? $liveUid : $id;
+        return $liveUid > 0 && isset($pendingOfTable[$liveUid]) ? $liveUid : $id;
     }
 
     /**
@@ -1742,40 +1805,45 @@ final class DataHandlerHook
      */
     private function endDuplicationCommand(DataHandler $dataHandler): void
     {
-        $handlerId = spl_object_id($dataHandler);
-        $remaining = ($this->duplicationCommands[$handlerId] ?? 0) - 1;
+        $remaining = ($this->duplicationCommands[$dataHandler] ?? 0) - 1;
 
         if ($remaining > 0) {
-            $this->duplicationCommands[$handlerId] = $remaining;
+            $this->duplicationCommands[$dataHandler] = $remaining;
 
             return;
         }
 
-        unset($this->duplicationCommands[$handlerId]);
+        unset($this->duplicationCommands[$dataHandler]);
     }
 
     /**
      * Decide whether a submitted vault field value is the nested pass of a
      * record duplication rather than a value a user entered.
      *
-     * All three conditions must hold, and none of them is under the control of
+     * All four conditions must hold, and none of them is under the control of
      * a datamap caller:
-     * - a duplicating command of THIS hook instance is currently running,
+     * - a duplicating command is running, or threw and PHP still holds its
+     *   DataHandler,
      * - the record is being created (`NEW…`), as every duplication does,
      * - the DataHandler is core's internal copy instance, which `getLocalTCE()`
-     *   marks by disabling transformations.
+     *   marks by disabling transformations,
+     * - that instance runs inside another DataHandler. An import that disables
+     *   transformations itself is the outermost one. Its values stay a user's
+     *   also while an entry of a copy that threw exists: PHP frees a
+     *   DataHandler that refers to itself only when it collects cycles.
      *
      * Array-shaped values are never duplication input: they are what the vault
      * FormEngine element submits.
      */
     private function isRecordDuplicationPass(mixed $value, string|int $id, ?DataHandler $dataHandler): bool
     {
-        return $this->duplicationCommands !== []
+        return count($this->duplicationCommands) > 0
             && !is_array($value)
             && is_string($id)
             && str_starts_with($id, 'NEW')
             && $dataHandler instanceof DataHandler
-            && $dataHandler->dontProcessTransformations;
+            && $dataHandler->dontProcessTransformations
+            && !$dataHandler->isOuterMostInstance();
     }
 
     /**
@@ -1964,7 +2032,8 @@ final class DataHandlerHook
             'operation'  => 'delete',
         ]);
 
-        $this->deniedDeletions[$table][$uid] = true;
+        $this->deniedDeletions[$dataHandler] ??= [];
+        $this->deniedDeletions[$dataHandler][$table][$uid] = true;
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(

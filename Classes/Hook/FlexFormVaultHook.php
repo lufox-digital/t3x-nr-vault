@@ -46,7 +46,6 @@ use function is_array;
 use function is_int;
 use function is_numeric;
 use function is_string;
-use function spl_object_id;
 use function sprintf;
 use function strval;
 
@@ -73,10 +72,12 @@ final class FlexFormVaultHook
      * What the data map run of a DataHandler queued, per DataHandler: a run
      * that never reached its database operation must not leave its secrets
      * for the next run, which may write the version of the same live record.
+     * It is keyed by the DataHandler itself, so it ends when PHP frees it, and
+     * a later DataHandler never sees it.
      *
-     * @var array<int, array<string, array<string|int, list<FlexFormPendingSecret>>>> spl_object_id() of the DataHandler (0 without one) => table => record id
+     * @var WeakMap<DataHandler, array<string, array<string|int, list<FlexFormPendingSecret>>>> table => record id
      */
-    private array $pendingFlexSecrets = [];
+    private WeakMap $pendingFlexSecrets;
 
     /**
      * The XML a default-language record stored before its own write in a run,
@@ -96,9 +97,9 @@ final class FlexFormVaultHook
      *      why the command context — never the shape of the submitted value —
      *      is what the datamap pass keys on
      *
-     * @var array<int, int> spl_object_id() of the DataHandler => commands in flight
+     * @var WeakMap<DataHandler, int> commands in flight
      */
-    private array $duplicationCommands = [];
+    private WeakMap $duplicationCommands;
 
     /**
      * The DataHandlers whose command is in flight, innermost last. Core calls
@@ -114,17 +115,17 @@ final class FlexFormVaultHook
      * The FlexForm vault secrets of workspace versions a discard was asked
      * for, settled in processCmdmap_postProcess() of the same DataHandler.
      *
-     * @var array<int, array<string, array<int, array<string, array{uids: list<int>, identifiers: list<string>}>>>> spl_object_id() of the DataHandler => table => version uid => column => the uids a secret's record link may name, and the identifiers
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{uids: list<int>, identifiers: list<string>}>>>> table => version uid => column => the uids a secret's record link may name, and the identifiers
      */
-    private array $discardedFlexSecrets = [];
+    private WeakMap $discardedFlexSecrets;
 
     /**
      * The versions whose FlexForm XML a publish set to the live identifiers:
      * the XML they held, and the identifiers it displaced.
      *
-     * @var array<int, array<string, array<int, array<string, array{xml: string, displaced: list<string>, live: int}>>>>
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{xml: string, displaced: list<string>, live: int}>>>> table => version uid => column
      */
-    private array $keptLiveFlexSecrets = [];
+    private WeakMap $keptLiveFlexSecrets;
 
     /**
      * Whether the datamap pass currently being processed writes a duplicated
@@ -144,7 +145,12 @@ final class FlexFormVaultHook
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
-    ) {}
+    ) {
+        $this->pendingFlexSecrets   = new WeakMap();
+        $this->duplicationCommands  = new WeakMap();
+        $this->discardedFlexSecrets = new WeakMap();
+        $this->keptLiveFlexSecrets  = new WeakMap();
+    }
 
     /**
      * Called before database operations.
@@ -164,11 +170,13 @@ final class FlexFormVaultHook
 
         $schema = $this->tcaSchemaFactory->get($table);
 
-        $this->inDuplicationPass = $this->duplicationCommands !== []
+        // The conditions of DataHandlerHook::isRecordDuplicationPass().
+        $this->inDuplicationPass = count($this->duplicationCommands) > 0
             && is_string($id)
             && str_starts_with($id, 'NEW')
             && $dataHandler instanceof DataHandler
-            && $dataHandler->dontProcessTransformations;
+            && $dataHandler->dontProcessTransformations
+            && !$dataHandler->isOuterMostInstance();
 
         try {
             $this->processFlexFields($fieldArray, $table, $id, $schema, $dataHandler);
@@ -201,19 +209,20 @@ final class FlexFormVaultHook
         // Process pending FlexForm secrets. The write that creates a workspace
         // version was captured under the live uid, and core reports it under
         // the uid of the version it created.
-        $run        = spl_object_id($dataHandler);
+        $pending    = $this->pendingFlexSecrets[$dataHandler] ?? [];
         $pendingKey = $id;
-        if (!isset($this->pendingFlexSecrets[$run][$table][$id]) && $uid > 0 && $this->workspaceVersionLookup->isWorkspaceAware($table)) {
+        if (!isset($pending[$table][$id]) && $uid > 0 && $this->workspaceVersionLookup->isWorkspaceAware($table)) {
             $liveUid    = $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid');
             $pendingKey = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $id;
         }
 
-        foreach ($this->pendingFlexSecrets[$run][$table][$pendingKey] ?? [] as $secretData) {
+        foreach ($pending[$table][$pendingKey] ?? [] as $secretData) {
             $this->storeFlexFormSecret($secretData, $table, $uid, $dataHandler);
         }
 
         // Clean up
-        unset($this->pendingFlexSecrets[$run][$table][$pendingKey]);
+        unset($pending[$table][$pendingKey]);
+        $this->pendingFlexSecrets[$dataHandler] = $pending;
     }
 
     /**
@@ -224,7 +233,7 @@ final class FlexFormVaultHook
      */
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[spl_object_id($dataHandler)]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
     }
 
     /**
@@ -234,7 +243,7 @@ final class FlexFormVaultHook
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[spl_object_id($dataHandler)]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
     }
 
     /**
@@ -357,8 +366,7 @@ final class FlexFormVaultHook
         $this->commandHandlers[] = WeakReference::create($dataHandler);
 
         if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
-            $handlerId                             = spl_object_id($dataHandler);
-            $this->duplicationCommands[$handlerId] = ($this->duplicationCommands[$handlerId] ?? 0) + 1;
+            $this->duplicationCommands[$dataHandler] = ($this->duplicationCommands[$dataHandler] ?? 0) + 1;
         }
 
         if ($command === 'version') {
@@ -425,8 +433,9 @@ final class FlexFormVaultHook
             }
 
             if ($identifiers !== []) {
-                $liveUid                                                                                     = $record['t3ver_oid'] ?? 0;
-                $this->discardedFlexSecrets[spl_object_id($dataHandler)][$table][(int) $versionUid][$column] = [
+                $liveUid = $record['t3ver_oid'] ?? 0;
+                $this->discardedFlexSecrets[$dataHandler] ??= [];
+                $this->discardedFlexSecrets[$dataHandler][$table][(int) $versionUid][$column] = [
                     'uids'        => array_values(array_filter([(int) $versionUid, is_numeric($liveUid) ? (int) $liveUid : 0], static fn (int $candidate): bool => $candidate > 0)),
                     'identifiers' => $identifiers,
                 ];
@@ -444,8 +453,7 @@ final class FlexFormVaultHook
      */
     public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        $handlerId = spl_object_id($dataHandler);
-        unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
+        unset($this->discardedFlexSecrets[$dataHandler], $this->keptLiveFlexSecrets[$dataHandler], $this->duplicationCommands[$dataHandler]);
         $this->forgetCommandHandler($dataHandler);
     }
 
@@ -457,8 +465,7 @@ final class FlexFormVaultHook
      */
     public function processCmdmap_afterFinish(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        $handlerId = spl_object_id($dataHandler);
-        unset($this->discardedFlexSecrets[$handlerId], $this->keptLiveFlexSecrets[$handlerId]);
+        unset($this->discardedFlexSecrets[$dataHandler], $this->keptLiveFlexSecrets[$dataHandler]);
         $this->forgetCommandHandler($dataHandler);
     }
 
@@ -539,13 +546,12 @@ final class FlexFormVaultHook
                 }
             }
         } finally {
-            $handlerId = spl_object_id($dataHandler);
-            $remaining = ($this->duplicationCommands[$handlerId] ?? 0) - 1;
+            $remaining = ($this->duplicationCommands[$dataHandler] ?? 0) - 1;
 
             if ($remaining > 0) {
-                $this->duplicationCommands[$handlerId] = $remaining;
+                $this->duplicationCommands[$dataHandler] = $remaining;
             } else {
-                unset($this->duplicationCommands[$handlerId]);
+                unset($this->duplicationCommands[$dataHandler]);
             }
         }
     }
@@ -1326,8 +1332,7 @@ final class FlexFormVaultHook
 
             return $live === null ? null : $this->valueAtPath($live, array_map(strval(...), $path));
         };
-        $run           = $dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0;
-        $pendingBefore = count($this->pendingFlexSecrets[$run][$table][$id] ?? []);
+        $pendingBefore = $dataHandler instanceof DataHandler ? count($this->pendingFlexSecrets[$dataHandler][$table][$id] ?? []) : 0;
 
         $dataStructure = $this->getFlexFormDataStructure(
             $flexFieldConfig,
@@ -1366,10 +1371,12 @@ final class FlexFormVaultHook
 
         $this->discardUnprocessedVaultPlaintext($data, $table, $id, $flexFieldName, $storedAt);
 
-        if ($unreadable && isset($this->pendingFlexSecrets[$run][$table][$id])) {
+        if ($unreadable && $dataHandler instanceof DataHandler && isset($this->pendingFlexSecrets[$dataHandler][$table][$id])) {
             // Secrets queued by this pass would be stored with identifiers the
             // XML never receives.
-            array_splice($this->pendingFlexSecrets[$run][$table][$id], $pendingBefore);
+            $pending = $this->pendingFlexSecrets[$dataHandler];
+            array_splice($pending[$table][$id], $pendingBefore);
+            $this->pendingFlexSecrets[$dataHandler] = $pending;
         }
 
         return $unreadable;
@@ -1549,7 +1556,7 @@ final class FlexFormVaultHook
 
             $vaultIdentifier = $isNewSecret ? IdentifierValidator::generateUuid() : $existingIdentifier;
 
-            $this->pendingFlexSecrets[$dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0][$table][$id][] = $isNewSecret
+            $this->queueSecret($dataHandler, $table, $id, $isNewSecret
                 ? FlexFormPendingSecret::createNew(
                     $flexFieldName,
                     $sheetName,
@@ -1564,7 +1571,7 @@ final class FlexFormVaultHook
                     $secretValue,
                     $vaultIdentifier,
                     $originalChecksum,
-                );
+                ));
 
             $fieldData['vDEF'] = $vaultIdentifier;
 
@@ -1589,17 +1596,33 @@ final class FlexFormVaultHook
                 return;
             }
 
-            $this->pendingFlexSecrets[$dataHandler instanceof DataHandler ? spl_object_id($dataHandler) : 0][$table][$id][] = FlexFormPendingSecret::createUpdate(
+            $this->queueSecret($dataHandler, $table, $id, FlexFormPendingSecret::createUpdate(
                 $flexFieldName,
                 $sheetName,
                 $fieldPath,
                 '',
                 $existingIdentifier,
                 '',
-            );
+            ));
 
             $fieldData['vDEF'] = '';
         }
+    }
+
+    /**
+     * Queue a secret for processDatamap_afterDatabaseOperations() of the same
+     * DataHandler. Core always passes one. A direct call without it queues
+     * nothing: no run would ever store the secret, and its plaintext would stay
+     * in this hook.
+     */
+    private function queueSecret(?DataHandler $dataHandler, string $table, string|int $id, FlexFormPendingSecret $secret): void
+    {
+        if (!$dataHandler instanceof DataHandler) {
+            return;
+        }
+
+        $this->pendingFlexSecrets[$dataHandler] ??= [];
+        $this->pendingFlexSecrets[$dataHandler][$table][$id][] = $secret;
     }
 
     /**
@@ -1898,7 +1921,8 @@ final class FlexFormVaultHook
             $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
         }
 
-        $this->keptLiveFlexSecrets[spl_object_id($dataHandler)][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
+        $this->keptLiveFlexSecrets[$dataHandler] ??= [];
+        $this->keptLiveFlexSecrets[$dataHandler][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
     }
 
     /**
@@ -1909,10 +1933,9 @@ final class FlexFormVaultHook
      */
     private function settleFlexSecretsOfPublishedVersions(DataHandler $dataHandler): void
     {
-        $handlerId = spl_object_id($dataHandler);
-        $kept      = $this->keptLiveFlexSecrets[$handlerId] ?? [];
-        $discarded = $this->discardedFlexSecrets[$handlerId] ?? [];
-        unset($this->keptLiveFlexSecrets[$handlerId], $this->discardedFlexSecrets[$handlerId]);
+        $kept      = $this->keptLiveFlexSecrets[$dataHandler] ?? [];
+        $discarded = $this->discardedFlexSecrets[$dataHandler] ?? [];
+        unset($this->keptLiveFlexSecrets[$dataHandler], $this->discardedFlexSecrets[$dataHandler]);
 
         foreach ($kept as $table => $versions) {
             foreach ($versions as $versionUid => $columns) {
