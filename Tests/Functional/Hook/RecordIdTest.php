@@ -183,6 +183,8 @@ final class RecordIdTest extends AbstractVaultFunctionalTestCase
 
         self::assertNotSame('', $this->errorsOf($dataHandler));
         self::assertSame($before, [$this->stateOf('kept'), $this->stateOf('first')]);
+        /** @phpstan-ignore property.internal */
+        self::assertArrayNotHasKey('NEW1', $dataHandler->substNEWwithIDs, 'No record is reported');
     }
 
     /**
