@@ -861,6 +861,9 @@ Netresearch\NrVault\Exception\MasterKeyException (class)
   method static transitTransportFailure(string $operation, string $redactedReason): self
   method static transitUnsupportedAuthMethod(string $authMethod): self
 
+Netresearch\NrVault\Exception\MutationNotificationException (class)
+  method static forListenerFailure(Throwable $cause): self
+
 Netresearch\NrVault\Exception\OAuthException (class)
   method static invalidJsonResponse(Throwable $previous): self
   method static missingAccessToken(): self

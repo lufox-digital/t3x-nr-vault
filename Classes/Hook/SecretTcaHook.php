@@ -15,6 +15,7 @@ use Netresearch\NrVault\Configuration\SiteSecretNamespaceValidator;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -611,6 +612,11 @@ final class SecretTcaHook
                         $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit');
                         $secretStored = true;
                     }
+                } catch (MutationNotificationException $e) {
+                    // The value is stored; only a listener of the event failed.
+                    $secretStored = true;
+                    /** @phpstan-ignore method.internal */
+                    $dataHandler->log(self::TABLE, $uid, 2, null, 4, $e->getMessage());
                 } catch (Throwable $e) {
                     /** @phpstan-ignore method.internal */
                     $dataHandler->log(
@@ -780,6 +786,9 @@ final class SecretTcaHook
                 1,
                 'Vault secret deletion requires being its owner or an administrator AND holding the secret.delete permission',
             );
+        } catch (MutationNotificationException $e) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler?->log(self::TABLE, $uid, 3, null, 4, $e->getMessage());
         } catch (Throwable $e) {
             // Audit-write failure (the service reverted the delete) or any
             // other vault error: the record is preserved.

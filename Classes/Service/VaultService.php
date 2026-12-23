@@ -37,6 +37,7 @@ use Netresearch\NrVault\Event\SecretUpdatedEvent;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -1439,7 +1440,13 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     private function dispatchMutationEvent(object $event): void
     {
         $dispatch = function () use ($event): void {
-            $this->eventDispatcher?->dispatch($event);
+            try {
+                $this->eventDispatcher?->dispatch($event);
+            } catch (Throwable $e) {
+                // The change is committed: the caller must be able to tell
+                // this from a change that failed.
+                throw MutationNotificationException::forListenerFailure($e);
+            }
         };
         if ($this->mutationTransaction?->isActive() === true) {
             $this->mutationTransaction->afterCommit($dispatch);

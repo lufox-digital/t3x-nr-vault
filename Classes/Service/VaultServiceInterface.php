@@ -14,6 +14,7 @@ use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -54,6 +55,7 @@ interface VaultServiceInterface
      * @throws EncryptionException             If encryption fails
      * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it. Nothing was written on the local adapter and on the
      *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
+     * @throws MutationNotificationException   If a listener of the event threw. The secret is stored
      */
     public function store(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -81,10 +83,11 @@ interface VaultServiceInterface
      * @param string               $secret     The secret value to store
      * @param array<string, mixed> $options    As for `store()`
      *
-     * @throws SecretAlreadyExistsException If a secret already holds the identifier
-     * @throws ValidationException          If identifier is invalid or a new namespace lacks its exact configured site
-     * @throws AccessDeniedException        If the current user may not create secrets
-     * @throws EncryptionException          If encryption fails
+     * @throws SecretAlreadyExistsException  If a secret already holds the identifier
+     * @throws ValidationException           If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws AccessDeniedException         If the current user may not create secrets
+     * @throws EncryptionException           If encryption fails
+     * @throws MutationNotificationException If a listener of the event threw. The secret is stored
      */
     public function create(string $identifier, #[SensitiveParameter] string $secret, array $options = []): void;
 
@@ -143,6 +146,7 @@ interface VaultServiceInterface
      * @throws AccessDeniedException           If current user lacks permission
      * @throws ConcurrentModificationException If another write changed the secret after it was read here (code 1797544803). Nothing was deleted when the conflict is detected before an external
      *                                         value is destroyed (the local adapter, and a stale revision found at the first read); the HashiCorp and AWS adapters destroy the backing value before the registry's conditional delete, so a conflict found there gives no such guarantee and the backing state may need to be verified. A delete that races a store on an external adapter can remove the winner's value, see https://github.com/lufox-digital/t3x-nr-vault/issues/671
+     * @throws MutationNotificationException   If a listener of the event threw. The secret is deleted
      */
     public function delete(string $identifier, string $reason = ''): void;
 
@@ -178,6 +182,7 @@ interface VaultServiceInterface
      * @throws EncryptionException             If encryption fails
      * @throws ConcurrentModificationException If another write changed, disabled or deleted the secret after this one read it. Nothing was written on the local adapter and on the
      *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
+     * @throws MutationNotificationException   If a listener of the event threw. The secret is rotated
      */
     public function rotate(string $identifier, #[SensitiveParameter] string $newSecret, string $reason = ''): void;
 
