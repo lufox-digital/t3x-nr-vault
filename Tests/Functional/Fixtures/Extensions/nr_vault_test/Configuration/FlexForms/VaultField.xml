@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<T3DataStructure>
+    <sheets>
+        <sDEF>
+            <ROOT>
+                <type>array</type>
+                <el>
+                    <apiKey>
+                        <label>Key</label>
+                        <config>
+                            <type>input</type>
+                            <renderType>vaultSecret</renderType>
+                        </config>
+                    </apiKey>
+                </el>
+            </ROOT>
+        </sDEF>
+    </sheets>
+</T3DataStructure>

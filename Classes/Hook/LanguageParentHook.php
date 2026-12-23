@@ -17,12 +17,14 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\Bitmask\Permission;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Core\Utility\MathUtility;
 use WeakMap;
 
 use function count;
 use function in_array;
 use function is_array;
+use function is_string;
 use function sprintf;
 
 /**
@@ -233,8 +235,10 @@ final class LanguageParentHook
         }
 
         try {
+            // A version of another workspace holds what is not published yet.
+            $parent = $this->liveUidOf($table, $parent);
             $stored = $uid > 0 ? $this->rowOf($table, $uid)[$pointer] ?? 0 : 0;
-            if (is_numeric($stored) && $this->liveUidOf($table, $parent) === $this->liveUidOf($table, (int) $stored)) {
+            if (is_numeric($stored) && $parent === $this->liveUidOf($table, (int) $stored)) {
                 return $parent;
             }
 
@@ -263,8 +267,10 @@ final class LanguageParentHook
     }
 
     /**
-     * Whether one of these FlexForm columns has a vault field in the data
-     * structure of the row. A structure that cannot be read fails.
+     * Whether one of these FlexForm columns can have a vault field: in a data
+     * structure the TCA names, because the type of the parent can change, or in
+     * the one core builds for the row, which an extension can have changed. A
+     * structure of the row that cannot be read fails.
      *
      * @param list<string>         $columns
      * @param array<string, mixed> $row
@@ -274,6 +280,10 @@ final class LanguageParentHook
         $schema          = $this->tcaSchemaFactory->get($table);
         $schemaArguments = (new Typo3Version())->getMajorVersion() >= 14 ? [$schema] : [];
         foreach ($columns as $column) {
+            if ($this->isVaultFieldConfigured($table, $column)) {
+                return true;
+            }
+
             $identifier = $this->flexFormTools->getDataStructureIdentifier(['config' => $schema->getField($column)->getConfiguration()], $table, $column, $row, ...$schemaArguments);
             $structure  = $this->flexFormTools->parseDataStructureByIdentifier($identifier, ...$schemaArguments);
             $found      = false;
@@ -286,6 +296,35 @@ final class LanguageParentHook
         }
 
         return false;
+    }
+
+    private function isVaultFieldConfigured(string $table, string $column): bool
+    {
+        /** @var array<string, array{columns?: array<string, array<string, mixed>>, types?: array<array-key, array{columnsOverrides?: array<string, array<string, mixed>>}>}> $tca */
+        $tca        = $GLOBALS['TCA'] ?? [];
+        $structures = [$tca[$table]['columns'][$column]['config'] ?? null];
+        foreach ($tca[$table]['types'] ?? [] as $type) {
+            $structures[] = $type['columnsOverrides'][$column]['config'] ?? null;
+        }
+
+        $files = [];
+        $found = false;
+        $read  = static function (mixed $value) use (&$read, &$files, &$found): void {
+            if (!is_string($value) || $found) {
+                return;
+            }
+
+            $found = str_contains($value, 'vaultSecret');
+            preg_match_all('/FILE:([^<\s]+)/', $value, $matches);
+            foreach (array_diff($matches[1], $files) as $file) {
+                $files[] = $file;
+                $path    = GeneralUtility::getFileAbsFileName($file);
+                $read($path !== '' && is_file($path) ? file_get_contents($path) : '');
+            }
+        };
+        array_walk_recursive($structures, $read);
+
+        return $found;
     }
 
     /**
@@ -307,7 +346,7 @@ final class LanguageParentHook
 
             if (preg_match('/^(?:(\w+)_)?([1-9]\d*)$/D', $item, $match) === 1 && ($match[1] === '' || isset($tca[$match[1]]))) {
                 $records[] = (int) $match[2];
-            } elseif (preg_match('/^NEW[A-Za-z0-9.]+$/D', $item) === 1 && $this->isCreatedByThisRun($table, $item, $dataHandler)) {
+            } elseif (preg_match('/^NEW[A-Za-z0-9.-]+$/D', $item) === 1 && $this->isCreatedByThisRun($table, $item, $dataHandler)) {
                 $records[] = $item;
             } else {
                 return null;
@@ -389,6 +428,11 @@ final class LanguageParentHook
         $languageField = $tca[$table]['ctrl']['languageField'] ?? '';
         if ($language !== null && isset($row[$languageField])) {
             $row[$languageField] = $language;
+        }
+
+        // A record that exists only in a workspace belongs to that workspace.
+        if (!in_array($this->intOf($row, 't3ver_wsid', 0), [0, $backendUser->workspace], true)) {
+            return false;
         }
 
         if ($row === [] || !$backendUser->check('tables_modify', $table) || !$this->hasRecordAccess($table, $row, $backendUser)) {
