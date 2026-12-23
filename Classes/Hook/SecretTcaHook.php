@@ -371,8 +371,7 @@ final class SecretTcaHook
         // secret_input never calls store() — secret_input is optional, so
         // that is a plain FormEngine save, not an edge case. Without this
         // gate such a create bypassed secret.create entirely: the row landed,
-        // owner_uid was forced to its unauthorized creator by
-        // enforcePrivilegedColumnPolicy(), and a SUCCESS `create` entry went
+        // owner_uid was set to its unauthorized creator, and a SUCCESS `create` entry went
         // into the tamper-evident chain for an operation nobody was allowed
         // to perform. The identifier stayed squatted, so the next legitimate
         // non-admin creator failed canWrite() against the row.
@@ -488,6 +487,8 @@ final class SecretTcaHook
     }
 
     /**
+     * A new record gets its owner here, see below.
+     *
      * A form edit of an existing row moves the revision before DataHandler
      * writes it, so a store that read the row before the edit and writes while
      * the edit is running is refused (#576). It runs here and not in
@@ -503,9 +504,16 @@ final class SecretTcaHook
         string $status,
         string $table,
         string|int $id,
-        array &$fieldArray, // NOSONAR: part of the fixed DataHandler hook signature, unused here
+        array &$fieldArray,
         DataHandler $dataHandler,
     ): void {
+        // Who is no administrator owns what he creates, whatever he submits or
+        // a TCAdefaults setting says. Core has filtered the exclude fields and
+        // filled in the defaults by now, so the value reaches the row.
+        if ($status === 'new' && $table === self::TABLE && !$this->accessControlService->isCurrentActorAdmin()) {
+            $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
+        }
+
         if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {
             return;
         }
@@ -961,7 +969,7 @@ final class SecretTcaHook
      * Remove an empty placeholder only. A failed compensation can leave
      * a published external secret that still needs its row. An empty row
      * squats the identifier under an owner_uid that
-     * enforcePrivilegedColumnPolicy() has just forced to the refused
+     * processDatamap_postProcessFieldArray() has just set to the refused
      * creator, so every later legitimate non-admin create of that identifier
      * fails canWrite() against it. Its ACL relation rows are purged in
      * processDatamap_afterAllOperations(), which core calls after the
@@ -1777,10 +1785,10 @@ final class SecretTcaHook
      *
      * Policy (default-DENY for the ambiguous delegation case):
      *  - Admin / system maintainer: unrestricted (no coercion).
-     *  - NEW record by a non-admin: owner_uid is forced to the current backend
-     *    user (the submitted value is not trusted); the other privileged
-     *    columns are left as submitted (a creator legitimately scopes the
-     *    secret they own).
+     *  - NEW record by a non-admin: processDatamap_postProcessFieldArray() sets
+     *    owner_uid to the current backend user (the submitted value is not
+     *    trusted); the other privileged columns are left as submitted (a
+     *    creator legitimately scopes the secret they own).
      *  - EXISTING record edited by the owner holding secret.manage_policy:
      *    unrestricted.
      *  - Anyone else: every privileged column is dropped and, when it
@@ -1815,13 +1823,8 @@ final class SecretTcaHook
         $isNew = str_starts_with((string) $id, 'NEW');
 
         if ($isNew) {
-            // A non-admin creator owns what they create: force owner_uid to the
-            // current backend user. Set it unconditionally — owner_uid is an
-            // excludefield, so a creator lacking that grant submits no value at
-            // all, and a conditional set would leave the column 0 (ownerless),
-            // locking the creator out of managing their own new secret.
-            $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
-
+            // The owner is set in processDatamap_postProcessFieldArray(): core
+            // still drops the exclude fields the user has no grant for.
             return true;
         }
 

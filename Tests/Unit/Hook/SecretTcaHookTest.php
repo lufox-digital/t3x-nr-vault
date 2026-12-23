@@ -540,18 +540,19 @@ final class SecretTcaHookTest extends TestCase
             $dataHandler,
         );
 
-        // owner_uid must be forced to the current backend user (7), not 42.
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        $hook->processDatamap_postProcessFieldArray('new', 'tx_nrvault_secret', 'NEW123', $fieldArray, $dataHandler);
+        // owner_uid must be the current backend user (7), not 42.
         self::assertSame(7, $fieldArray['owner_uid']);
     }
 
     #[Test]
     public function nonAdminCreatingNewRecordWithoutOwnerUidStillGetsForcedOwnership(): void
     {
-        // Regression: owner_uid is an excludefield, so a non-admin creator who
-        // lacks that grant submits no owner_uid at all. The hook must STILL
-        // force ownership to the current user — otherwise the column defaults
-        // to 0 (ownerless) and the creator cannot manage their own secret.
+        // owner_uid is an excludefield, so a non-admin creator who lacks that
+        // grant submits no owner_uid, and core drops it between the two hooks.
+        // The creator must own the secret all the same: with the default 0
+        // (ownerless) he cannot manage it.
         $accessControl = $this->createMock(AccessControlServiceInterface::class);
         $accessControl->method('isCurrentActorAdmin')->willReturn(false);
         $accessControl->method('getCurrentActorUid')->willReturn(7);
@@ -579,7 +580,25 @@ final class SecretTcaHookTest extends TestCase
         );
 
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        unset($fieldArray['owner_uid']);
+        $hook->processDatamap_postProcessFieldArray('new', 'tx_nrvault_secret', 'NEW123', $fieldArray, $dataHandler);
         self::assertSame(7, $fieldArray['owner_uid']);
+    }
+
+    /**
+     * Records of other tables can have a column of that name.
+     */
+    #[Test]
+    public function theOwnerIsSetInNewSecretsOnly(): void
+    {
+        $hook        = $this->hookForNonAdmin(7);
+        $fieldArray  = ['owner_uid' => 42];
+        $dataHandler = self::createStub(DataHandler::class);
+
+        $hook->processDatamap_postProcessFieldArray('new', 'tx_other', 'NEW123', $fieldArray, $dataHandler);
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $dataHandler);
+
+        self::assertSame(['owner_uid' => 42], $fieldArray);
     }
 
     #[Test]
@@ -867,8 +886,6 @@ final class SecretTcaHookTest extends TestCase
 
         self::assertIsArray($fieldArray);
         self::assertSame('allowed_identifier', $fieldArray['identifier']);
-        // ... and the creator owns what they created.
-        self::assertSame(7, $fieldArray['owner_uid']);
         self::assertSame([], $messages);
     }
 
