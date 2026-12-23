@@ -249,11 +249,12 @@ final class LanguageParentHook
                 return $parent;
             }
 
-            if (!$columns['vault'] && !$this->haveVaultElements($table, $columns['flex'], $row)) {
+            // First: a data structure that cannot be read does not matter then.
+            if ($this->mayEdit($table, $row, $copy['language'] ?? null, $dataHandler->BE_USER)) {
                 return $parent;
             }
 
-            if ($this->mayEdit($table, $row, $copy['language'] ?? null, $dataHandler->BE_USER)) {
+            if (!$columns['vault'] && !$this->haveVaultElements($table, $columns['flex'], $row)) {
                 return $parent;
             }
 
