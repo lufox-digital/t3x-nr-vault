@@ -31,6 +31,9 @@ final class VaultMutationTransaction
 
     private bool $active = false;
 
+    /** @var (callable():void)|null */
+    private $lastStep;
+
     /** @var list<callable():void> */
     private array $committedActions = [];
 
@@ -72,6 +75,30 @@ final class VaultMutationTransaction
     }
 
     /**
+     * Run $change with $step as the last part of the transaction that its first
+     * mutation opens: the step sees what the mutation wrote, and a step that
+     * throws rolls the mutation back. A change that never opens one (a custom
+     * adapter) does not run the step.
+     *
+     * @template T
+     *
+     * @param callable():void $step
+     * @param callable():T    $change
+     *
+     * @return T
+     */
+    public function withLastStep(callable $step, callable $change): mixed
+    {
+        $this->lastStep = $step;
+
+        try {
+            return $change();
+        } finally {
+            $this->lastStep = null;
+        }
+    }
+
+    /**
      * @param callable():void $mutation
      */
     public function run(callable $mutation): void
@@ -104,11 +131,17 @@ final class VaultMutationTransaction
         // On MySQL/PostgreSQL the session lock remains held through the
         // OUTERMOST commit.
         $this->acquireAuditLock($connection, $isSQLite, true);
-        $this->active = true;
-        $failure      = null;
+        $this->active   = true;
+        $failure        = null;
+        $lastStep       = $this->lastStep;
+        $this->lastStep = null;
 
         try {
             $mutation();
+            if ($lastStep !== null) {
+                $lastStep();
+            }
+
             $this->commitAuditLock($connection, $isSQLite);
         } catch (Throwable $e) {
             $failure = $e;

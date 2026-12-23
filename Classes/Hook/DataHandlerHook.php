@@ -451,8 +451,11 @@ final class DataHandlerHook
                 $rollbackValue = $draftWrite['restore'];
             }
 
-            $undoDraft = $draftWrite !== null ? $this->prepareDraft($table, $fieldName, $uid, $draftWrite, $pending, $dataHandler) : null;
-            if ($draftWrite !== null && !$undoDraft instanceof Closure) {
+            // A clear is recorded before the draft it replaces is deleted: a
+            // record that names a deleted draft could not be published.
+            $isStagedClear = $draftWrite !== null && $pending->value === '';
+            $undoClear     = $isStagedClear ? $this->recordClear($table, $fieldName, $uid, $draftWrite, $dataHandler) : null;
+            if ($isStagedClear && !$undoClear instanceof Closure) {
                 continue;
             }
 
@@ -503,10 +506,16 @@ final class DataHandlerHook
 
             // The first draft of a change is a new secret: it is created under
             // the right to rotate the live secret that assertMayStage() checked,
-            // not under a separate right to create secrets.
-            $error = $draftWrite !== null && $draftWrite['created'] && $pending->value !== ''
-                ? $this->workspaceDrafts->stageScope($pending->identifier, $persist)
-                : $persist();
+            // not under a separate right to create secrets. A secret of the
+            // version that becomes the draft is rotated under its own access and
+            // takes the access of the live secret with the new value.
+            $accessCopied = false;
+            $error        = match (true) {
+                $draftWrite === null || $isStagedClear => $persist(),
+                $draftWrite['created']                 => $this->workspaceDrafts->stageScope($pending->identifier, $persist),
+                $draftWrite['copyAccess']              => $this->workspaceDrafts->rotateTakingAccess($draftWrite['liveIdentifier'], $pending->identifier, $persist, $accessCopied),
+                default                                => $persist(),
+            };
 
             if ($error instanceof Throwable) {
                 /** @phpstan-ignore method.internal */
@@ -518,15 +527,15 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
-                if ($undoDraft instanceof Closure) {
-                    $this->undoDraft($undoDraft, $table, $fieldName, $uid, $dataHandler);
+                if ($undoClear instanceof Closure) {
+                    $this->undoClear($undoClear, $table, $fieldName, $uid, $dataHandler);
                 }
 
                 continue;
             }
 
-            if ($draftWrite !== null && $pending->value !== '') {
-                $this->recordDraft($table, $fieldName, $uid, $draftWrite, $pending->identifier, $dataHandler);
+            if ($draftWrite !== null && !$isStagedClear) {
+                $this->recordDraft($table, $fieldName, $uid, $draftWrite, $pending->identifier, $draftWrite['copyAccess'] && !$accessCopied, $dataHandler);
             }
 
             if ($pending->replacedIdentifier !== '') {
@@ -1399,52 +1408,35 @@ final class DataHandlerHook
     }
 
     /**
-     * What a draft write needs before the vault is changed, so that a failure
-     * here leaves the draft and its record as they were:
-     *
-     * - a clear is recorded before the draft it replaces is deleted,
-     * - a secret of the version that becomes the draft takes the access of the
-     *   live secret before it is rotated. The editor must be allowed to rotate
-     *   it as it is; the access of the live secret does not grant that.
-     *
-     * Returns what undoes this step when the change of the vault fails, null
-     * where the write was given up and the error logged.
+     * Record a clear made in the workspace. Returns what puts the earlier
+     * record back when the draft cannot be deleted, null where the clear was
+     * given up and the error logged: the version then holds its draft again.
      *
      * @param array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool} $draftWrite
      *
      * @return (Closure(): void)|null
      */
-    private function prepareDraft(string $table, string $fieldName, int $uid, array $draftWrite, PendingSecret $pending, DataHandler $dataHandler): ?Closure
+    private function recordClear(string $table, string $fieldName, int $uid, array $draftWrite, DataHandler $dataHandler): ?Closure
     {
         try {
-            if ($pending->value === '') {
-                return $this->workspaceDrafts->recordClear($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $uid, $draftWrite['liveIdentifier'], $draftWrite['liveVersion']);
-            }
-
-            if ($draftWrite['copyAccess'] && !$draftWrite['created']) {
-                $this->workspaceDrafts->assertMayStage($pending->identifier, false);
-
-                return $this->workspaceDrafts->copyAccess($draftWrite['liveIdentifier'], $pending->identifier);
-            }
+            return $this->workspaceDrafts->recordClear($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $uid, $draftWrite['liveIdentifier'], $draftWrite['liveVersion']);
         } catch (Throwable $e) {
             $this->rollBackField($table, $uid, $fieldName, $draftWrite['restore']);
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_prepare', 'The change of field "' . $fieldName . '" was not saved, and what the workspace holds for it is unchanged.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_clear_record', 'Field "' . $fieldName . '" was not cleared, and what the workspace holds for it is unchanged.');
 
             return null;
         }
-
-        return static function (): void {};
     }
 
     /**
-     * @param Closure(): void $undoDraft what prepareDraft() returned
+     * @param Closure(): void $undoClear what recordClear() returned
      */
-    private function undoDraft(Closure $undoDraft, string $table, string $fieldName, int $uid, DataHandler $dataHandler): void
+    private function undoClear(Closure $undoClear, string $table, string $fieldName, int $uid, DataHandler $dataHandler): void
     {
         try {
-            $undoDraft();
+            $undoClear();
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_undo', 'The change of field "' . $fieldName . '" was not saved, but what the workspace recorded for it, or the access of its staged secret, could not be put back.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_undo', 'Field "' . $fieldName . '" was not cleared, but what the workspace recorded for it could not be put back; publishing the version keeps the live secret.');
         }
     }
 
@@ -1456,22 +1448,27 @@ final class DataHandlerHook
      * A draft this write created first takes the live secret's owner, groups
      * and frontend flag: another editor of the workspace may change or clear
      * it. Where that fails, the draft is deleted before anything is recorded,
-     * so what the workspace recorded for the field earlier stays.
+     * so what the workspace recorded for the field earlier stays. A secret the
+     * version held itself has its new value by then and keeps it.
      *
      * @param array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool} $draftWrite
      */
-    private function recordDraft(string $table, string $fieldName, int $uid, array $draftWrite, string $identifier, DataHandler $dataHandler): void
+    private function recordDraft(string $table, string $fieldName, int $uid, array $draftWrite, string $identifier, bool $copyAccess, DataHandler $dataHandler): void
     {
-        if ($draftWrite['created']) {
-            try {
+        try {
+            if ($copyAccess) {
                 $this->workspaceDrafts->copyAccess($draftWrite['liveIdentifier'], $identifier);
-            } catch (Throwable $e) {
+            }
+        } catch (Throwable $e) {
+            if ($draftWrite['created']) {
                 $this->rollBackField($table, $uid, $fieldName, $draftWrite['restore']);
                 $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_access', 'The change of field "' . $fieldName . '" was not saved: the access of the live secret could not be copied to it.');
                 $this->discardNewDraft($table, $fieldName, $uid, $identifier, $dataHandler);
 
                 return;
             }
+
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_access', 'The change of field "' . $fieldName . '" was saved, but the access of the live secret could not be copied to it: only those who had access to the secret of this version can change it.');
         }
 
         try {

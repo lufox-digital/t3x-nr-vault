@@ -3607,11 +3607,13 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
-     * The version's own secret gets the access of the live secret before it is
-     * rotated. A rotation that fails gives it its earlier access back.
+     * The version's own secret is rotated under its own access. The access of
+     * the live secret comes with or after the new value, never before it, so
+     * the old value is not readable with it.
      */
     #[Test]
-    public function aReusedDraftThatCannotBeRotatedGetsItsAccessBack(): void
+    #[DataProvider('rotationOutcomeProvider')]
+    public function aReusedDraftTakesTheAccessOnlyWithItsNewValue(bool $rotationFails): void
     {
         $ownId  = '01937b6e-4b6c-7abc-8def-0123456789ff';
         $own    = new Secret(identifier: $ownId, ownerUid: 7, metadata: ['table' => 'tx_test', 'field' => 'api_key', 'uid' => 5]);
@@ -3634,13 +3636,27 @@ final class DataHandlerHookTest extends TestCase
         $result->method('fetchAssociative')->willReturnOnConsecutiveCalls($version, ['api_key' => self::EXISTING_UUID], $version, false, $version, $version, $version);
         $result->method('fetchOne')->willReturn(0);
         $this->stubRowQueryBuilder($result);
-        $this->vaultService->expects(self::once())->method('rotate')->with($ownId)->willThrowException(new VaultException('rotate failed'));
+        $this->vaultService->expects(self::once())->method('rotate')->with($ownId)->willReturnCallback(static function () use (&$owners, $rotationFails): void {
+            self::assertSame([], $owners, 'The access is unchanged when the value is rotated');
+            if ($rotationFails) {
+                throw new VaultException('rotate failed', 1798052404);
+            }
+        });
 
         $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => $ownId, '_vault_checksum' => 'checksum']];
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
         $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
 
-        self::assertSame([1, 7], $owners, 'The access of the live secret, then its own again');
+        self::assertSame($rotationFails ? [] : [1], $owners);
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function rotationOutcomeProvider(): iterable
+    {
+        yield 'the value is rotated' => [false];
+        yield 'the rotation fails' => [true];
     }
 
     /**
