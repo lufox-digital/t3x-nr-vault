@@ -208,6 +208,7 @@ final class DataHandlerHook
         private readonly WorkspaceDiscardCleanup $workspaceDiscardCleanup,
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceSecretDrafts $workspaceDrafts,
+        private readonly ReplacedSecretCleanup $replacedSecretCleanup,
     ) {
         $this->pendingSecrets       = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
@@ -255,16 +256,18 @@ final class DataHandlerHook
      */
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        $this->replacedSecretCleanup->reset($dataHandler);
         unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
     }
 
     /**
-     * Forget what the records of this data map run submitted, and the secrets
-     * of records core did not write: a DataHandler object can run another data
-     * map.
+     * Delete the secrets the records of this data map run replaced. Forget what
+     * they submitted, and the secrets of records core did not write: a
+     * DataHandler object can run another data map.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        $this->replacedSecretCleanup->settle($dataHandler);
         unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
     }
 
@@ -358,6 +361,12 @@ final class DataHandlerHook
                 $pending = $staged['pending'];
             }
 
+            // The secret a retype replaces is deleted once the run is over, but
+            // only when it is the one the record itself stores.
+            if ($pending->replacedIdentifier !== '' && !$this->isStoredIdentifier($table, $fieldName, $pending->replacedIdentifier, $id, $dataHandler)) {
+                $pending = PendingSecret::createNew($pending->value, $pending->identifier);
+            }
+
             // An update acts on the identifier the record itself stores, never on
             // the one the form submits: a foreign identifier would rotate or
             // delete another record's secret.
@@ -427,8 +436,9 @@ final class DataHandlerHook
             // Roll back the dangling UUID - clear the field so no orphan
             // reference remains. New records always clear (no prior value);
             // updates keep the prior identifier IFF a prior checksum was
-            // captured (i.e. the old secret actually existed).
-            $rollbackValue = '';
+            // captured (i.e. the old secret actually existed). A retype goes
+            // back to the secret it would have replaced.
+            $rollbackValue = $pending->replacedIdentifier;
             if (!$pending->isNew && $pending->originalChecksum !== '') {
                 $rollbackValue = $pending->identifier;
             }
@@ -506,6 +516,10 @@ final class DataHandlerHook
 
             if ($draftWrite !== null) {
                 $this->recordDraft($table, $fieldName, $uid, $draftWrite, $pending->value !== '' ? $pending->identifier : '', $dataHandler);
+            }
+
+            if ($pending->replacedIdentifier !== '') {
+                $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $fieldName, $pending->replacedIdentifier, false);
             }
 
             if ($pending->value === '' && $pending->identifier !== '' && $draftWrite === null) {
@@ -939,6 +953,25 @@ final class DataHandlerHook
         }
 
         return false;
+    }
+
+    /**
+     * Does the record itself store this submitted identifier in the field? A
+     * failing lookup is logged and counts as no.
+     */
+    private function isStoredIdentifier(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler): bool
+    {
+        if (!$dataHandler instanceof DataHandler || !is_numeric($id)) {
+            return false;
+        }
+
+        try {
+            return $this->storedValueOf($table, $fieldName, (int) $id, $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler)) === $identifier;
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'replaced_identifier_lookup', 'The secret that the new value of field "' . $fieldName . '" replaces was not deleted and stays in the vault.');
+
+            return false;
+        }
     }
 
     /**

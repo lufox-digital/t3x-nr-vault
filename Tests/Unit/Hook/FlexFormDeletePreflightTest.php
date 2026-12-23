@@ -1025,6 +1025,7 @@ final class FlexFormDeletePreflightTest extends TestCase
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
+            $this->cleanupOfReplacedSecrets($this->vault, $logger),
         );
     }
 }

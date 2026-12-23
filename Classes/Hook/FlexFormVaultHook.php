@@ -145,6 +145,7 @@ final class FlexFormVaultHook
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
         private readonly RecordDeleteCleanup $recordDeleteCleanup,
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
+        private readonly ReplacedSecretCleanup $replacedSecretCleanup,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
@@ -233,16 +234,19 @@ final class FlexFormVaultHook
      */
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        $this->replacedSecretCleanup->reset($dataHandler);
         unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
     }
 
     /**
-     * Called after a data map run: what the default records stored before
+     * Called after a data map run: the secrets its records replaced are deleted
+     * now that every record is written. What the default records stored before
      * their writes is only valid for that run, and a DataHandler object can run
      * another data map.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        $this->replacedSecretCleanup->settle($dataHandler);
         unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
     }
 
@@ -1537,13 +1541,15 @@ final class FlexFormVaultHook
         // the existing one. See PendingSecretExtractor::extract() for the full
         // empty-value rationale — this mirrors it for FlexForm-embedded fields.
         if ($secretValue !== '') {
-            $isNewSecret = $existingIdentifier === '' || $originalChecksum === '';
+            $isNewSecret        = $existingIdentifier === '' || $originalChecksum === '';
+            $replacedIdentifier = '';
             if ($isNewSecret) {
                 // A first secret names no identifier to compare, but the column
                 // is written back onto the stored XML: read it, so an unreadable
                 // one leaves the column and the vault unchanged. A new record
-                // has none and reads as empty.
-                $storedIdentifier();
+                // has none and reads as empty. A retype names the secret it
+                // replaces, which counts only when this position stores it.
+                $replacedIdentifier = $storedIdentifier() === $existingIdentifier ? $existingIdentifier : '';
             }
 
             // In a workspace the write goes to a version, and publishing never
@@ -1563,6 +1569,7 @@ final class FlexFormVaultHook
                     $fieldPath,
                     $secretValue,
                     $vaultIdentifier,
+                    $replacedIdentifier,
                 )
                 : FlexFormPendingSecret::createUpdate(
                     $flexFieldName,
@@ -2065,6 +2072,9 @@ final class FlexFormVaultHook
                         ['sheet' => $pending->sheet, 'fieldPath' => $pending->fieldPath],
                     ),
                 ]);
+                if ($pending->replacedIdentifier !== '') {
+                    $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
+                }
             } else {
                 $this->vaultService->rotate($pending->identifier, $pending->value, 'FlexForm field updated');
             }
