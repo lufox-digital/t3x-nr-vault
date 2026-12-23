@@ -25,6 +25,7 @@ use Symfony\Component\Process\Process;
 use TYPO3\CMS\Core\Core\Environment;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use TYPO3\CMS\Workspaces\Event\AfterRecordPublishedEvent;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
@@ -227,6 +228,10 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     #[DataProvider('discardedVersions')]
     public function aDiscardAfterAFailedPublishLeavesNoDraftBehind(bool $translated, string $command): void
     {
+        if ($command !== 'flush' && (new Typo3Version())->getMajorVersion() < 14) {
+            self::markTestSkipped('TYPO3 13.4 has no "discard" command; it discards with the version command');
+        }
+
         $table = $translated ? self::TRANSLATED_TABLE : self::TABLE;
         if ($translated) {
             [$liveUid, $translationUid, $liveId] = $this->createTranslatedRecord();
