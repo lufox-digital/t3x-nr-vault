@@ -65,6 +65,22 @@ final class RecordId
     }
 
     /**
+     * The uid a field that points at a language parent or a translation source
+     * names, as core reads it to synchronise a translation: a uid, or a table
+     * and a uid. 0 for none and for a record of the same run.
+     */
+    public static function uidOfPointer(mixed $value): int
+    {
+        if (!is_scalar($value) || str_starts_with((string) $value, 'NEW')) {
+            return 0;
+        }
+
+        $parts = explode('_', (string) $value);
+
+        return self::uidOf(end($parts));
+    }
+
+    /**
      * The uid in the value of a command, such as "swapWith". Core casts it.
      */
     public static function uidOfCommandValue(mixed $value): int

@@ -37,6 +37,9 @@ final class RecordIdTest extends AbstractVaultFunctionalTestCase
 
     private const FLEX_TABLE = 'tx_nrvaulttest_flex';
 
+    /** The vault field is shared by translations. */
+    private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
+
     private const EDITOR = 4;
 
     private const GROUP = 31;
@@ -56,8 +59,8 @@ final class RecordIdTest extends AbstractVaultFunctionalTestCase
         parent::setUp();
 
         $this->getConnectionPool()->getConnectionForTable('be_groups')->update('be_groups', [
-            'tables_modify'      => implode(',', [self::SECRET, self::TCA_TABLE, self::FLEX_TABLE]),
-            'non_exclude_fields' => self::TCA_TABLE . ':api_key,' . self::FLEX_TABLE . ':settings',
+            'tables_modify'      => implode(',', [self::SECRET, self::TCA_TABLE, self::FLEX_TABLE, self::TRANSLATED_TABLE]),
+            'non_exclude_fields' => self::TCA_TABLE . ':api_key,' . self::FLEX_TABLE . ':settings,' . self::TRANSLATED_TABLE . ':api_token',
         ], ['uid' => self::GROUP]);
         $this->getConnectionPool()->getConnectionForTable('be_users')->update('be_users', ['workspace_perms' => 1], ['uid' => self::EDITOR]);
         $this->setUpBackendUser(1);
@@ -124,6 +127,34 @@ final class RecordIdTest extends AbstractVaultFunctionalTestCase
         self::assertIsString($new);
         self::assertStringNotContainsString($flexIdentifier, $new);
         self::assertSame($before, [$this->stateOf($tcaIdentifier), $this->stateOf($flexIdentifier), $this->rowsOf(self::TCA_TABLE, ['*'], ['uid' => $tcaUid]), $this->rowsOf(self::FLEX_TABLE, ['*'], ['uid' => $flexUid])]);
+    }
+
+    /**
+     * A translation shares the secret of its parent. A new record is none,
+     * whatever translation its id contains.
+     */
+    #[Test]
+    #[DataProvider('ids')]
+    public function aNewRecordTakesNoSecretOfTheParentOfATranslation(string $id): void
+    {
+        $parent     = $this->newUid(self::TRANSLATED_TABLE, ['title' => 'Foreign', 'api_token' => 'foreign value']);
+        $identifier = $this->rowsOf(self::TRANSLATED_TABLE, ['api_token'], ['uid' => $parent])[0]['api_token'] ?? null;
+        self::assertIsString($identifier);
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TRANSLATED_TABLE);
+        $connection->insert(self::TRANSLATED_TABLE, ['pid' => 0, 'title' => 'Foreign translation', 'sys_language_uid' => 1, 'l10n_parent' => $parent, 'api_token' => $identifier]);
+        $translation = (int) $connection->lastInsertId();
+        $before      = $this->stateOf($identifier);
+        $this->setUpBackendUser(self::EDITOR);
+
+        $errors = $this->save(self::TRANSLATED_TABLE, sprintf($id, $translation), ['title' => 'New', 'api_token' => 'own value']);
+
+        self::assertSame('', $errors);
+        $own = $this->rowsOf(self::TRANSLATED_TABLE, ['api_token'], ['title' => 'New'])[0]['api_token'] ?? null;
+        self::assertIsString($own);
+        self::assertNotSame($identifier, $own);
+        $this->setUpBackendUser(1);
+        self::assertSame('own value', $this->get(VaultServiceInterface::class)->retrieve($own));
+        self::assertSame($before, $this->stateOf($identifier));
     }
 
     /**
