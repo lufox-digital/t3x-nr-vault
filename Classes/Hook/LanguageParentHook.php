@@ -9,46 +9,88 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
-use Netresearch\NrVault\Domain\Model\Secret;
-use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
-use Netresearch\NrVault\Utility\IdentifierValidator;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\Bitmask\Permission;
+use WeakMap;
 
+use function count;
 use function in_array;
 use function is_array;
-use function is_string;
+use function sprintf;
 
 /**
- * Refuses a new language parent that would bring a secret the user has no
- * right to (#674).
+ * Asks for the right to edit a record before another record takes it as its
+ * language parent, when translations share vault fields (#674).
  *
- * A translation shares the vault columns of its language parent: core copies
- * the parent's value into it in the same save that changes the pointer. The
- * record then names the parent's secret, and who may edit the record may change
- * that secret. So the user needs the right to edit the new parent when such a
- * column of it holds a secret. The same holds for the translation source, which
- * a synchronised column can follow instead.
+ * A translation shares such a field with its language parent: core copies the
+ * parent's value into it, in the save that sets the pointer and whenever the
+ * parent is saved later. The translation then names the parent's secret, and who
+ * may edit the translation may change that secret. The same holds for the
+ * translation source, which a synchronised field can follow instead. It does not
+ * matter whether the parent holds a secret now, because one can be entered
+ * later.
  *
  * The check runs before core copies anything. A refused pointer is taken out of
- * the submitted data, so the record keeps the parent it has, and the other
- * changes are saved.
+ * the submitted data, so an existing record keeps the parent it has, a new one
+ * gets none, and the other values are saved.
  *
- * Only changes of existing records are checked. Imports of the import tool are
- * left alone: it writes the pointers of records it has created itself.
+ * Two things are left alone. The import tool writes the pointers of records it
+ * has created itself. And when core copies or localises a record, it sets the
+ * pointer, not the user; for that it asks only for the right to see the page of
+ * the original.
  */
-final readonly class LanguageParentHook
+final class LanguageParentHook
 {
+    /** Commands in which core itself creates records with a language parent. */
+    private const DUPLICATION_COMMANDS = ['copy', 'localize', 'copyToLanguage', 'inlineLocalizeSynchronize'];
+
+    /** @var WeakMap<DataHandler, int> such commands that run */
+    private WeakMap $duplicationCommands;
+
     public function __construct(
-        private TcaSchemaFactory $tcaSchemaFactory,
-        private SecretRepositoryInterface $secretRepository,
-        private VaultFailureReporter $failureReporter,
-    ) {}
+        private readonly TcaSchemaFactory $tcaSchemaFactory,
+        private readonly FlexFormTools $flexFormTools,
+        private readonly VaultFailureReporter $failureReporter,
+    ) {
+        $this->duplicationCommands = new WeakMap();
+    }
+
+    /**
+     * No command of this DataHandler runs. One that threw was not ended.
+     */
+    public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        unset($this->duplicationCommands[$dataHandler]);
+    }
+
+    public function processCmdmap_preProcess(string $command, string $table, string|int $id, mixed $value, DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        if (in_array($command, self::DUPLICATION_COMMANDS, true)) {
+            $this->duplicationCommands[$dataHandler] = ($this->duplicationCommands[$dataHandler] ?? 0) + 1;
+        }
+    }
+
+    public function processCmdmap_postProcess(string $command, string $table, string|int $id, mixed $value, DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        if (!in_array($command, self::DUPLICATION_COMMANDS, true)) {
+            return;
+        }
+
+        $remaining = ($this->duplicationCommands[$dataHandler] ?? 0) - 1;
+        if ($remaining > 0) {
+            $this->duplicationCommands[$dataHandler] = $remaining;
+
+            return;
+        }
+
+        unset($this->duplicationCommands[$dataHandler]);
+    }
 
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
@@ -57,12 +99,19 @@ final readonly class LanguageParentHook
             return;
         }
 
+        $createdByCore = $this->isDuplicationPass($dataHandler);
         /** @phpstan-ignore property.internal */
         foreach ($dataHandler->datamap as $table => $records) {
             $table = (string) $table;
             foreach (is_array($records) ? $this->pointersOf($table) : [] as $pointer => $columns) {
                 foreach ($records as $id => $values) {
-                    if (is_numeric($id) && is_array($values) && isset($values[$pointer]) && $this->isRefused($table, (int) $id, $pointer, $values[$pointer], $columns, $dataHandler)) {
+                    // A duplication creates records; one that exists is checked
+                    // in every run.
+                    if (!is_array($values) || !isset($values[$pointer]) || ($createdByCore && !is_numeric($id))) {
+                        continue;
+                    }
+
+                    if ($this->isRefused($table, is_numeric($id) ? (int) $id : 0, $pointer, $values[$pointer], $columns, $dataHandler)) {
                         /** @phpstan-ignore property.internal */
                         unset($dataHandler->datamap[$table][$id][$pointer]);
                     }
@@ -72,12 +121,24 @@ final readonly class LanguageParentHook
     }
 
     /**
-     * The pointer fields of a table, and the columns that can hold vault
-     * identifiers and take their value from the record the pointer names. A
+     * Core's own copy instance runs inside another DataHandler and changes no
+     * texts. Nothing a user submits sets either, and a user's data map runs
+     * before the commands of the same request.
+     */
+    private function isDuplicationPass(DataHandler $dataHandler): bool
+    {
+        return count($this->duplicationCommands) > 0
+            && $dataHandler->dontProcessTransformations
+            && !$dataHandler->isOuterMostInstance();
+    }
+
+    /**
+     * The pointer fields of a table, and the columns that can hold a vault
+     * identifier and take their value from the record the pointer names. A
      * column whose translations may follow the parent counts whatever this
      * record follows now: that is a setting of the record itself.
      *
-     * @return array<string, non-empty-list<string>>
+     * @return array<string, array{vault: bool, flex: list<string>}> vault: a TCA vault field is among them
      */
     private function pointersOf(string $table): array
     {
@@ -85,19 +146,24 @@ final readonly class LanguageParentHook
             return [];
         }
 
-        $excluded     = [];
-        $synchronised = [];
+        $sharedWithParent = ['vault' => false, 'flex' => []];
+        $synchronised     = ['vault' => false, 'flex' => []];
         foreach ($this->tcaSchemaFactory->get($table)->getFields() as $field) {
             $configuration = $field->getConfiguration();
-            if (($configuration['renderType'] ?? '') !== 'vaultSecret' && ($configuration['type'] ?? '') !== 'flex') {
+            $isVaultField  = ($configuration['renderType'] ?? '') === 'vaultSecret';
+            if (!$isVaultField && ($configuration['type'] ?? '') !== 'flex') {
                 continue;
             }
 
-            $behaviour = $configuration['behaviour'] ?? null;
-            if (($configuration['l10n_mode'] ?? '') === 'exclude') {
-                $excluded[] = $field->getName();
-            } elseif (is_array($behaviour) && (bool) ($behaviour['allowLanguageSynchronization'] ?? false)) {
-                $synchronised[] = $field->getName();
+            $behaviour  = $configuration['behaviour'] ?? null;
+            $isExcluded = ($configuration['l10n_mode'] ?? '') === 'exclude';
+            $canFollow  = !$isExcluded && is_array($behaviour) && (bool) ($behaviour['allowLanguageSynchronization'] ?? false);
+            if ($isExcluded || $canFollow) {
+                $sharedWithParent = $this->withField($sharedWithParent, $field->getName(), $isVaultField);
+            }
+
+            if ($canFollow) {
+                $synchronised = $this->withField($synchronised, $field->getName(), $isVaultField);
             }
         }
 
@@ -105,10 +171,10 @@ final readonly class LanguageParentHook
         $tca      = $GLOBALS['TCA'] ?? [];
         $pointers = [];
         foreach ([
-            [$tca[$table]['ctrl']['transOrigPointerField'] ?? '', [...$excluded, ...$synchronised]],
+            [$tca[$table]['ctrl']['transOrigPointerField'] ?? '', $sharedWithParent],
             [$tca[$table]['ctrl']['translationSource'] ?? '', $synchronised],
         ] as [$pointer, $columns]) {
-            if ($pointer !== '' && $columns !== []) {
+            if ($pointer !== '' && ($columns['vault'] || $columns['flex'] !== [])) {
                 $pointers[$pointer] = $columns;
             }
         }
@@ -117,7 +183,20 @@ final readonly class LanguageParentHook
     }
 
     /**
-     * @param non-empty-list<string> $columns
+     * @param array{vault: bool, flex: list<string>} $columns
+     *
+     * @return array{vault: bool, flex: list<string>}
+     */
+    private function withField(array $columns, string $name, bool $isVaultField): array
+    {
+        return $isVaultField
+            ? ['vault' => true, 'flex' => $columns['flex']]
+            : ['vault' => $columns['vault'], 'flex' => [...$columns['flex'], $name]];
+    }
+
+    /**
+     * @param int                                    $uid     0 for a new record
+     * @param array{vault: bool, flex: list<string>} $columns
      */
     private function isRefused(string $table, int $uid, string $pointer, mixed $submitted, array $columns, DataHandler $dataHandler): bool
     {
@@ -126,26 +205,54 @@ final readonly class LanguageParentHook
             return false;
         }
 
+        $outcome = $uid > 0 ? 'The other changes are saved.' : 'The new record is saved without it.';
+
         try {
-            $stored = $this->rowsOf($table, $uid)[0][$pointer] ?? 0;
+            $stored = $uid > 0 ? $this->rowOf($table, $uid)[$pointer] ?? 0 : 0;
             $stored = is_numeric($stored) ? $this->liveUidOf($table, (int) $stored) : 0;
             foreach ($newParents as $newParent) {
                 if ($this->liveUidOf($table, $newParent) === $stored) {
                     continue;
                 }
 
-                $rows = $this->rowsOf($table, $newParent);
-                if ($this->holdSecret($rows, $columns) && !$this->mayEdit($table, $rows[0], $dataHandler->BE_USER)) {
-                    $this->logError($dataHandler, $table, $uid, 'The record was not assigned to another record as its translation: you may not edit that record, and it shares a vault secret with its translations. The other changes are saved.');
+                $row = $this->rowOf($table, $newParent);
+                if (($columns['vault'] || $this->haveVaultElements($table, $columns['flex'], $row)) && !$this->mayEdit($table, $row, $dataHandler->BE_USER)) {
+                    $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved: the record shares its vault fields with record %d of the same table then, and you may not edit that one. %s', $pointer, $newParent, $outcome));
 
                     return true;
                 }
             }
         } catch (Throwable $e) {
-            // A check that fails proves nothing: the record keeps its parent.
-            $this->logError($dataHandler, $table, $uid, 'The record was not assigned to another record as its translation, because the vault could not check it. The other changes are saved. ' . $this->failureReporter->report($e, ['table' => $table, 'uid' => $uid, 'field' => $pointer, 'operation' => 'language_parent']));
+            // A check that fails proves nothing.
+            $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved, because the vault could not check it. %s %s', $pointer, $outcome, $this->failureReporter->report($e, ['table' => $table, 'uid' => $uid, 'field' => $pointer, 'operation' => 'language_parent'])));
 
             return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether one of these FlexForm columns has a vault field in the data
+     * structure of the row. A structure that cannot be read fails.
+     *
+     * @param list<string>         $columns
+     * @param array<string, mixed> $row
+     */
+    private function haveVaultElements(string $table, array $columns, array $row): bool
+    {
+        $schema          = $this->tcaSchemaFactory->get($table);
+        $schemaArguments = (new Typo3Version())->getMajorVersion() >= 14 ? [$schema] : [];
+        foreach ($columns as $column) {
+            $identifier = $this->flexFormTools->getDataStructureIdentifier(['config' => $schema->getField($column)->getConfiguration()], $table, $column, $row, ...$schemaArguments);
+            $structure  = $this->flexFormTools->parseDataStructureByIdentifier($identifier, ...$schemaArguments);
+            $found      = false;
+            array_walk_recursive($structure, static function (mixed $value, string|int $key) use (&$found): void {
+                $found = $found || ($key === 'renderType' && $value === 'vaultSecret');
+            });
+            if ($found) {
+                return true;
+            }
         }
 
         return false;
@@ -179,23 +286,17 @@ final readonly class LanguageParentHook
 
     /**
      * What core reads for the uid: the version of the current workspace, where
-     * there is one, then the row itself.
+     * there is one, otherwise the row itself. Empty for a deleted record.
      *
-     * @return list<array<string, mixed>>
+     * @return array<string, mixed>
      */
-    private function rowsOf(string $table, int $uid): array
+    private function rowOf(string $table, int $uid): array
     {
         /** @phpstan-ignore method.internalClass */
-        $versions = [BackendUtility::getRecordWSOL($table, $uid), BackendUtility::getRecord($table, $uid)];
-        $rows     = [];
-        foreach ($versions as $row) {
-            if (is_array($row) && !in_array($row, $rows, true)) {
-                /** @var array<string, mixed> $row */
-                $rows[] = $row;
-            }
-        }
+        $row = BackendUtility::getRecordWSOL($table, $uid);
 
-        return $rows;
+        /** @phpstan-ignore return.type */
+        return is_array($row) ? $row : [];
     }
 
     private function liveUidOf(string $table, int $uid): int
@@ -207,50 +308,13 @@ final readonly class LanguageParentHook
     }
 
     /**
-     * Whether a column of these rows names an existing secret, as its whole
-     * value or, in a FlexForm, inside it.
-     *
-     * @param list<array<string, mixed>> $rows
-     * @param list<string>               $columns
-     */
-    private function holdSecret(array $rows, array $columns): bool
-    {
-        foreach ($rows as $row) {
-            foreach ($columns as $column) {
-                $value = $row[$column] ?? null;
-                if (!is_string($value) || $value === '') {
-                    continue;
-                }
-
-                foreach (IdentifierValidator::looksLikeVaultIdentifier($value) ? [$value] : $this->identifiersIn($value) as $identifier) {
-                    if ($this->secretRepository->findByIdentifierIncludingDisabled($identifier) instanceof Secret) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * @return list<string>
-     */
-    private function identifiersIn(string $value): array
-    {
-        preg_match_all('/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i', $value, $matches);
-
-        return array_values(array_unique($matches[0]));
-    }
-
-    /**
      * The rights core asks for before it changes the record.
      *
      * @param array<string, mixed> $row
      */
     private function mayEdit(string $table, array $row, BackendUserAuthentication $backendUser): bool
     {
-        if (!$backendUser->check('tables_modify', $table) || !$this->hasRecordAccess($table, $row, $backendUser)) {
+        if ($row === [] || !$backendUser->check('tables_modify', $table) || !$this->hasRecordAccess($table, $row, $backendUser)) {
             return false;
         }
 
@@ -283,7 +347,7 @@ final readonly class LanguageParentHook
             return $backendUser->recordEditAccessInternals($table, $row);
         }
 
-        /** @phpstan-ignore method.internal, property.internalClass */
+        /** @phpstan-ignore method.internal, property.internalClass, method.notFound, property.nonObject, return.type */
         return $backendUser->checkRecordEditAccess($table, $row)->isAllowed;
     }
 
