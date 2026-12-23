@@ -26,10 +26,11 @@ trait EventListenerTrait
     {
         $container = $this->getContainer();
         self::assertInstanceOf(Container::class, $container);
-        $container->set('test.listener.' . md5($event), $listener);
+        $service = 'test.listener.' . $event;
+        $container->set($service, $listener);
         /** @phpstan-ignore classConstant.internalClass */
         $provider = $this->get(ListenerProvider::class);
         /** @phpstan-ignore method.internal */
-        $provider->addListener($event, 'test.listener.' . md5($event));
+        $provider->addListener($event, $service);
     }
 }
