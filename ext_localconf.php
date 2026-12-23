@@ -12,6 +12,7 @@ use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\LanguageParentHook;
+use Netresearch\NrVault\Hook\NewRecordUidHook;
 use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\VaultPermission;
@@ -56,6 +57,10 @@ defined('TYPO3') || exit;
     ];
 
     // DataHandler hooks for TCA vaultSecret field operations
+    // First: the hooks below store and clean up for the uid of a new record
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = NewRecordUidHook::class;
+
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
         = DataHandlerHook::class;
 

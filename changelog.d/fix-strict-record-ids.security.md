@@ -1,0 +1,2 @@
+- The vault hooks read the id of a record as TYPO3 does. Where they read it differently, they checked the rights of another record than the one TYPO3 wrote: a new record could take over the vault secret of a record the user may not edit, and a user who may change a secret record, but not rotate or delete it, could cause that record to be removed. All hooks use one function for it now (#706).
+- A clean-up after a failed creation touches only the record that the same save has created. When TYPO3 creates no record, no secret is stored for it (#706).

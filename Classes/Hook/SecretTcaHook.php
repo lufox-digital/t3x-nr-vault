@@ -20,6 +20,7 @@ use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
+use Netresearch\NrVault\Utility\RecordId;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Database\Connection;
@@ -359,7 +360,7 @@ final class SecretTcaHook
         // stored under an identifier this rule rejects stay readable and
         // deletable: reads never pass through here, and an update cannot change
         // the identifier at all (the guard further down restores the original).
-        if (str_starts_with((string) $id, 'NEW') && !$this->isIdentifierAcceptable($fieldArray, $dataHandler)) {
+        if (RecordId::isNew($id) && !$this->isIdentifierAcceptable($fieldArray, $dataHandler)) {
             $fieldArray = null;
 
             return;
@@ -379,7 +380,7 @@ final class SecretTcaHook
         // Refusing here rather than compensating afterwards is the point: the
         // unauthorized row never exists, so there is nothing to squat, no MM
         // rows to purge and no audit entry to retract.
-        if (str_starts_with((string) $id, 'NEW') && !$this->isCreationGranted($fieldArray, $dataHandler)) {
+        if (RecordId::isNew($id) && !$this->isCreationGranted($fieldArray, $dataHandler)) {
             // Invalidating the by-ref array is how a preProcessFieldArray
             // hook aborts one record: immediately after each hook call
             // DataHandler re-checks the argument it just passed by reference,
@@ -418,7 +419,7 @@ final class SecretTcaHook
         }
 
         // For existing records, prevent identifier changes
-        if (!str_starts_with((string) $id, 'NEW') && isset($fieldArray['identifier'])) {
+        if (!RecordId::isNew($id) && isset($fieldArray['identifier'])) {
             // Get the original identifier
             $originalRecord     = $this->readRecord((int) $id, ['identifier']);
             $originalIdentifier = is_string($originalRecord['identifier'] ?? null) ? $originalRecord['identifier'] : '';
@@ -466,7 +467,7 @@ final class SecretTcaHook
         // (whose column value is only a count). Both snapshots are taken here
         // because DataHandler has overwritten neither yet — checkValue() and
         // updateDB() both run after this hook.
-        if (!str_starts_with((string) $id, 'NEW') && $fieldArray !== []) {
+        if (!RecordId::isNew($id) && $fieldArray !== []) {
             $columns = $this->submittedColumns($fieldArray);
             if ($columns !== []) {
                 $original = $this->readRecord((int) $id, $columns);
@@ -514,7 +515,7 @@ final class SecretTcaHook
             $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
         }
 
-        if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {
+        if ($status !== 'update' || $table !== self::TABLE || RecordId::isNew($id)) {
             return;
         }
 
@@ -549,14 +550,8 @@ final class SecretTcaHook
             return;
         }
 
-        // Get actual UID for new records
-        $uidRaw     = $id;
         $originalId = (string) $id;
-        if ($status === 'new') {
-            $uidRaw = $dataHandler->substNEWwithIDs[$id] ?? $id;
-        }
-
-        $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
+        $uid        = RecordId::writtenUid($status, $table, $id, $dataHandler);
 
         $submittedBeforeWrite = $this->submittedBeforeWrite[$dataHandler] ?? [];
         $advancedBefore       = isset($submittedBeforeWrite[$uid]);
@@ -574,6 +569,14 @@ final class SecretTcaHook
         }
 
         $identifier = is_string($record['identifier'] ?? null) ? $record['identifier'] : '';
+        // Below, a failed creation removes this row again. So it has to be the
+        // one core has just written, not another one core names by mistake.
+        if ($status === 'new' && $identifier !== ($fieldArray['identifier'] ?? null)) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(self::TABLE, 0, 1, null, 1, 'The new vault secret could not be found after it was saved. Its value was not stored. Nothing else was changed.');
+
+            return;
+        }
 
         // Both flags are needed to tell the three creation outcomes apart:
         // "no value was stored" alone cannot distinguish a deliberately
@@ -751,7 +754,7 @@ final class SecretTcaHook
             return;
         }
 
-        $this->forgetHandled($command . ':' . (is_numeric($id) ? (int) $id : 0), $dataHandler);
+        $this->forgetHandled($command . ':' . RecordId::uidOf($id), $dataHandler);
 
         if (array_key_exists($command, self::REFUSED_COMMANDS)) {
             $this->refuseCommand($command, $id, $dataHandler);
@@ -763,7 +766,7 @@ final class SecretTcaHook
             return;
         }
 
-        $uid    = is_numeric($id) ? (int) $id : 0;
+        $uid    = RecordId::uidOf($id);
         $secret = $this->secretRepository->findByUidIncludingDisabled($uid);
         if (!$secret instanceof Secret) {
             return;
@@ -828,7 +831,7 @@ final class SecretTcaHook
             return;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
         $key = $command . ':' . $uid;
         if (isset($this->handledCommands[$dataHandler][$key]) || isset($this->handledCommands[$this][$key])) {
             $commandIsProcessed = true;
@@ -900,7 +903,7 @@ final class SecretTcaHook
      */
     private function refuseCommand(string $command, string|int $id, ?DataHandler $dataHandler): void
     {
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
 
         // Flagged before anything can fail, and for uid 0 as well: the
         // cancellation is what makes the refusal real, so it must not depend
@@ -1476,11 +1479,11 @@ final class SecretTcaHook
      */
     private function isUpdateAuthorized(string|int $id, DataHandler $dataHandler): bool
     {
-        if (str_starts_with((string) $id, 'NEW')) {
+        if (RecordId::isNew($id)) {
             return true;
         }
 
-        $uid    = is_numeric($id) ? (int) $id : 0;
+        $uid    = RecordId::uidOf($id);
         $secret = $this->secretRepository->findByUidIncludingDisabled($uid);
         if (!$secret instanceof Secret) {
             $this->refuseUnresolvableTarget($uid, 'Update', $dataHandler);
@@ -1820,7 +1823,7 @@ final class SecretTcaHook
             return true;
         }
 
-        $isNew = str_starts_with((string) $id, 'NEW');
+        $isNew = RecordId::isNew($id);
 
         if ($isNew) {
             // Who is no administrator owns what he creates. The submitted
@@ -1834,7 +1837,7 @@ final class SecretTcaHook
             return true;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
         // `identifier` is read alongside the privileged columns — the denial
         // audit entry needs it — but it is NOT one of them: its immutability
         // is enforced separately, further down the calling method.

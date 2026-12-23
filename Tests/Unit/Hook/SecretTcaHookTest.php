@@ -2311,6 +2311,31 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
+     * Core names a record this run has not created. The hook neither stores a
+     * value for it nor removes it.
+     */
+    #[Test]
+    public function aCreationThatNamesAnotherRecordTouchesNothing(): void
+    {
+        $this->stubBackendRecords([
+            ['identifier' => 'somebody_elses', 'owner_uid' => 1, 'allowed_groups' => 0, 'scope_pid' => 0],
+        ]);
+        $this->vaultService->expects(self::never())->method('store');
+        $this->auditService->expects(self::never())->method('log');
+        $hook                         = $this->hookWith($this->recordPool());
+        $messages                     = [];
+        $dataHandler                  = $this->capturingDataHandler($messages);
+        $dataHandler->substNEWwithIDs = ['NEW1' => 42];
+        $fieldArray                   = ['identifier' => 'new_secret', 'secret_input' => 'plaintext'];
+
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 'NEW1', $dataHandler);
+        self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        $hook->processDatamap_afterDatabaseOperations('new', self::TABLE, 'NEW1', $fieldArray, $dataHandler);
+
+        self::assertStringContainsString('could not be found after it was saved', implode(' | ', $messages));
+    }
+
+    /**
      * Build the hook with the optional ConnectionPool wired, leaving the
      * services from setUp() in place.
      */

@@ -20,6 +20,7 @@ use Netresearch\NrVault\Service\VaultFieldPermissionService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Task\OrphanCleanupTask;
 use Netresearch\NrVault\Utility\IdentifierValidator;
+use Netresearch\NrVault\Utility\RecordId;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
 use RuntimeException;
@@ -378,7 +379,7 @@ final class DataHandlerHook
                 continue;
             }
 
-            if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && is_numeric($id)) {
+            if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && !RecordId::isNew($id)) {
                 $this->submittedIdentifiers[$dataHandler] ??= [];
                 $this->submittedIdentifiers[$dataHandler][$table][(int) $id][$fieldName] = $pending->identifier;
             }
@@ -409,13 +410,7 @@ final class DataHandlerHook
         array $fieldArray,
         DataHandler $dataHandler,
     ): void {
-        // Get actual UID for new records
-        $uidRaw = $id;
-        if ($status === 'new') {
-            $uidRaw = $dataHandler->substNEWwithIDs[$id] ?? $id;
-        }
-
-        $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
+        $uid = RecordId::writtenUid($status, $table, $id, $dataHandler);
 
         // Process pending secrets for this record. In a workspace core writes
         // a live uid's data to its version and passes the version uid here,
@@ -432,6 +427,14 @@ final class DataHandlerHook
         $draftWrites      = $this->draftWrites[$run] ?? [];
         $pendingForRecord = $pendingSecrets[$table][$pendingKey] ?? [];
         if ($pendingForRecord === []) {
+            return;
+        }
+
+        if ($status === 'new' && $uid === 0) {
+            // Core has created no record, so no secret is stored for it.
+            unset($pendingSecrets[$table][$pendingKey]);
+            $this->pendingSecrets[$run] = $pendingSecrets;
+
             return;
         }
 
@@ -583,14 +586,14 @@ final class DataHandlerHook
 
         // For both vault hooks: this one runs first. The id is the live record
         // of a publish, and either one of a discard or a delete.
-        if (is_numeric($id) && in_array($command, ['version', 'discard', 'delete'], true)) {
+        if (!RecordId::isNew($id) && in_array($command, ['version', 'discard', 'delete'], true)) {
             $this->preparedVersionRows->restoreVersion($table, (int) $id);
         }
 
         if ($command === 'version') {
-            $versionUid = is_array($value) ? ($value['swapWith'] ?? null) : null;
-            if (is_numeric($versionUid)) {
-                $this->preparedVersionRows->restoreVersion($table, (int) $versionUid);
+            $versionUid = RecordId::uidOfCommandValue(is_array($value) ? ($value['swapWith'] ?? null) : null);
+            if ($versionUid > 0) {
+                $this->preparedVersionRows->restoreVersion($table, $versionUid);
             }
 
             $this->keepLiveSecretsOnPublish($table, $id, $value, $dataHandler);
@@ -785,7 +788,7 @@ final class DataHandlerHook
             return;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
         if (isset($this->deniedDeletions[$dataHandler][$table][$uid])) {
             $commandIsProcessed = true;
         }
@@ -955,10 +958,10 @@ final class DataHandlerHook
 
         try {
             $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
-            $stored    = is_numeric($id) ? $this->storedValueOf($table, $fieldName, (int) $id, $workspace) : '';
+            $stored    = !RecordId::isNew($id) ? $this->storedValueOf($table, $fieldName, (int) $id, $workspace) : '';
         } catch (Throwable $e) {
             if ($dataHandler instanceof DataHandler) {
-                $this->logVaultLookupFailure($dataHandler, $e, $table, is_numeric($id) ? (int) $id : 0, 'stored_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
+                $this->logVaultLookupFailure($dataHandler, $e, $table, RecordId::uidOf($id), 'stored_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
             }
 
             return false;
@@ -978,7 +981,7 @@ final class DataHandlerHook
             /** @phpstan-ignore method.internal */
             $dataHandler->log(
                 $table,
-                is_numeric($id) ? (int) $id : 0,
+                RecordId::uidOf($id),
                 2,
                 null,
                 1,
@@ -995,7 +998,7 @@ final class DataHandlerHook
      */
     private function isStoredIdentifier(string $table, string $fieldName, string $identifier, string|int $id, ?DataHandler $dataHandler): bool
     {
-        if (!$dataHandler instanceof DataHandler || !is_numeric($id)) {
+        if (!$dataHandler instanceof DataHandler || RecordId::isNew($id)) {
             return false;
         }
 
@@ -1025,7 +1028,7 @@ final class DataHandlerHook
         // translation's own state to something else is not a push either. Core strips a value
         // submitted directly for such a field (DataMapProcessor::
         // sanitizeTranslationItem()); this check does not rely on that.
-        if (!$dataHandler instanceof DataHandler || !is_numeric($id) || (int) $id <= 0) {
+        if (!$dataHandler instanceof DataHandler || RecordId::uidOf($id) === 0) {
             return false;
         }
 
@@ -1286,7 +1289,7 @@ final class DataHandlerHook
      */
     private function stageWorkspaceWrite(string $table, string $fieldName, string|int $id, PendingSecret $pending, array $fieldArray, ?DataHandler $dataHandler): array|false|null
     {
-        if (!$dataHandler instanceof DataHandler || !is_numeric($id)) {
+        if (!$dataHandler instanceof DataHandler || RecordId::isNew($id)) {
             return null;
         }
 
@@ -1521,13 +1524,13 @@ final class DataHandlerHook
      */
     private function keepLiveSecretsOnPublish(string $table, string|int $id, mixed $value, DataHandler $dataHandler): void
     {
-        $versionUid  = is_array($value) ? ($value['swapWith'] ?? null) : null;
+        $versionUid  = RecordId::uidOfCommandValue(is_array($value) ? ($value['swapWith'] ?? null) : null);
         $vaultFields = $this->getVaultFieldNames($table);
         if (!is_array($value)
             || !in_array($value['action'] ?? null, ['swap', 'publish'], true)
-            || !is_numeric($versionUid)
-            || !is_numeric($id)
-            || (int) $versionUid === (int) $id
+            || $versionUid <= 0
+            || RecordId::isNew($id)
+            || $versionUid === (int) $id
             || $vaultFields === []
             || !$this->workspaceVersionLookup->isWorkspaceAware($table)
         ) {
@@ -1536,7 +1539,7 @@ final class DataHandlerHook
 
         try {
             $live      = $this->unrestrictedRow($table, $vaultFields, ['uid' => (int) $id]);
-            $version   = $this->unrestrictedRow($table, ['t3ver_oid', 't3ver_wsid', 't3ver_state', ...$vaultFields], ['uid' => (int) $versionUid]);
+            $version   = $this->unrestrictedRow($table, ['t3ver_oid', 't3ver_wsid', 't3ver_state', ...$vaultFields], ['uid' => $versionUid]);
             $versionOf = is_array($version) ? ($version['t3ver_oid'] ?? 0) : 0;
             if (!is_numeric($versionOf) || (int) $versionOf !== (int) $id) {
                 return;
@@ -1548,7 +1551,7 @@ final class DataHandlerHook
             $placeholder = is_array($version) && is_numeric($version['t3ver_state'] ?? null) && (int) $version['t3ver_state'] === 2;
             if ($workspace > 0) {
                 $this->publishedVersions[$dataHandler] ??= [];
-                $this->publishedVersions[$dataHandler][$table][(int) $versionUid] = ['live' => (int) $id, 'workspace' => $workspace];
+                $this->publishedVersions[$dataHandler][$table][$versionUid] = ['live' => (int) $id, 'workspace' => $workspace];
             }
 
             foreach ($vaultFields as $fieldName) {
@@ -1558,7 +1561,7 @@ final class DataHandlerHook
                     // A draft staged over a live secret that was cleared in live
                     // since is not a new secret: the live field stays empty.
                     if ($workspace > 0 && !$placeholder && $draftId !== '') {
-                        $this->dropDraftOverClearedLive($table, (int) $id, $fieldName, $workspace, (int) $versionUid, $draftId, $dataHandler);
+                        $this->dropDraftOverClearedLive($table, (int) $id, $fieldName, $workspace, $versionUid, $draftId, $dataHandler);
                     }
 
                     continue;
@@ -1567,25 +1570,25 @@ final class DataHandlerHook
                 // Only what the workspace recorded for exactly what this
                 // version holds is applied: a recorded draft the version still
                 // holds, or a recorded clear of a field the version has empty.
-                $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, (int) $versionUid, $liveId, $dataHandler) : null;
+                $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, $versionUid, $liveId, $dataHandler) : null;
                 $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
                 if ($recorded === '' && $draftId === '') {
                     $this->publishedClears[$dataHandler] ??= [];
-                    $this->publishedClears[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
+                    $this->publishedClears[$dataHandler][$table][$versionUid][$fieldName] = $plan;
 
                     continue;
                 }
 
                 if ($recorded !== null && $recorded !== '' && $recorded === $draftId) {
                     $this->publishedDrafts[$dataHandler] ??= [];
-                    $this->publishedDrafts[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
+                    $this->publishedDrafts[$dataHandler][$table][$versionUid][$fieldName] = $plan;
                 } elseif ($liveId === $draftId) {
                     continue;
                 }
 
                 $this->keptLiveSecrets[$dataHandler] ??= [];
-                $this->keptLiveSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $draftId;
-                $this->preparedVersionRows->write($dataHandler, $table, (int) $versionUid, (int) $id, $workspace, $fieldName, $draftId, [$draftId], $liveId);
+                $this->keptLiveSecrets[$dataHandler][$table][$versionUid][$fieldName] = $draftId;
+                $this->preparedVersionRows->write($dataHandler, $table, $versionUid, (int) $id, $workspace, $fieldName, $draftId, [$draftId], $liveId);
             }
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'publish_lookup', 'The vault fields of this record could not be compared with the live record before publishing; check that the live record kept its secrets.');
@@ -2363,7 +2366,7 @@ final class DataHandlerHook
             return;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(

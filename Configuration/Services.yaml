@@ -339,6 +339,9 @@ services:
   Netresearch\NrVault\Hook\LanguageParentHook:
     public: true
 
+  Netresearch\NrVault\Hook\NewRecordUidHook:
+    public: true
+
   # FormEngine instantiates form-element nodes via NodeFactory which uses
   # makeInstance; the resolved service must be public.
   Netresearch\NrVault\Service\VaultFieldPermissionService:
