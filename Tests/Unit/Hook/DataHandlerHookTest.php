@@ -42,6 +42,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use RuntimeException;
@@ -1462,8 +1463,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockDiscard(holders: 1);
         $connection = $this->createMock(Connection::class);
-        $connection->method('count')->willReturn(0);
-        $deletes = new class {
+        $deletes    = new class {
             public int $count = 0;
         };
         $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', ['tablename' => 'tx_test', 'record_uid' => 5, 'workspace' => 1, 'version_uid' => 7])->willReturnCallback(static function () use ($deletes): int {
@@ -1632,8 +1632,10 @@ final class DataHandlerHookTest extends TestCase
     public function aPublishThatThrewLeavesNothingForANewDataHandlerWithTheSameObjectId(array $version, array $recorded): void
     {
         $this->mockVersionedTable();
+        // A settle looks up the version row first. No row is left for that
+        // lookup, so it would fail and be reported.
         $connection = $this->mockRows(['api_key' => self::EXISTING_UUID], $version, $recorded);
-        $connection->expects(self::never())->method('count');
+        $this->failureLogger->expects(self::never())->method('error');
         $connection->expects(self::never())->method('delete');
         $this->vaultService->expects(self::never())->method('rotate');
         $this->vaultService->expects(self::never())->method('delete');
@@ -2530,7 +2532,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2595,7 +2597,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(false);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2631,7 +2633,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2718,7 +2720,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => 12345]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2757,7 +2759,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => '']);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2903,7 +2905,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2957,7 +2959,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3009,7 +3011,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3080,7 +3082,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3705,9 +3707,8 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]);
-        $connection->method('count')->willReturn(1);
-        $updates = [];
+        $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID], ['uid' => 8]);
+        $updates                    = [];
         $connection->expects(self::exactly(2))->method('update')->willReturnCallback(
             static function (string $table, array $data, array $criteria) use (&$updates): int {
                 $updates[] = [$table, $data, $criteria];
@@ -3735,10 +3736,9 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function aSecretThePublishDidNotHandOverIsDeleted(): void
     {
-        $this->mockDiscard(holders: 0, rows: [['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]]);
+        $this->mockDiscard(holders: 0, rows: [['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID], false]);
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
         $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]);
-        $connection->method('count')->willReturn(0);
         $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 8]);
         $this->vaultService->expects(self::once())->method('delete')->with(self::SECOND_UUID, 'Workspace version published over a live secret');
 
@@ -3810,7 +3810,7 @@ final class DataHandlerHookTest extends TestCase
         $result = self::createStub(Result::class);
         $result->method('fetchAssociative')->willReturn($sourceFields);
         $connection = self::createStub(Connection::class);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
         $connection
             ->method('update')
@@ -3906,7 +3906,7 @@ final class DataHandlerHookTest extends TestCase
      * The query builder the hook reads rows through, without restrictions,
      * answering with $result. It has no translations.
      */
-    private function stubRowQueryBuilder(Result&MockObject $result): void
+    private function stubRowQueryBuilder(Result&Stub $result): void
     {
         $result->method('fetchFirstColumn')->willReturn([]);
         $queryBuilder = $this->createMock(QueryBuilder::class);
@@ -3933,11 +3933,12 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
-     * A connection whose selects return the given rows in turn.
+     * A connection whose selects return the given rows in turn, false for a
+     * row that does not exist.
      *
-     * @param array<string, mixed> ...$rows
+     * @param array<string, mixed>|false ...$rows
      */
-    private function mockRows(array ...$rows): Connection&MockObject
+    private function mockRows(array|false ...$rows): Connection&MockObject
     {
         $result = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturnOnConsecutiveCalls(...array_values($rows));
@@ -4011,8 +4012,8 @@ final class DataHandlerHookTest extends TestCase
      * of the identifier returns, and the workspace version a live-uid lookup
      * returns.
      *
-     * @param array<string, mixed>|null  $version
-     * @param list<array<string, mixed>> $rows    rows the hook reads in turn instead of $version
+     * @param array<string, mixed>|null        $version
+     * @param list<array<string, mixed>|false> $rows    rows the hook reads in turn instead of $version
      */
     private function mockDiscard(int|false $holders, ?array $version = null, array $rows = []): void
     {

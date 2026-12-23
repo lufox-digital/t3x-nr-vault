@@ -312,11 +312,15 @@ final class FlexFormVaultHookTest extends TestCase
     {
         $this->mockFlexFieldSchema('tt_content', ['pi_flexform']);
 
-        $connection = $this->createMock(Connection::class);
-        $result     = $this->createMock(Result::class);
-        $result->method('fetchAssociative')->willReturn(['uid' => 42, 'CType' => 'my_plugin']);
-        $connection->method('select')->willReturn($result);
-        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $result = $this->createMock(Result::class);
+        $result->method('fetchAllAssociative')->willReturn([['uid' => 42, 'CType' => 'my_plugin']]);
+        $queryBuilder = $this->createMock(QueryBuilder::class);
+        foreach (['select', 'from', 'where'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('executeQuery')->willReturn($result);
+        $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
 
         $this->flexFormTools
             ->expects(self::once())

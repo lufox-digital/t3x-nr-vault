@@ -865,7 +865,7 @@ final class DataHandlerHook
         unset($this->discardedVersions[$dataHandler]);
         foreach ($versions as $version) {
             try {
-                if ($this->connectionPool->getConnectionForTable($version['table'])->count('uid', $version['table'], ['uid' => $version['uid']]) > 0) {
+                if ($this->workspaceVersionLookup->rowExists($version['table'], $version['uid'])) {
                     continue;
                 }
 
@@ -1581,7 +1581,7 @@ final class DataHandlerHook
     private function forgetPublishedDrafts(DataHandler $dataHandler, string $table, int $versionUid, array $version): void
     {
         try {
-            if ($this->connectionPool->getConnectionForTable($table)->count('uid', $table, ['uid' => $versionUid]) > 0) {
+            if ($this->workspaceVersionLookup->rowExists($table, $versionUid)) {
                 return;
             }
 
@@ -1629,7 +1629,7 @@ final class DataHandlerHook
     private function settlePublishedClear(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, array $plan): void
     {
         try {
-            if ($this->connectionPool->getConnectionForTable($table)->count('uid', $table, ['uid' => $versionUid]) > 0) {
+            if ($this->workspaceVersionLookup->rowExists($table, $versionUid)) {
                 return;
             }
 
@@ -1737,9 +1737,8 @@ final class DataHandlerHook
     private function settleKeptLiveSecret(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $identifier, ?array $stagedPlan = null): void
     {
         try {
-            $connection = $this->connectionPool->getConnectionForTable($table);
-            if ($connection->count('uid', $table, ['uid' => $versionUid]) > 0) {
-                $connection->update($table, [$fieldName => $identifier], ['uid' => $versionUid]);
+            if ($this->workspaceVersionLookup->rowExists($table, $versionUid)) {
+                $this->connectionPool->getConnectionForTable($table)->update($table, [$fieldName => $identifier], ['uid' => $versionUid]);
 
                 return;
             }
@@ -1788,10 +1787,7 @@ final class DataHandlerHook
 
         if ($liveUid === 0) {
             try {
-                $version = $this->connectionPool
-                    ->getConnectionForTable($table)
-                    ->select(['t3ver_oid'], $table, ['uid' => $uid])
-                    ->fetchAssociative();
+                $version = $this->unrestrictedRow($table, ['t3ver_oid'], ['uid' => $uid]);
                 $liveUid = is_array($version) && is_numeric($version['t3ver_oid'] ?? null) ? (int) $version['t3ver_oid'] : 0;
             } catch (Throwable $e) {
                 $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_version_lookup', 'The vault value entered for this record could not be matched to its workspace version and was not stored.');
@@ -1861,11 +1857,7 @@ final class DataHandlerHook
         array $vaultFields,
         DataHandler $dataHandler,
     ): void {
-        $sourceRecord = $connection->select(
-            $vaultFields,
-            $table,
-            ['uid' => $id],
-        )->fetchAssociative();
+        $sourceRecord = $this->unrestrictedRow($table, $vaultFields, ['uid' => $id]);
 
         if ($sourceRecord === false) {
             return;

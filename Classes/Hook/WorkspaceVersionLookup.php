@@ -11,6 +11,9 @@ namespace Netresearch\NrVault\Hook;
 
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Database\Query\Restriction\EndTimeRestriction;
+use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
+use TYPO3\CMS\Core\Database\Query\Restriction\StartTimeRestriction;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 
@@ -60,6 +63,28 @@ final readonly class WorkspaceVersionLookup
     public function workspaceOfWrite(string $table, DataHandler $dataHandler): int
     {
         return $this->bypassesWorkspace($dataHandler) || !$this->isWorkspaceAware($table) ? 0 : $this->workspaceOf($dataHandler);
+    }
+
+    /**
+     * Does core still hold this row? A discard and a publish remove the
+     * version row, so a row that is left is one core refused to touch. Only a
+     * soft-deleted row counts as gone: a version that is hidden or outside its
+     * start and end time is there. A failing lookup throws.
+     */
+    public function rowExists(string $table, int $uid): bool
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $restrictions = $queryBuilder->getRestrictions();
+        foreach ([HiddenRestriction::class, StartTimeRestriction::class, EndTimeRestriction::class] as $restriction) {
+            $restrictions->removeByType($restriction);
+        }
+
+        return $queryBuilder
+            ->select('uid')
+            ->from($table)
+            ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)))
+            ->executeQuery()
+            ->fetchAssociative() !== false;
     }
 
     /**

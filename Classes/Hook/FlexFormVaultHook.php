@@ -1941,9 +1941,8 @@ final class FlexFormVaultHook
             foreach ($versions as $versionUid => $columns) {
                 foreach ($columns as $column => $entry) {
                     try {
-                        $connection = $this->connectionPool->getConnectionForTable($table);
-                        if ($connection->count('uid', $table, ['uid' => $versionUid]) > 0) {
-                            $connection->update($table, [$column => $entry['xml']], ['uid' => $versionUid]);
+                        if ($this->workspaceVersionLookup->rowExists($table, $versionUid)) {
+                            $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $entry['xml']], ['uid' => $versionUid]);
 
                             continue;
                         }
@@ -2200,14 +2199,7 @@ final class FlexFormVaultHook
 
         if (is_numeric($id) && (int) $id > 0) {
             try {
-                $row = $this->connectionPool
-                    ->getConnectionForTable($table)
-                    ->select(['*'], $table, ['uid' => (int) $id])
-                    ->fetchAssociative();
-
-                if (is_array($row)) {
-                    $persistedRow = $row;
-                }
+                $persistedRow = $this->readRows($table, [(int) $id])[(int) $id] ?? [];
             } catch (Throwable) {
                 // Without the persisted row the data structure lookup may fail;
                 // the fail-closed handling then discards the plaintext.
