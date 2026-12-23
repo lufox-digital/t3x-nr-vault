@@ -86,6 +86,66 @@ class CoverageStagingTest(unittest.TestCase):
             "MERGE": "${{ steps.merge.outcome }}",
         })
 
+    def check_parts(self, plan, files):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            coverage = directory / ".Build/coverage"
+            coverage.mkdir(parents=True)
+            for file, content in files.items():
+                (coverage / file).write_text(content)
+            bindings, shell = coverage_step("Check every coverage part arrived")
+            self.assertEqual(bindings, {"PARTS": "${{ needs.coverage-plan.outputs.parts }}"})
+            output = directory / "output"
+            output.touch()
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", shell],
+                                    cwd=directory, env=dict(os.environ, PARTS=plan, GITHUB_OUTPUT=str(output)),
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode, output.read_text()
+
+    def test_merge_requires_exactly_the_planned_unit_and_functional_parts(self):
+        plan = '["unit-Hook-1.cov","functional-1.cov","functional-2.cov"]'
+        complete = {"unit-Hook-1.cov": "a", "functional-1.cov": "b", "functional-2.cov": "c"}
+        self.assertEqual(self.check_parts(plan, complete), (0, "complete=true\n"))
+        for missing in complete:
+            with self.subTest(missing=missing):
+                code, output = self.check_parts(plan, {k: v for k, v in complete.items() if k != missing})
+                self.assertEqual(code, 1)
+                self.assertIn("complete=false\nmissing=" + missing, output)
+        self.assertEqual(self.check_parts(plan, dict(complete, **{"functional-2.cov": ""}))[0], 1)
+        self.assertEqual(self.check_parts(plan, dict(complete, **{"unit-Extra.cov": "x"}))[0], 1)
+
+    def test_every_coverage_job_refuses_a_commit_the_plan_did_not_split(self):
+        text = WORKFLOW.read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+                               text[text.index("\njobs:\n") + 7:]))
+        guard = re.compile(r"      - name: Check the planned commit\n        env:\n"
+                           r"          COMMIT: \${\{ needs\.coverage-plan\.outputs\.commit \}\}\n"
+                           r"        run: \|\n((?:          .*\n)+)")
+        with tempfile.TemporaryDirectory() as name:
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+            # In a Git hook, GIT_DIR and its siblings point to the calling repository.
+            clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            subprocess.run(["git", "init", "-q", name], check=True, env=clean)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], cwd=name, check=True, env=clean)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=name, check=True, env=clean,
+                                  capture_output=True, text=True).stdout.strip()
+            for job in ("coverage-unit", "coverage-functional", "coverage-merge"):
+                steps = guard.findall(jobs[job])
+                self.assertEqual(len(steps), 1, job)
+                self.assertLess(jobs[job].index("Check the planned commit"), jobs[job].index("composer install"))
+                for commit, expected in ((head, 0), ("0" * 40, 1), ("", 1)):
+                    with self.subTest(job=job, commit=commit):
+                        result = subprocess.run(["bash", "-e", "-c", steps[0]], cwd=name, check=False,
+                                                env=dict(clean, COMMIT=commit), capture_output=True)
+                        self.assertEqual(result.returncode, expected)
+
+    def test_empty_or_unreadable_part_plan_never_counts_as_complete(self):
+        for plan in ("[]", "", "null"):
+            with self.subTest(plan=plan):
+                code, output = self.check_parts(plan, {})
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("complete=true", output)
+
     def test_complete_success_stages_both_original_reports(self):
         result, staged, reports = self.run_step()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

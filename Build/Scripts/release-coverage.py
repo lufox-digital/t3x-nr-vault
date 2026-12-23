@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: Lufox Digital GmbH
-"""Schedule complete coverage parts on four workers; retain a part per shard."""
+"""Schedule complete coverage parts on several jobs; retain a part per shard."""
 
 import argparse
 import json
@@ -13,10 +13,40 @@ import subprocess
 import sys
 import time
 
-# Scheduling hints from evidence run 36628230721, in seconds, including setup.
+# Scheduling hints from evidence run 51308191032, in seconds, including setup;
+# the parts of Command are estimates from separate runs of its test classes.
 # They affect placement only. New directories are discovered and get 60 seconds.
-WEIGHTS = {"Audit": 1030, "Service": 671, "Security": 459, "Hook": 347,
-           "Http": 346, "Command": 346, "Domain": 175}
+WEIGHTS = {"Security": 548, "Http": 537, "Audit": 462,
+           "Hook-1": 413, "Hook-3": 338, "Hook-2": 237,
+           "Command-1": 250, "Command-2": 250, "Domain": 131}
+# After every test Xdebug hands PHPUnit the paths of all classes the process has
+# loaded, up to 4096 per method. A test therefore costs more the more classes
+# ran before it, and a directory of tests for path-rich classes outgrows one
+# process. These directories run as several processes, each with whole test
+# classes; discover() finds the classes, so a new one is always assigned.
+UNIT_PARTS = {"Command": 2, "Hook": 3, "Service": 3}
+FUNCTIONAL_PARTS = 5
+# Seconds of single test classes that dominate a part. Placement only.
+CLASS_WEIGHTS = {"Tests/Unit/Command/VaultCleanupOrphansCommandTest.php": 35,
+                 "Tests/Unit/Command/VaultMigrateFieldCommandTest.php": 30,
+                 "Tests/Unit/Command/VaultRotateMasterKeyCommandTest.php": 25,
+                 "Tests/Unit/Command/VaultAuditCommandTest.php": 10,
+                 "Tests/Unit/Hook/DataHandlerHookTest.php": 350,
+                 "Tests/Unit/Hook/FlexFormVaultHookTest.php": 60,
+                 "Tests/Unit/Hook/SecretTcaHookTest.php": 45,
+                 "Tests/Unit/Hook/FlexFormDeletePreflightTest.php": 30,
+                 "Tests/Unit/Hook/FlexFormWorkspaceSecretTest.php": 25,
+                 "Tests/Unit/Service/Doctor/Check/AuditCheckTest.php": 50,
+                 "Tests/Unit/Service/SecretDetectionServiceTest.php": 25,
+                 "Tests/Unit/Service/VaultServiceTest.php": 25,
+                 "Tests/Functional/Task/WorkspaceVersionVaultSecretTest.php": 135,
+                 "Tests/Functional/Task/WorkspaceFlexFormVaultSecretTest.php": 40,
+                 "Tests/Functional/Http/StreamingSendTest.php": 35,
+                 "Tests/Functional/Task/WorkspaceDeleteRefusalTest.php": 35,
+                 "Tests/Functional/Hook/FlexFormDuplicationVaultSecretTest.php": 30,
+                 "Tests/Functional/Service/VaultListPatternTest.php": 20,
+                 "Tests/Functional/Documentation/TcaDeepLExampleTest.php": 20}
+DEFAULT_CLASS_WEIGHT = {"unit": 3, "functional": 8}
 CLEANUP_SECONDS = 5
 
 
@@ -52,26 +82,70 @@ def cleanup_group(process):
     return returncode
 
 
-def discover(root):
+def test_files(directory):
+    return sorted(path for path in directory.rglob("*Test.php")
+                  if path.is_file() and not path.is_symlink())
+
+
+def split(root, directory, count, suite):
+    """Assign every test class below a directory to exactly one of the parts."""
+    if any(path.is_symlink() for path in directory.rglob("*Test.php")):
+        raise ValueError("Symlinked test class in a split directory: " + str(directory))
+    files = [str(path.relative_to(root)) for path in test_files(directory)]
+    if not files:
+        raise ValueError("No test classes to split in " + str(directory))
+    parts = [{"files": [], "seconds": 0} for _ in range(min(count, len(files)))]
+
+    def weight(name):
+        return CLASS_WEIGHTS.get(name, DEFAULT_CLASS_WEIGHT[suite])
+
+    for name in sorted(files, key=lambda item: (-weight(item), item)):
+        part = min(parts, key=lambda item: (item["seconds"], len(item["files"])))
+        part["files"].append(name)
+        part["seconds"] += weight(name)
+    if sorted(name for part in parts for name in part["files"]) != files:
+        raise ValueError("Split parts differ from the test classes in " + str(directory))
+    return [sorted(part["files"]) for part in parts]
+
+
+def discover(root, suite="unit"):
+    """Map every shard to the PHPUnit targets it runs."""
+    if suite == "functional":
+        parts = split(root, root / "Tests/Functional", FUNCTIONAL_PARTS, suite)
+        return {str(index + 1): files for index, files in enumerate(parts)}
     unit = root / "Tests/Unit"
-    shards = []
+    shards = {}
+
+    def add(name, targets):
+        if name in shards:
+            raise ValueError("Duplicate coverage shard name: " + name)
+        shards[name] = targets
+
     for directory in sorted(unit.iterdir()):
         if directory.is_symlink():
             continue
-        if directory.is_dir() and any(path.is_file() and not path.is_symlink()
-                                      for path in directory.rglob("*Test.php")):
+        # split() refuses symlinked classes, so a directory of only those must reach it.
+        if directory.is_dir() and (test_files(directory) or directory.name in UNIT_PARTS
+                                   and any(directory.rglob("*Test.php"))):
             if not re.fullmatch(r"[A-Za-z0-9_-]+", directory.name) or directory.name == "__root":
                 raise ValueError("Invalid or reserved coverage shard name: " + directory.name)
-            shards.append(directory.name)
-    if any(path.is_file() and not path.is_symlink() for path in unit.glob("*Test.php")):
-        shards.append("__root")
+            if directory.name in UNIT_PARTS:
+                for index, files in enumerate(split(root, directory, UNIT_PARTS[directory.name], suite)):
+                    add(directory.name + "-" + str(index + 1), files)
+            else:
+                add(directory.name, ["Tests/Unit/" + directory.name])
+    root_files = sorted(str(path.relative_to(root)) for path in unit.glob("*Test.php")
+                        if path.is_file() and not path.is_symlink())
+    if root_files:
+        add("__root", root_files)
     if not shards:
         raise ValueError("No unit coverage shards found")
-    return sorted(shards)
+    return dict(sorted(shards.items()))
 
 
 def plan(root):
-    shards = discover(root)
+    shards = list(discover(root))
+    functional = list(discover(root, "functional"))
     groups = [{"id": index + 1, "shards": [], "seconds": 0}
               for index in range(min(4, len(shards)))]
     for shard in sorted(shards, key=lambda name: (-WEIGHTS.get(name, 60), name)):
@@ -85,32 +159,37 @@ def plan(root):
         group["timeout"] = len(group["shards"]) * 30 + 10
         if group["timeout"] > 360:
             raise ValueError("Coverage group exceeds GitHub's 360-minute job limit; revise the worker plan")
-    return {"shards": shards, "workers": groups}
+    # The merger requires exactly these files.
+    parts = [suite + "-" + name + ".cov"
+             for suite, names in (("unit", shards), ("functional", functional)) for name in names]
+    return {"shards": shards, "workers": groups, "functional": functional, "parts": parts}
 
 
-def worker(root, shards, phpunit, timeout=1800):
+def worker(root, shards, phpunit, timeout=1800, suite="unit"):
     if not 0 < timeout <= 1800:
         raise ValueError("Shard timeout must be positive and at most 1800 seconds")
     if (not isinstance(shards, list) or not shards or
             any(not isinstance(name, str) for name in shards) or
-            len(shards) != len(set(shards)) or not set(shards).issubset(discover(root))):
+            len(shards) != len(set(shards))):
         raise ValueError("Worker must select distinct known coverage shards")
+    known = discover(root, suite)
+    if not set(shards).issubset(known):
+        raise ValueError("Worker must select distinct known coverage shards")
+    config = "Build/phpunit.xml" if suite == "unit" else "Build/FunctionalTests.coverage.xml"
     output = root / ".Build/coverage"
     output.mkdir(parents=True, exist_ok=True)
     failed = []
     for index, shard in enumerate(shards):
-        targets = (sorted(str(path.relative_to(root)) for path in (root / "Tests/Unit").glob("*Test.php")
-                          if path.is_file() and not path.is_symlink())
-                   if shard == "__root" else ["Tests/Unit/" + shard])
-        part = output / ("unit-" + shard + ".cov")
+        part = output / (suite + "-" + shard + ".cov")
         part.unlink(missing_ok=True)  # An old part cannot turn a failed invocation green.
-        command = [phpunit, "-c", "Build/phpunit.xml", "--path-coverage",
+        command = [phpunit, "-c", config, "--path-coverage",
                    "--coverage-php=" + str(part)]
-        if shard == "Audit":
+        if suite == "unit" and re.fullmatch(r"Audit(-[0-9]+)?", shard):
             # Bound Xdebug instrumentation state without dropping any Audit case.
             command.append("--process-isolation")
-        command += targets
+        command += known[shard]
         print("Coverage shard: " + shard, flush=True)
+        started = time.monotonic()
         returncode = None
         timed_out = False
         cleanup_confirmed = None
@@ -147,7 +226,7 @@ def worker(root, shards, phpunit, timeout=1800):
                 signal_name = "signal " + str(-returncode)
         nonempty = part.is_file() and part.stat().st_size > 0
         print("Coverage shard result: " + json.dumps({
-            "shard": shard, "returncode": returncode, "signal": signal_name,
+            "shard": shard, "seconds": round(time.monotonic() - started), "returncode": returncode, "signal": signal_name,
             "timed_out": timed_out, "launcher_error": launcher_error,
             "timeout_cleanup_confirmed": cleanup_confirmed if timed_out else None,
             "process_group_cleanup_confirmed": cleanup_confirmed,
@@ -168,6 +247,7 @@ def worker(root, shards, phpunit, timeout=1800):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("plan", "worker"))
+    parser.add_argument("--suite", choices=("unit", "functional"), default="unit")
     parser.add_argument("--shards", default="[]")
     parser.add_argument("--phpunit", default=".Build/bin/phpunit")
     parser.add_argument("--timeout-seconds", type=float, default=1800)
@@ -176,7 +256,7 @@ def main():
         if args.mode == "plan":
             print(json.dumps(plan(Path.cwd()), separators=(",", ":")))
             return 0
-        return worker(Path.cwd(), json.loads(args.shards), args.phpunit, args.timeout_seconds)
+        return worker(Path.cwd(), json.loads(args.shards), args.phpunit, args.timeout_seconds, args.suite)
     except (ValueError, OSError) as error:
         print("Coverage: " + str(error), file=sys.stderr)
         return 1

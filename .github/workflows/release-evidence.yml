@@ -268,6 +268,8 @@ jobs:
           fi
 
   # Four unit workers retain one coverage part per dynamically discovered shard.
+  # A directory whose tests load many path-rich classes runs as several shards;
+  # UNIT_PARTS in Build/Scripts/release-coverage.py has the reason.
   # Branch and path metrics exist only under Xdebug with `--path-coverage`, and
   # that is not "a bit slower": the whole unit suite under it did not finish
   # inside 40 minutes (run 34848362108), while the same suite takes 12 seconds
@@ -286,8 +288,13 @@ jobs:
     permissions:
       contents: read
     outputs:
-      shards: ${{ steps.plan.outputs.shards }}
+      # A branch given as `ref` can move while the run waits. The parts are only
+      # complete when every coverage job splits the same tree, so each compares
+      # its checkout with this commit.
+      commit: ${{ steps.commit.outputs.commit }}
       workers: ${{ steps.plan.outputs.workers }}
+      functional: ${{ steps.plan.outputs.functional }}
+      parts: ${{ steps.plan.outputs.parts }}
       supported: ${{ steps.plan.outputs.supported }}
     steps:
       - name: Harden runner
@@ -300,6 +307,10 @@ jobs:
         with:
           ref: ${{ env.EVIDENCE_REF }}
           persist-credentials: false
+
+      - name: Resolve the commit
+        id: commit
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # Helpers come from the workflow revision, including when a manual precheck
       # checks out an older release that does not contain these helpers yet.
@@ -323,8 +334,9 @@ jobs:
             echo "::notice::No Build/Scripts/merge-coverage.php in this release — coverage is recorded as absent."
             {
               echo "supported=false"
-              echo 'shards=["Audit"]'
               echo 'workers=[{"id":1,"shards":["Audit"],"timeout":40}]'
+              echo 'functional=["1"]'
+              echo 'parts=[]'
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -332,8 +344,9 @@ jobs:
           jq . coverage-plan.json
           {
             echo "supported=true"
-            echo "shards=$(jq -c '.shards' coverage-plan.json)"
             echo "workers=$(jq -c '.workers' coverage-plan.json)"
+            echo "functional=$(jq -c '.functional' coverage-plan.json)"
+            echo "parts=$(jq -c '.parts' coverage-plan.json)"
           } >> "$GITHUB_OUTPUT"
 
   coverage-unit:
@@ -359,6 +372,17 @@ jobs:
         with:
           ref: ${{ env.EVIDENCE_REF }}
           persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.coverage-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the coverage plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
 
       - name: Setup PHP
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
@@ -404,14 +428,22 @@ jobs:
   # Runs against a copy of Build/FunctionalTests.xml carrying the <source> of
   # Build/phpunit.xml, so every shard measures the same files; see
   # Build/Scripts/merge-coverage.php for why that matters.
+  #
+  # In one process the suite grew from 37 minutes (run 48916085988) past the
+  # 45-minute limit (run 51285615304). The plan assigns every test class to one
+  # of the parts, and each part is a job of its own.
   coverage-functional:
-    name: Coverage (functional)
+    name: Coverage (functional ${{ matrix.part }})
     needs: coverage-plan
     if: needs.coverage-plan.outputs.supported == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.coverage-plan.outputs.functional) }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -423,6 +455,17 @@ jobs:
         with:
           ref: ${{ env.EVIDENCE_REF }}
           persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.coverage-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the coverage plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
 
       - name: Setup PHP
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
@@ -437,24 +480,32 @@ jobs:
           CAPTAINHOOK_DISABLE: 'true'
         run: composer install --prefer-dist --no-progress
 
+      - name: Checkout coverage helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-coverage.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Functional coverage
         env:
           typo3DatabaseDriver: pdo_sqlite
+          SHARDS: ${{ toJson(matrix.part) }}
         run: |
           set -euo pipefail
-          mkdir -p .Build/coverage
           php Build/Scripts/merge-coverage.php config \
             Build/phpunit.xml Build/FunctionalTests.xml Build/FunctionalTests.coverage.xml
-          .Build/bin/phpunit -c Build/FunctionalTests.coverage.xml \
-            --path-coverage \
-            --coverage-php=.Build/coverage/functional.cov
+          python3 .workflow-tools/Build/Scripts/release-coverage.py worker --suite functional --shards "[$SHARDS]"
 
       - name: Upload functional coverage
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-shard-functional
+          name: coverage-shard-functional-${{ matrix.part }}
           overwrite: true
-          path: .Build/coverage/functional.cov
+          path: .Build/coverage/*.cov
           retention-days: 1
           if-no-files-found: error
 
@@ -479,6 +530,17 @@ jobs:
         with:
           ref: ${{ env.EVIDENCE_REF }}
           persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.coverage-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the coverage plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
 
       - name: Setup PHP
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
@@ -512,8 +574,8 @@ jobs:
       # the real cause is a missing input. That is exactly the misreporting this
       # bundle exists to prevent.
       #
-      # So the parts are counted against the plan first: every shard
-      # `coverage-plan` listed, plus the one functional part. If any is absent
+      # So the parts are counted against the plan first: every unit shard and
+      # every functional part `coverage-plan` listed. If any is absent
       # (or an unexpected extra appears), this build publishes NO coverage input
       # at all — the collector then records the coverage checks as "absent",
       # which is honest and non-fatal — while this job goes red and names what
@@ -522,16 +584,16 @@ jobs:
         id: parts
         if: needs.coverage-plan.outputs.supported == 'true'
         env:
-          SHARDS: ${{ needs.coverage-plan.outputs.shards }}
+          PARTS: ${{ needs.coverage-plan.outputs.parts }}
         run: |
           set -euo pipefail
           missing=()
-          while IFS= read -r shard; do
-            [ -s ".Build/coverage/unit-${shard}.cov" ] || missing+=("unit-${shard}.cov")
-          done < <(jq -r '.[]' <<<"$SHARDS")
-          [ -s .Build/coverage/functional.cov ] || missing+=('functional.cov')
+          while IFS= read -r part; do
+            [ -s ".Build/coverage/${part}" ] || missing+=("${part}")
+          done < <(jq -r '.[]' <<<"$PARTS")
 
-          expected=$(( $(jq 'length' <<<"$SHARDS") + 1 ))
+          # An unreadable or empty plan must not compare as "nothing missing".
+          expected=$(jq -e 'length | select(. > 0)' <<<"$PARTS")
           actual=$(find .Build/coverage -name '*.cov' | wc -l)
           echo "expected ${expected} part(s), found ${actual}"
           find .Build/coverage -name '*.cov' | sort
