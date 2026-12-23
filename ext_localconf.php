@@ -11,6 +11,7 @@ use Netresearch\NrVault\Form\Element\VaultSecretElement;
 use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\VaultPermission;
@@ -67,6 +68,10 @@ defined('TYPO3') || exit;
 
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = FlexFormVaultHook::class;
+
+    // A new language parent must not bring a secret the user has no right to
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = LanguageParentHook::class;
 
     // Hook for tx_nrvault_secret TCA operations (identifier immutability, audit logging)
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
