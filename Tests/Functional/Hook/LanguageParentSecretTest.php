@@ -762,6 +762,48 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * What an unreadable data structure holds is not known.
+     */
+    #[Test]
+    #[DataProvider('pagesOfAParent')]
+    public function anUnreadableDataStructureNeedsTheRight(int $page, bool $accepted): void
+    {
+        $newParent   = $this->record(self::FLEX, $page, null);
+        $ownParent   = $this->record(self::FLEX, self::EDITOR_PAGE, null);
+        $translation = $this->translationOf(self::FLEX, $ownParent);
+        /** @var array<string, array{columns: array<string, array{config: array<string, mixed>}>}> $tca */
+        $tca = $GLOBALS['TCA'];
+        foreach (['settings', 'settings_extra'] as $column) {
+            if ((new Typo3Version())->getMajorVersion() >= 14) {
+                $tca[self::FLEX]['columns'][$column]['config']['ds'] = 'FILE:EXT:nr_vault_test/Configuration/FlexForms/Missing.xml';
+            } else {
+                // There core reads every structure at the start; none is for the title of the record.
+                $tca[self::FLEX]['columns'][$column]['config']['ds']              = ['other' => '<T3DataStructure><sheets><sDEF><ROOT><type>array</type><el><note><label>Note</label><config><type>input</type></config></note></el></ROOT></sDEF></sheets></T3DataStructure>'];
+                $tca[self::FLEX]['columns'][$column]['config']['ds_pointerField'] = 'title';
+            }
+        }
+
+        $GLOBALS['TCA'] = $tca;
+        /** @phpstan-ignore method.internal */
+        $this->get(TcaSchemaFactory::class)->rebuild($tca);
+        $this->setUpBackendUser(self::EDITOR);
+
+        $errors = $this->save(self::FLEX, $translation, ['l10n_parent' => $newParent]);
+
+        self::assertSame(!$accepted, str_contains($errors, 'The field "l10n_parent" was not saved, because the vault could not check it.'), $errors);
+        self::assertSame($accepted ? $newParent : $ownParent, $this->intOf(self::FLEX, $translation, 'l10n_parent'));
+    }
+
+    /**
+     * @return iterable<string, array{int, bool}>
+     */
+    public static function pagesOfAParent(): iterable
+    {
+        yield 'a parent the editor may edit' => [self::EDITOR_PAGE, true];
+        yield 'a parent he may not edit' => [self::FOREIGN_PAGE, false];
+    }
+
+    /**
      * A FlexForm column without a vault field is no concern of the vault.
      */
     #[Test]
