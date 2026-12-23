@@ -48,6 +48,11 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
 
     private const LOCKED_PAGE = 102;
 
+    /** The editor sees it and may not edit it. */
+    private const VISIBLE_PAGE = 103;
+
+    private const SECOND_EDITOR_PAGE = 104;
+
     private const ADMIN = 1;
 
     private const EDITOR = 2;
@@ -74,11 +79,14 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         $tables = implode(',', ['pages', self::EXCLUDED, self::SYNCHRONISED, self::FLEX]);
         $this->insert('be_groups', ['uid' => self::GROUP, 'pid' => 0, 'title' => 'Editors', 'tables_select' => $tables, 'tables_modify' => $tables, 'pagetypes_select' => '254', 'custom_options' => 'tx_nrvault:secret.create,tx_nrvault:secret.reveal,tx_nrvault:secret.use', 'non_exclude_fields' => self::EXCLUDED . ':api_token,' . self::SYNCHRONISED . ':api_token,' . self::FLEX . ':settings']);
         $this->insert('be_users', ['uid' => self::ADMIN, 'pid' => 0, 'username' => 'admin', 'admin' => 1]);
-        $this->insert('be_users', ['uid' => self::EDITOR, 'pid' => 0, 'username' => 'editor', 'workspace_perms' => 1, 'usergroup' => (string) self::GROUP, 'db_mountpoints' => self::EDITOR_PAGE . ',' . self::LOCKED_PAGE]);
+        $this->insert('be_users', ['uid' => self::EDITOR, 'pid' => 0, 'username' => 'editor', 'workspace_perms' => 1, 'usergroup' => (string) self::GROUP, 'db_mountpoints' => implode(',', [self::EDITOR_PAGE, self::LOCKED_PAGE, self::VISIBLE_PAGE, self::SECOND_EDITOR_PAGE])]);
         $page = ['pid' => 0, 'title' => 'Page', 'doktype' => 254, 'perms_userid' => self::ADMIN, 'perms_user' => 31, 'perms_everybody' => 0];
         $this->insert('pages', ['uid' => self::EDITOR_PAGE, 'perms_groupid' => self::GROUP, 'perms_group' => 31] + $page);
         $this->insert('pages', ['uid' => self::FOREIGN_PAGE, 'perms_groupid' => 0, 'perms_group' => 0] + $page);
         $this->insert('pages', ['uid' => self::LOCKED_PAGE, 'perms_groupid' => self::GROUP, 'perms_group' => 31, 'editlock' => 1] + $page);
+        $this->insert('pages', ['uid' => self::VISIBLE_PAGE, 'perms_groupid' => self::GROUP, 'perms_group' => 1] + $page);
+        $this->insert('pages', ['uid' => self::SECOND_EDITOR_PAGE, 'perms_groupid' => self::GROUP, 'perms_group' => 31] + $page);
+        $this->insert('pages', ['uid' => 110, 'sys_language_uid' => 1, 'l10n_parent' => self::EDITOR_PAGE, 'perms_groupid' => self::GROUP, 'perms_group' => 31] + $page);
         $path = $this->instancePath . '/typo3conf/sites/testsite';
         GeneralUtility::mkdir_deep($path);
         file_put_contents($path . '/config.yaml', 'rootPageId: ' . self::EDITOR_PAGE . <<<'YAML'
@@ -161,6 +169,237 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         self::assertStringContainsString(self::REFUSAL, $errors);
         $version = $this->getConnectionPool()->getConnectionForTable(self::EXCLUDED)->select(['l10n_parent', 'api_token', 'title'], self::EXCLUDED, ['t3ver_oid' => $translation, 't3ver_wsid' => 1])->fetchAssociative();
         self::assertSame(['l10n_parent' => $ownParent, 'api_token' => $before, 'title' => 'Changed'], $version);
+    }
+
+    /**
+     * A pointer that core reads in another way than the check would.
+     *
+     * @param callable(int): mixed $form
+     */
+    #[Test]
+    #[DataProvider('unreadablePointers')]
+    public function aPointerThatIsNoReferenceToOneRecordIsLeftOut(callable $form): void
+    {
+        $ownParent   = $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'own-value');
+        $newParent   = $this->record(self::EXCLUDED, self::FOREIGN_PAGE, 'foreign-value');
+        $translation = $this->translationOf(self::EXCLUDED, $ownParent);
+        $before      = $this->valueOf(self::EXCLUDED, $translation);
+        $this->setUpBackendUser(self::EDITOR);
+
+        $errors = $this->save(self::EXCLUDED, $translation, ['l10n_parent' => $form($newParent)]);
+
+        self::assertStringContainsString('The field "l10n_parent" was not saved: it does not name one record.', $errors);
+        self::assertSame($ownParent, $this->intOf(self::EXCLUDED, $translation, 'l10n_parent'));
+        self::assertSame($before, $this->valueOf(self::EXCLUDED, $translation));
+
+        $synchronised = $this->saveAsAdministrator(fn (): int => $this->translationOf(self::SYNCHRONISED, $this->record(self::SYNCHRONISED, self::EDITOR_PAGE, 'own-value')));
+        $source       = $this->intOf(self::SYNCHRONISED, $synchronised, 'l10n_source');
+        $errors       = $this->save(self::SYNCHRONISED, $synchronised, ['l10n_source' => $form($newParent)]);
+        self::assertStringContainsString('The field "l10n_source" was not saved: it does not name one record.', $errors);
+        self::assertSame($source, $this->intOf(self::SYNCHRONISED, $synchronised, 'l10n_source'));
+    }
+
+    /**
+     * @return iterable<string, array{callable(int): mixed}>
+     */
+    public static function unreadablePointers(): iterable
+    {
+        yield 'a list in a list' => [static fn (int $uid): array => [[$uid]]];
+        yield 'a list in an item' => [static fn (int $uid): array => ['0,' . $uid]];
+        yield 'encoded' => [static fn (int $uid): string => '%3' . $uid];
+        yield 'with a separator' => [static fn (int $uid): string => $uid . '|0'];
+        yield 'with a table and a separator' => [static fn (int $uid): string => self::EXCLUDED . '_' . $uid . '|x'];
+        yield 'negative' => [static fn (int $uid): int => -$uid];
+        yield 'with an unknown table' => [static fn (int $uid): string => 'tx_unknown_' . $uid];
+        yield 'as a decimal' => [static fn (int $uid): string => $uid . '.0'];
+        yield 'with something behind' => [static fn (int $uid): string => $uid . '_x'];
+        yield 'with an underscore behind' => [static fn (int $uid): string => $uid . '_'];
+        yield 'with zero behind' => [static fn (int $uid): string => $uid . '_0'];
+        yield 'with a new record behind' => [static fn (int $uid): string => $uid . '_NEWz'];
+        yield 'an unknown new record' => [static fn (): string => 'NEWx'];
+        yield 'behind an unknown new record' => [static fn (int $uid): string => 'NEWx_' . $uid];
+        yield 'two records' => [static fn (int $uid): string => $uid . ',' . ($uid + 1)];
+    }
+
+    /**
+     * Core stores what was checked, not what was submitted.
+     */
+    #[Test]
+    public function anAcceptedPointerIsSavedInItsPlainForm(): void
+    {
+        $newParent   = $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'other-value');
+        $translation = $this->translationOf(self::EXCLUDED, $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'own-value'));
+        $this->setUpBackendUser(self::EDITOR);
+
+        self::assertSame('', $this->save(self::EXCLUDED, $translation, ['l10n_parent' => [' pages_' . $newParent, '0', '']]));
+        self::assertSame($newParent, $this->intOf(self::EXCLUDED, $translation, 'l10n_parent'));
+    }
+
+    /**
+     * A parent that is created in the same run belongs to the user.
+     */
+    #[Test]
+    public function aParentOfTheSameRunIsAccepted(): void
+    {
+        $this->setUpBackendUser(self::EDITOR);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::EXCLUDED => ['NEW2' => ['pid' => self::EDITOR_PAGE, 'title' => 'Parent', 'api_token' => 'a value'], 'NEW1' => ['pid' => self::EDITOR_PAGE, 'title' => 'New', 'sys_language_uid' => 1, 'l10n_parent' => 'NEW2']]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        /** @phpstan-ignore property.internal */
+        self::assertSame($dataHandler->substNEWwithIDs['NEW2'] ?? null, $this->intOf(self::EXCLUDED, $this->newUidOf($dataHandler), 'l10n_parent'));
+    }
+
+    /**
+     * Core replaces a "NEW…" id without looking at the table. The uid of a
+     * record of another table would name any record of this one.
+     */
+    #[Test]
+    #[DataProvider('newRecordsOfAnotherTable')]
+    public function aNewRecordOfAnotherTableIsNoParent(bool $alsoInThisTable): void
+    {
+        $this->setUpBackendUser(self::EDITOR);
+
+        $page = ['pages' => ['NEW2' => ['pid' => self::EDITOR_PAGE, 'title' => 'New page', 'doktype' => 254]]];
+        $own  = $alsoInThisTable ? ['NEW2' => ['pid' => self::EDITOR_PAGE, 'title' => 'Parent']] : [];
+        $new  = ['NEW1' => ['pid' => self::EDITOR_PAGE, 'title' => 'New', 'sys_language_uid' => 1, 'l10n_parent' => 'NEW2', 'l10n_source' => 'NEW2']];
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start($page + [self::EXCLUDED => $own + $new], []);
+        $dataHandler->process_datamap();
+
+        // A new page is hidden, so the default restrictions would leave it out.
+        $pages = $this->getConnectionPool()->getQueryBuilderForTable('pages');
+        $pages->getRestrictions()->removeAll();
+        self::assertSame(1, $pages->count('uid')->from('pages')->where($pages->expr()->eq('title', $pages->createNamedParameter('New page')))->executeQuery()->fetchOne());
+        self::assertStringContainsString('The field "l10n_parent" was not saved: it does not name one record.', $this->errorsOf($dataHandler));
+        self::assertSame(0, $this->intOf(self::EXCLUDED, $this->newUidOf($dataHandler), 'l10n_parent'));
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function newRecordsOfAnotherTable(): iterable
+    {
+        yield 'only there' => [false];
+        yield 'there and in this table' => [true];
+    }
+
+    /**
+     * Core takes an id that is no plain integer for a new record.
+     */
+    #[Test]
+    #[DataProvider('idsOfNewRecords')]
+    public function anIdThatCoreTakesForANewRecordIsChecked(string $id): void
+    {
+        $parent = $this->record(self::EXCLUDED, self::FOREIGN_PAGE, 'foreign-value');
+        $own    = $this->translationOf(self::EXCLUDED, $parent);
+        $this->setUpBackendUser(self::EDITOR);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::EXCLUDED => [sprintf($id, $own) => ['pid' => self::EDITOR_PAGE, 'title' => 'New', 'sys_language_uid' => 1, 'l10n_parent' => $parent]]], []);
+        $dataHandler->process_datamap();
+
+        self::assertStringContainsString(self::REFUSAL, $this->errorsOf($dataHandler));
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::EXCLUDED);
+        self::assertSame(0, $connection->count('*', self::EXCLUDED, ['title' => 'New', 'l10n_parent' => $parent]));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function idsOfNewRecords(): iterable
+    {
+        yield 'a decimal' => ['%d.0'];
+        yield 'an exponent' => ['%de0'];
+        yield 'a leading zero' => ['0%d'];
+        yield 'a space before' => [' %d'];
+        yield 'a space behind' => ['%d '];
+        yield 'a sign' => ['+%d'];
+    }
+
+    /**
+     * The user may see the page of the original, but not edit it.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aCopyToAnotherPageSharesNoSecretOfAPageTheUserMayNotEdit(string $table): void
+    {
+        $original    = $this->record($table, self::VISIBLE_PAGE, 'foreign-value');
+        $translation = $this->translationOf($table, $original, self::VISIBLE_PAGE);
+        $this->loginAsTranslator();
+
+        $dataHandler = $this->copy($table, $translation, self::EDITOR_PAGE);
+
+        $copy = $this->copyOf($dataHandler, $table, $translation);
+        self::assertSame(self::EDITOR_PAGE, $this->intOf($table, $copy, 'pid'));
+        self::assertSame('', $this->identifierIn($table, $copy), 'It holds no secret');
+        self::assertSame(0, $this->intOf($table, $copy, 'l10n_parent'));
+        self::assertStringContainsString('The field "l10n_parent" was not saved', $this->errorsOf($dataHandler));
+    }
+
+    /**
+     * The same with an original on a page he may edit, in a language he may
+     * not edit.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aTranslatorCopiesATranslationToAnotherPageHeMayEdit(string $table): void
+    {
+        $original    = $this->record($table, self::EDITOR_PAGE, 'own-value');
+        $translation = $this->translationOf($table, $original);
+        $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->update('tx_nrvault_secret', ['owner_uid' => self::EDITOR], ['deleted' => 0]);
+        $this->loginAsTranslator();
+
+        $dataHandler = $this->copy($table, $translation, self::SECOND_EDITOR_PAGE);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame($original, $this->intOf($table, $this->copyOf($dataHandler, $table, $translation), 'l10n_parent'));
+    }
+
+    /**
+     * Core lets a user translate a record that is locked against changes.
+     */
+    #[Test]
+    public function aLockedOriginalCanBeTranslated(): void
+    {
+        $original = $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'own-value');
+        /** @var array<string, array{ctrl: array<string, mixed>, columns: array<string, array<string, mixed>>}> $tca */
+        $tca                                      = $GLOBALS['TCA'];
+        $tca[self::EXCLUDED]['ctrl']['editlock']  = 'crdate';
+        $tca[self::EXCLUDED]['columns']['crdate'] = ['config' => ['type' => 'passthrough']];
+        $GLOBALS['TCA']                           = $tca;
+        /** @phpstan-ignore method.internal */
+        $this->get(TcaSchemaFactory::class)->rebuild($tca);
+        $this->loginAsTranslator();
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], [self::EXCLUDED => [$original => ['localize' => 1]]]);
+        $dataHandler->process_cmdmap();
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame($original, $this->intOf(self::EXCLUDED, $this->copyOf($dataHandler, self::EXCLUDED, $original), 'l10n_parent'));
+    }
+
+    /**
+     * An original is copied with its translations: the new ones belong to the
+     * new original.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aCopiedOriginalTakesItsTranslationsAlong(string $table): void
+    {
+        $original    = $this->record($table, self::VISIBLE_PAGE, 'foreign-value');
+        $translation = $this->translationOf($table, $original, self::VISIBLE_PAGE);
+        $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->update('tx_nrvault_secret', ['owner_uid' => self::EDITOR], ['deleted' => 0]);
+        $this->setUpBackendUser(self::EDITOR);
+
+        $dataHandler = $this->copy($table, $original, self::EDITOR_PAGE);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame($this->copyOf($dataHandler, $table, $original), $this->intOf($table, $this->copyOf($dataHandler, $table, $translation), 'l10n_parent'));
+        self::assertNotSame($this->identifierIn($table, $original), $this->identifierIn($table, $this->copyOf($dataHandler, $table, $translation)));
     }
 
     /**
@@ -495,6 +734,15 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         self::assertIsNumeric($uid);
 
         return (int) $uid;
+    }
+
+    private function copy(string $table, int $uid, int $page): DataHandler
+    {
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], [$table => [$uid => ['copy' => $page]]]);
+        $dataHandler->process_cmdmap();
+
+        return $dataHandler;
     }
 
     private function copyOf(DataHandler $dataHandler, string $table, int $uid): int

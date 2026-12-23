@@ -17,6 +17,7 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\Bitmask\Permission;
+use TYPO3\CMS\Core\Utility\MathUtility;
 use WeakMap;
 
 use function count;
@@ -40,10 +41,15 @@ use function sprintf;
  * the submitted data, so an existing record keeps the parent it has, a new one
  * gets none, and the other values are saved.
  *
- * Two things are left alone. The import tool writes the pointers of records it
- * has created itself. And when core copies or localises a record, it sets the
- * pointer, not the user; for that it asks only for the right to see the page of
- * the original.
+ * Imports of the import tool are left alone: it writes the pointers of records
+ * it has created itself.
+ *
+ * When core copies or localises a record, it sets the pointer, not the user. On
+ * the page of the original nothing more is asked for: core has asked for the
+ * right to edit the content of that page. On another page the user needs the
+ * right to edit the original all the same, because core has asked only for the
+ * right to see it. Only its language does not matter then, for a translator who
+ * copies his translations.
  */
 final class LanguageParentHook
 {
@@ -99,21 +105,32 @@ final class LanguageParentHook
             return;
         }
 
+        /** @var array<string, array{ctrl?: array{languageField?: string}}> $tca */
+        $tca           = $GLOBALS['TCA'] ?? [];
         $createdByCore = $this->isDuplicationPass($dataHandler);
         /** @phpstan-ignore property.internal */
         foreach ($dataHandler->datamap as $table => $records) {
             $table = (string) $table;
             foreach (is_array($records) ? $this->pointersOf($table) : [] as $pointer => $columns) {
                 foreach ($records as $id => $values) {
-                    // A duplication creates records; one that exists is checked
-                    // in every run.
-                    if (!is_array($values) || !isset($values[$pointer]) || ($createdByCore && !is_numeric($id))) {
+                    if (!is_array($values) || !isset($values[$pointer])) {
                         continue;
                     }
 
-                    if ($this->isRefused($table, is_numeric($id) ? (int) $id : 0, $pointer, $values[$pointer], $columns, $dataHandler)) {
+                    // Core takes every id that is no plain integer for a new
+                    // record.
+                    $uid  = MathUtility::canBeInterpretedAsInteger($id) ? max(0, (int) $id) : 0;
+                    $copy = $createdByCore && $uid === 0
+                        ? ['pid' => $this->pageOf($table, $values['pid'] ?? null), 'language' => $values[$tca[$table]['ctrl']['languageField'] ?? ''] ?? null]
+                        : null;
+                    $checked = $this->checkedPointer($table, $uid, $pointer, $values[$pointer], $columns, $copy, $dataHandler);
+                    if ($checked === null) {
                         /** @phpstan-ignore property.internal */
                         unset($dataHandler->datamap[$table][$id][$pointer]);
+                    } else {
+                        // Core stores exactly what was checked.
+                        /** @phpstan-ignore property.internal */
+                        $dataHandler->datamap[$table][$id][$pointer] = $checked;
                     }
                 }
             }
@@ -195,41 +212,54 @@ final class LanguageParentHook
     }
 
     /**
+     * The pointer in its plain form, or null when it must not be saved.
+     *
      * @param int                                    $uid     0 for a new record
      * @param array{vault: bool, flex: list<string>} $columns
+     * @param array{pid: int, language: mixed}|null  $copy    where core creates a copy or a translation, and in which language
      */
-    private function isRefused(string $table, int $uid, string $pointer, mixed $submitted, array $columns, DataHandler $dataHandler): bool
+    private function checkedPointer(string $table, int $uid, string $pointer, mixed $submitted, array $columns, ?array $copy, DataHandler $dataHandler): int|string|null
     {
-        $newParents = $this->uidsOf($submitted);
-        if ($newParents === []) {
-            return false;
+        $outcome = $uid > 0 ? 'The other changes are saved.' : 'The new record is saved without it.';
+        $parent  = $this->plainPointer($table, $submitted, $dataHandler);
+        if ($parent === null) {
+            $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved: it does not name one record. %s', $pointer, $outcome));
+
+            return null;
         }
 
-        $outcome = $uid > 0 ? 'The other changes are saved.' : 'The new record is saved without it.';
+        if ($parent === 0 || is_string($parent)) {
+            return $parent;
+        }
 
         try {
             $stored = $uid > 0 ? $this->rowOf($table, $uid)[$pointer] ?? 0 : 0;
-            $stored = is_numeric($stored) ? $this->liveUidOf($table, (int) $stored) : 0;
-            foreach ($newParents as $newParent) {
-                if ($this->liveUidOf($table, $newParent) === $stored) {
-                    continue;
-                }
-
-                $row = $this->rowOf($table, $newParent);
-                if (($columns['vault'] || $this->haveVaultElements($table, $columns['flex'], $row)) && !$this->mayEdit($table, $row, $dataHandler->BE_USER)) {
-                    $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved: the record shares its vault fields with record %d of the same table then, and you may not edit that one. %s', $pointer, $newParent, $outcome));
-
-                    return true;
-                }
+            if (is_numeric($stored) && $this->liveUidOf($table, $parent) === $this->liveUidOf($table, (int) $stored)) {
+                return $parent;
             }
+
+            $row = $this->rowOf($table, $parent);
+            // On the page of the original, core has asked for the right to edit
+            // the content of that page.
+            if ($copy !== null && $copy['pid'] === $this->intOf($row, 'pid', -1)) {
+                return $parent;
+            }
+
+            if (!$columns['vault'] && !$this->haveVaultElements($table, $columns['flex'], $row)) {
+                return $parent;
+            }
+
+            if ($this->mayEdit($table, $row, $copy['language'] ?? null, $dataHandler->BE_USER)) {
+                return $parent;
+            }
+
+            $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved: the record shares its vault fields with record %d of the same table then, and you may not edit that one. %s', $pointer, $parent, $outcome));
         } catch (Throwable $e) {
             // A check that fails proves nothing.
             $this->logError($dataHandler, $table, $uid, sprintf('The field "%s" was not saved, because the vault could not check it. %s %s', $pointer, $outcome, $this->failureReporter->report($e, ['table' => $table, 'uid' => $uid, 'field' => $pointer, 'operation' => 'language_parent'])));
-
-            return true;
         }
 
-        return false;
+        return null;
     }
 
     /**
@@ -259,29 +289,68 @@ final class LanguageParentHook
     }
 
     /**
-     * The uids a submitted pointer names. It comes as a uid, as "pages_5" or as
-     * a list; an empty one detaches the record. A record that is created in the
-     * same run ("NEW…") belongs to the user.
-     *
-     * @return list<int>
+     * The one record a submitted pointer names: its uid, 0 for none, or the id
+     * of a record that is created in this run, which belongs to the user. Null
+     * for everything else. Core decodes and splits values in several places, so
+     * only plain forms are accepted: 5, "pages_5", "5,".
      */
-    private function uidsOf(mixed $submitted): array
+    private function plainPointer(string $table, mixed $submitted, DataHandler $dataHandler): int|string|null
     {
-        $uids = [];
-        foreach (is_array($submitted) ? $submitted : explode(',', is_scalar($submitted) ? (string) $submitted : '') as $item) {
-            $item = is_scalar($item) ? trim((string) $item) : '';
-            if ($item === '' || str_starts_with($item, 'NEW')) {
+        /** @var array<string, mixed> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $records = [];
+        foreach (is_array($submitted) ? $submitted : explode(',', is_scalar($submitted) ? (string) $submitted : '?') as $item) {
+            $item = is_scalar($item) ? trim((string) $item) : '?';
+            if ($item === '' || $item === '0') {
                 continue;
             }
 
-            $separator = strrpos($item, '_');
-            $uid       = (int) ($separator === false ? $item : substr($item, $separator + 1));
-            if ($uid > 0) {
-                $uids[] = $uid;
+            if (preg_match('/^(?:(\w+)_)?([1-9]\d*)$/D', $item, $match) === 1 && ($match[1] === '' || isset($tca[$match[1]]))) {
+                $records[] = (int) $match[2];
+            } elseif (preg_match('/^NEW[A-Za-z0-9.]+$/D', $item) === 1 && $this->isCreatedByThisRun($table, $item, $dataHandler)) {
+                $records[] = $item;
+            } else {
+                return null;
             }
         }
 
-        return $uids;
+        return count($records) > 1 ? null : $records[0] ?? 0;
+    }
+
+    private function isCreatedByThisRun(string $table, string $id, DataHandler $dataHandler): bool
+    {
+        // Core replaces the id without looking at the table, so a record of
+        // another table must not have it too.
+        /** @phpstan-ignore property.internal */
+        foreach ($dataHandler->datamap as $otherTable => $records) {
+            if ((string) $otherTable !== $table && is_array($records) && isset($records[$id])) {
+                return false;
+            }
+        }
+
+        /** @phpstan-ignore property.internal, property.internal */
+        return ($dataHandler->substNEWwithIDs_table[$id] ?? $table) === $table && isset($dataHandler->datamap[$table][$id]);
+    }
+
+    /**
+     * The page a record is created on: a pid, or the negative uid of the record
+     * it is placed after. -2 when it cannot be told, which is no parent's page.
+     */
+    private function pageOf(string $table, mixed $pid): int
+    {
+        if (!is_numeric($pid)) {
+            return -2;
+        }
+
+        return (int) $pid >= 0 ? (int) $pid : $this->intOf($this->rowOf($table, -(int) $pid), 'pid', -2);
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function intOf(array $row, string $column, int $default): int
+    {
+        return is_numeric($row[$column] ?? null) ? (int) $row[$column] : $default;
     }
 
     /**
@@ -311,18 +380,23 @@ final class LanguageParentHook
      * The rights core asks for before it changes the record.
      *
      * @param array<string, mixed> $row
+     * @param mixed                $language the language to ask for instead of the record's own: a translator copies translations of records he may not edit for their language
      */
-    private function mayEdit(string $table, array $row, BackendUserAuthentication $backendUser): bool
+    private function mayEdit(string $table, array $row, mixed $language, BackendUserAuthentication $backendUser): bool
     {
+        /** @var array<string, array{ctrl?: array{languageField?: string, security?: array{ignoreRootLevelRestriction?: bool}}}> $tca */
+        $tca           = $GLOBALS['TCA'] ?? [];
+        $languageField = $tca[$table]['ctrl']['languageField'] ?? '';
+        if ($language !== null && isset($row[$languageField])) {
+            $row[$languageField] = $language;
+        }
+
         if ($row === [] || !$backendUser->check('tables_modify', $table) || !$this->hasRecordAccess($table, $row, $backendUser)) {
             return false;
         }
 
         $pid = $row['pid'] ?? null;
         if ($table !== 'pages' && is_numeric($pid) && (int) $pid === 0) {
-            /** @var array<string, array{ctrl?: array{security?: array{ignoreRootLevelRestriction?: bool}}}> $tca */
-            $tca = $GLOBALS['TCA'] ?? [];
-
             return (bool) ($tca[$table]['ctrl']['security']['ignoreRootLevelRestriction'] ?? false);
         }
 
