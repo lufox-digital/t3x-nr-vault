@@ -13,6 +13,7 @@ use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -227,6 +228,65 @@ final class SecretTcaHookCreateAclTest extends AbstractVaultFunctionalTestCase
             0,
             $this->countAuditEntries($identifier, AuditAction::AccessDenied->value, false),
         );
+    }
+
+    /**
+     * The owner does not depend on the right to the field "owner", and nobody
+     * but an administrator chooses another one.
+     */
+    #[Test]
+    #[DataProvider('ownersOfANewSecret')]
+    public function theCreatorOwnsTheNewSecret(bool $mayEditTheOwner, ?string $submittedOwner, string $userTsConfig, string $value): void
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('be_groups');
+        if (!$mayEditTheOwner) {
+            $connection->update('be_groups', ['non_exclude_fields' => ''], ['uid' => 31]);
+        }
+
+        $connection->update('be_users', ['TSconfig' => $userTsConfig], ['uid' => self::EDITOR_WITH_CREATE]);
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+        $identifier = 'owned_' . bin2hex(random_bytes(4));
+
+        $dataHandler = $this->processCreate(
+            ['pid' => self::STORAGE_PID, 'identifier' => $identifier, 'secret_input' => $value]
+            + ($submittedOwner === null ? [] : ['owner_uid' => $submittedOwner]),
+        );
+
+        $record = $this->findRecord($identifier);
+        self::assertIsArray($record, $this->errorLogText($dataHandler));
+        self::assertSame('', $this->errorLogText($dataHandler));
+        self::assertSame(self::EDITOR_WITH_CREATE, (int) $record['owner_uid']);
+        self::assertSame($value !== '', $record['encrypted_value'] !== null && $record['encrypted_value'] !== '');
+    }
+
+    /**
+     * @return iterable<string, array{bool, string|null, string, string}>
+     */
+    public static function ownersOfANewSecret(): iterable
+    {
+        $default = 'TCAdefaults.tx_nrvault_secret.owner_uid = 1';
+
+        yield 'without the field' => [false, null, '', 'a value'];
+        yield 'without the field and without a value' => [false, null, '', ''];
+        yield 'without the field, another owner submitted' => [false, 'be_users_1', '', 'a value'];
+        yield 'without the field, another owner as default' => [false, null, $default, 'a value'];
+        yield 'with the field' => [true, null, '', 'a value'];
+        yield 'with the field, another owner submitted' => [true, 'be_users_1', '', 'a value'];
+        yield 'with the field, no owner submitted' => [true, '0', '', 'a value'];
+        yield 'with the field, another owner as default' => [true, null, $default, 'a value'];
+    }
+
+    /**
+     * An administrator may create a secret for somebody else.
+     */
+    #[Test]
+    public function anAdministratorChoosesTheOwner(): void
+    {
+        $this->setUpBackendUser(1);
+
+        $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => 'for_somebody', 'secret_input' => 'a value', 'owner_uid' => (string) self::EDITOR_WITH_CREATE]);
+
+        self::assertSame(self::EDITOR_WITH_CREATE, (int) ($this->findRecord('for_somebody')['owner_uid'] ?? 0));
     }
 
     /**
