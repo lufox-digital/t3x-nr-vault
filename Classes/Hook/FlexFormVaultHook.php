@@ -17,6 +17,7 @@ use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\Dto\FlexFormPendingSecret;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
+use Netresearch\NrVault\Utility\RecordId;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use RuntimeException;
 use Throwable;
@@ -201,13 +202,7 @@ final class FlexFormVaultHook
         array $fieldArray,
         DataHandler $dataHandler,
     ): void {
-        // Get actual UID for new records
-        $uidRaw = $id;
-        if ($status === 'new') {
-            $uidRaw = $dataHandler->substNEWwithIDs[$id] ?? $id;
-        }
-
-        $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
+        $uid = RecordId::writtenUid($status, $table, $id, $dataHandler);
 
         // Process pending FlexForm secrets. The write that creates a workspace
         // version was captured under the live uid, and core reports it under
@@ -219,7 +214,9 @@ final class FlexFormVaultHook
             $pendingKey = is_numeric($liveUid) && (int) $liveUid > 0 ? (int) $liveUid : $id;
         }
 
-        foreach ($pending[$table][$pendingKey] ?? [] as $secretData) {
+        // No secret is stored for a record that core has not created.
+        $created = $status !== 'new' || $uid > 0;
+        foreach ($created ? $pending[$table][$pendingKey] ?? [] : [] as $secretData) {
             $this->storeFlexFormSecret($secretData, $table, $uid, $dataHandler);
         }
 
@@ -778,7 +775,7 @@ final class FlexFormVaultHook
         $message = 'FlexForm field "' . $fieldName . '" was not saved: its stored value could not be read, so the vault identifiers it submits cannot be checked. Nothing was changed.';
         if ($dataHandler instanceof DataHandler) {
             /** @phpstan-ignore method.internal */
-            $dataHandler->log($table, is_numeric($id) ? (int) $id : 0, 2, null, 1, $message);
+            $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, $message);
         }
 
         $this->addFlashMessage($message, 'Vault Error', ContextualFeedbackSeverity::ERROR);
@@ -1524,7 +1521,7 @@ final class FlexFormVaultHook
                     /** @phpstan-ignore method.internal */
                     $dataHandler->log(
                         $table,
-                        is_numeric($id) ? (int) $id : 0,
+                        RecordId::uidOf($id),
                         2,
                         null,
                         1,
@@ -1743,7 +1740,7 @@ final class FlexFormVaultHook
         /** @phpstan-ignore method.internal */
         $dataHandler->log(
             $table,
-            is_numeric($id) ? (int) $id : 0,
+            RecordId::uidOf($id),
             2,
             null,
             1,
@@ -1764,7 +1761,7 @@ final class FlexFormVaultHook
      */
     private function liveFlexArray(string $table, string|int $id, string $flexFieldName): ?array
     {
-        if (!is_numeric($id) || (int) $id <= 0) {
+        if (RecordId::uidOf($id) === 0) {
             return [];
         }
 
@@ -1807,12 +1804,12 @@ final class FlexFormVaultHook
      */
     private function keepLiveFlexSecretsOnPublish(string $table, string|int $id, mixed $value, DataHandler $dataHandler): void
     {
-        $versionUid = is_array($value) ? ($value['swapWith'] ?? null) : null;
+        $versionUid = RecordId::uidOfCommandValue(is_array($value) ? ($value['swapWith'] ?? null) : null);
         if (!is_array($value)
             || !in_array($value['action'] ?? null, ['swap', 'publish'], true)
-            || !is_numeric($versionUid)
-            || !is_numeric($id)
-            || (int) $versionUid === (int) $id
+            || $versionUid <= 0
+            || RecordId::isNew($id)
+            || $versionUid === (int) $id
             || !$this->tcaSchemaFactory->has($table)
             || !$this->workspaceVersionLookup->isWorkspaceAware($table)
         ) {
@@ -1826,9 +1823,9 @@ final class FlexFormVaultHook
         }
 
         try {
-            $rows    = $this->readRows($table, [(int) $id, (int) $versionUid]);
+            $rows    = $this->readRows($table, [(int) $id, $versionUid]);
             $live    = $rows[(int) $id] ?? null;
-            $version = $rows[(int) $versionUid] ?? null;
+            $version = $rows[$versionUid] ?? null;
             $oid     = $version['t3ver_oid'] ?? null;
             if ($live === null || $version === null || !is_numeric($oid) || (int) $oid !== (int) $id) {
                 return;
@@ -2212,7 +2209,7 @@ final class FlexFormVaultHook
     {
         $persistedRow = [];
 
-        if (is_numeric($id) && (int) $id > 0) {
+        if (RecordId::uidOf($id) > 0) {
             try {
                 $row = $this->connectionPool
                     ->getConnectionForTable($table)
@@ -2245,7 +2242,7 @@ final class FlexFormVaultHook
      */
     private function storedFlexArray(string $table, string|int $id, string $flexFieldName, ?DataHandler $dataHandler): ?array
     {
-        if (!is_numeric($id) || (int) $id <= 0) {
+        if (RecordId::uidOf($id) === 0) {
             return [];
         }
 

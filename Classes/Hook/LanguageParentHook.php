@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Netresearch\NrVault\Utility\RecordId;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
@@ -18,7 +19,6 @@ use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\Bitmask\Permission;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
-use TYPO3\CMS\Core\Utility\MathUtility;
 use WeakMap;
 
 use function count;
@@ -121,7 +121,7 @@ final class LanguageParentHook
 
                     // Core takes every id that is no plain integer for a new
                     // record.
-                    $uid  = MathUtility::canBeInterpretedAsInteger($id) ? max(0, (int) $id) : 0;
+                    $uid  = RecordId::uidOf($id);
                     $copy = $createdByCore && $uid === 0
                         ? ['pid' => $this->pageOf($table, $values['pid'] ?? null), 'language' => $values[$tca[$table]['ctrl']['languageField'] ?? ''] ?? null]
                         : null;

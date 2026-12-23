@@ -1027,6 +1027,27 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Core casts the uid of the version, so it publishes with this one too.
+     */
+    #[Test]
+    public function aVersionUidThatCoreCastsKeepsTheLiveSecretToo(): void
+    {
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion(new ActionService(), $liveValue);
+        $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => 'some-other-identifier', 'title' => 'Published'], ['uid' => $versionUid]);
+
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], [self::TABLE => [$liveUid => ['version' => ['action' => 'publish', 'swapWith' => $versionUid . 'x']]]]);
+        $dataHandler->process_cmdmap();
+        $GLOBALS['BE_USER']->setWorkspace(0);
+
+        self::assertSame(1, $this->getConnectionPool()->getConnectionForTable(self::TABLE)->count('*', self::TABLE, ['uid' => $liveUid, 'title' => 'Published']), 'Core published the version');
+        self::assertSame($liveId, $this->fieldOf($liveUid), self::LIVE_KEEPS_IDENTIFIER);
+        self::assertSame($liveValue, $this->get(VaultServiceInterface::class)->retrieve($liveId), self::LIVE_KEEPS_SECRET);
+    }
+
+    /**
      * Publish invariant: a version created while the field was empty does not
      * clear a secret the live record got later.
      */
