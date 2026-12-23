@@ -19,6 +19,7 @@ use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\Fixtures\SecretFixtureBuilder;
 use Netresearch\NrVault\Tests\Unit\TestCase;
+use Netresearch\NrVault\Tests\Unit\Traits\ReusedObjectIdTrait;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -27,17 +28,21 @@ use PHPUnit\Framework\MockObject\MockObject;
 use ReflectionClass;
 use RuntimeException;
 use Throwable;
+use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Expression\ExpressionBuilder;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Database\Query\Restriction\QueryRestrictionContainerInterface;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use WeakMap;
 
 #[CoversClass(SecretTcaHook::class)]
 #[AllowMockObjectsWithoutExpectations]
 final class SecretTcaHookTest extends TestCase
 {
+    use ReusedObjectIdTrait;
+
     private const TABLE = 'tx_nrvault_secret';
 
     private const READ_GROUPS_MM = 'tx_nrvault_secret_begroups_mm';
@@ -442,7 +447,7 @@ final class SecretTcaHookTest extends TestCase
         self::assertArrayHasKey('identifier', $fieldArray);
         // ... and parked for afterDatabaseOperations, which encrypts it once
         // the record exists. A value that is dropped here is never stored.
-        self::assertSame(['NEW123' => 'my-secret-value'], $this->readPrivate($this->hook, 'pendingSecrets'));
+        self::assertSame(['NEW123' => 'my-secret-value'], $this->readPrivate($this->hook, 'pendingSecrets', $dataHandler));
     }
 
     #[Test]
@@ -464,7 +469,7 @@ final class SecretTcaHookTest extends TestCase
         // Empty secret_input should just be removed
         self::assertArrayNotHasKey('secret_input', $fieldArray);
         // An empty submission means "unchanged", never "store an empty secret".
-        self::assertSame([], $this->readPrivate($this->hook, 'pendingSecrets'));
+        self::assertSame([], $this->readPrivate($this->hook, 'pendingSecrets', $dataHandler));
     }
 
     #[Test]
@@ -749,19 +754,20 @@ final class SecretTcaHookTest extends TestCase
             'identifier'   => 'value_bearing',
             'secret_input' => 'must-not-be-stored',
         ];
-        $messages = [];
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
 
         $hook->processDatamap_preProcessFieldArray(
             $fieldArray,
             self::TABLE,
             'NEW7',
-            $this->capturingDataHandler($messages),
+            $dataHandler,
         );
 
         self::assertNull($fieldArray);
         // The refused value must not be parked for afterDatabaseOperations to
         // pick up — the record it belonged to will never exist.
-        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'));
+        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets', $dataHandler));
     }
 
     /**
@@ -1486,10 +1492,11 @@ final class SecretTcaHookTest extends TestCase
             self::READ_GROUPS_MM  => $connection,
             self::WRITE_GROUPS_MM => $connection,
         ]));
-        $this->queueRevertedCreation($hook, 5);
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
+        $this->queueRevertedCreation($hook, 5, $dataHandler);
 
-        $messages = [];
-        $hook->processDatamap_afterAllOperations($this->capturingDataHandler($messages));
+        $hook->processDatamap_afterAllOperations($dataHandler);
 
         self::assertSame([
             ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
@@ -1506,19 +1513,175 @@ final class SecretTcaHookTest extends TestCase
             self::READ_GROUPS_MM  => $this->recordingConnection($calls, writeFailure: new RuntimeException(self::DELETE_FAILURE_MESSAGE)),
             self::WRITE_GROUPS_MM => $this->recordingConnection($calls),
         ]));
-        $this->queueRevertedCreation($hook, 5);
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
+        $this->queueRevertedCreation($hook, 5, $dataHandler);
 
-        $messages = [];
-        $hook->processDatamap_afterAllOperations($this->capturingDataHandler($messages));
+        $hook->processDatamap_afterAllOperations($dataHandler);
 
         self::assertCount(1, $messages);
         self::assertStringContainsString('could not be purged; manual reconciliation required.', $messages[0]);
 
-        // The queue is consumed: a second run of a DI-shared instance must not
+        // The queue is consumed: a second run of the DataHandler must not
         // re-log the same uid.
-        $secondRun = [];
-        $hook->processDatamap_afterAllOperations($this->capturingDataHandler($secondRun));
-        self::assertSame([], $secondRun);
+        $hook->processDatamap_afterAllOperations($dataHandler);
+        self::assertCount(1, $messages);
+    }
+
+    /**
+     * A nested DataHandler ends its run while the outer one still has to write
+     * the deferred MM rows of the creation it reverted, and while the outer
+     * edit has not reached its write.
+     */
+    #[Test]
+    public function aNestedRunLeavesTheStateOfTheOuterRunAlone(): void
+    {
+        $this->stubResolvableSecret();
+        $calls      = [];
+        $connection = $this->recordingConnection($calls);
+        $hook       = $this->hookWith($this->poolWith([
+            self::TABLE           => $connection,
+            self::READ_GROUPS_MM  => $connection,
+            self::WRITE_GROUPS_MM => $connection,
+        ]));
+        $outer          = $this->createMock(DataHandler::class);
+        $outer->datamap = [self::TABLE => [6 => ['description' => 'edited']]];
+        $this->queueRevertedCreation($hook, 5, $outer);
+        $fieldArray = ['description' => 'edited'];
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 6, $fieldArray, $outer);
+        $written = count($calls);
+        $nested  = $this->createMock(DataHandler::class);
+
+        $hook->processDatamap_beforeStart($nested);
+        $hook->processDatamap_afterAllOperations($nested);
+
+        self::assertCount($written, $calls, 'The relations are not written yet, so nothing is purged');
+        self::assertSame([6 => true], $this->readPrivate($hook, 'submittedBeforeWrite', $outer));
+
+        $hook->processDatamap_afterAllOperations($outer);
+
+        self::assertSame([
+            ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
+            ['delete', self::WRITE_GROUPS_MM, ['uid_local' => 5]],
+        ], array_slice($calls, $written));
+    }
+
+    /**
+     * Core calls no hook for a record it refuses to write, or when the run
+     * throws. The value submitted for the secret must not be stored by the edit
+     * of another DataHandler, nor by the next run of the same one.
+     *
+     * @param bool|null $runEnded what the same DataHandler does in between: end its run, or start the next one after a throw; null for another DataHandler
+     */
+    #[Test]
+    #[DataProvider('laterEditsOfARefusedRecord')]
+    public function aValueOfAnEditCoreRefusedIsNotStoredByALaterEdit(?bool $runEnded): void
+    {
+        $this->stubResolvableSecret();
+        $this->stubBackendRecords([
+            ['description' => 'stored'],
+            ['description' => 'stored'],
+            ['identifier' => self::SECRET_IDENTIFIER, 'owner_uid' => 1],
+        ]);
+        $hook = $this->hookWith($this->recordPool());
+        $this->vaultService->expects($this->never())->method('rotate');
+        $dataHandler = $this->createMock(DataHandler::class);
+        $later       = $runEnded === null ? $this->createMock(DataHandler::class) : $dataHandler;
+
+        $refused = ['description' => 'refused', 'secret_input' => 'refused-value'];
+        $hook->processDatamap_preProcessFieldArray($refused, self::TABLE, 5, $dataHandler);
+        self::assertSame(['5' => 'refused-value'], $this->readPrivate($hook, 'pendingSecrets', $dataHandler));
+        if ($runEnded === true) {
+            $hook->processDatamap_afterAllOperations($dataHandler);
+        } elseif ($runEnded === false) {
+            $hook->processDatamap_beforeStart($dataHandler);
+        }
+
+        $fieldArray = ['description' => 'later'];
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $later);
+        self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        $hook->processDatamap_afterDatabaseOperations('update', self::TABLE, 5, $fieldArray, $later);
+    }
+
+    /**
+     * @return iterable<string, array{bool|null}>
+     */
+    public static function laterEditsOfARefusedRecord(): iterable
+    {
+        yield 'another DataHandler' => [null];
+        yield 'the next run of the same DataHandler' => [true];
+        yield 'the next run of the same DataHandler after a throw' => [false];
+    }
+
+    /**
+     * A command is cancelled for the DataHandler that was refused: the run may
+     * end between the refusal and the cancellation when another hook throws.
+     */
+    #[Test]
+    public function aRefusedCommandCancelsNoCommandOfAnotherDataHandler(): void
+    {
+        $this->stubBackendRecords([false]);
+        $hook        = $this->hookWith($this->recordPool());
+        $dataHandler = $this->createMock(DataHandler::class);
+        $later       = $this->createMock(DataHandler::class);
+
+        $hook->processCmdmap_preProcess('undelete', self::TABLE, 5, null, $dataHandler);
+        $commandIsProcessed = false;
+        $hook->processCmdmap('undelete', self::TABLE, 5, null, $commandIsProcessed, $later, false);
+
+        self::assertFalse($commandIsProcessed);
+    }
+
+    /**
+     * A delete the vault handled, whose command another hook ended with a throw
+     * before processCmdmap(), does not cancel a later delete the vault does not
+     * handle.
+     */
+    #[Test]
+    public function aHandledDeleteThatThrewCancelsNoLaterDeleteOfTheSameDataHandler(): void
+    {
+        $this->secretRepository->method('findByUidIncludingDisabled')->willReturnOnConsecutiveCalls(
+            SecretFixtureBuilder::create(self::SECRET_IDENTIFIER)->withUid(5)->buildSecret(),
+            null,
+        );
+        $dataHandler = $this->createMock(DataHandler::class);
+
+        $this->hook->processCmdmap_preProcess('delete', self::TABLE, 5, null, $dataHandler);
+        $this->hook->processCmdmap_preProcess('delete', self::TABLE, 5, null, $dataHandler);
+        $commandIsProcessed = false;
+        $this->hook->processCmdmap('delete', self::TABLE, 5, null, $commandIsProcessed, $dataHandler, false);
+
+        self::assertFalse($commandIsProcessed);
+    }
+
+    #[Test]
+    public function aNewDataHandlerInheritsNothingFromAFreedOneWithTheSameObjectId(): void
+    {
+        $this->stubResolvableSecret();
+        $this->stubBackendRecords([['allowed_groups' => 2], false]);
+        $queryCalls = [];
+        $hook       = $this->hookWith($this->queryBuilderPool([
+            self::TABLE          => [['allowed_groups' => 2]],
+            self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ], $queryCalls));
+        $states = ['pendingSecrets', 'handledCommands', 'originalMetadata', 'originalMmRelations', 'revertedCreations', 'submittedBeforeWrite'];
+
+        $reused = $this->dataHandlerWithTheObjectIdOfAFreedOne(function (DataHandler $freed) use ($hook, $states): void {
+            $fieldArray     = ['allowed_groups' => '3', 'secret_input' => 'value'];
+            $freed->datamap = [self::TABLE => [5 => $fieldArray]];
+            $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $freed);
+            self::assertIsArray($fieldArray, self::NOT_ABORTED);
+            $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $freed);
+            $this->queueRevertedCreation($hook, 7, $freed);
+            $hook->processCmdmap_preProcess('undelete', self::TABLE, 5, null, $freed);
+            foreach ($states as $state) {
+                self::assertNotSame([], $this->readPrivate($hook, $state, $freed), $state);
+            }
+        }, self::createStub(BackendUserAuthentication::class));
+
+        foreach ($states as $state) {
+            self::assertSame([], $this->readPrivate($hook, $state, $reused), $state);
+        }
     }
 
     #[Test]
@@ -1534,12 +1697,13 @@ final class SecretTcaHookTest extends TestCase
             self::WRITE_GROUPS_MM => $connection,
         ]));
 
-        $messages = [];
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
         $this->invokePrivate($hook, 'auditRecordCreationOrCompensate', [
             self::SECRET_IDENTIFIER,
             5,
             ['identifier' => self::SECRET_IDENTIFIER],
-            $this->capturingDataHandler($messages),
+            $dataHandler,
         ]);
 
         self::assertCount(1, $messages);
@@ -1547,11 +1711,10 @@ final class SecretTcaHookTest extends TestCase
 
         // DataHandler writes the record's MM rows only after this hook has
         // run, so the purge is queued rather than performed here.
-        self::assertSame([5 => true], $this->readPrivate($hook, 'revertedCreations'));
+        self::assertSame([5 => true], $this->readPrivate($hook, 'revertedCreations', $dataHandler));
 
-        $purgeMessages = [];
-        $hook->processDatamap_afterAllOperations($this->capturingDataHandler($purgeMessages));
-        self::assertSame([], $purgeMessages);
+        $hook->processDatamap_afterAllOperations($dataHandler);
+        self::assertCount(1, $messages, 'The purge logs nothing');
         self::assertSame([
             ['delete', self::TABLE, ['uid' => 5, 'external_reference' => '']],
             ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
@@ -1570,12 +1733,13 @@ final class SecretTcaHookTest extends TestCase
         ]);
         $hook = $this->hookWith($pool);
 
-        $messages = [];
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
         $this->invokePrivate($hook, 'auditRecordCreationOrCompensate', [
             self::SECRET_IDENTIFIER,
             5,
             ['identifier' => self::SECRET_IDENTIFIER],
-            $this->capturingDataHandler($messages),
+            $dataHandler,
         ]);
 
         self::assertCount(1, $messages);
@@ -1583,11 +1747,10 @@ final class SecretTcaHookTest extends TestCase
 
         // The record still exists, so its relations rightfully belong to it
         // and nothing is queued for purging.
-        self::assertSame([], $this->readPrivate($hook, 'revertedCreations'));
+        self::assertSame([], $this->readPrivate($hook, 'revertedCreations', $dataHandler));
 
-        $purgeMessages = [];
-        $hook->processDatamap_afterAllOperations($this->capturingDataHandler($purgeMessages));
-        self::assertSame([], $purgeMessages);
+        $hook->processDatamap_afterAllOperations($dataHandler);
+        self::assertCount(1, $messages, 'The purge logs nothing');
         self::assertSame([], $calls);
     }
 
@@ -1611,7 +1774,7 @@ final class SecretTcaHookTest extends TestCase
         // the pre-change ACL.
         self::assertSame(
             [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]],
-            $this->readPrivate($hook, 'originalMmRelations')['5'] ?? null,
+            $this->readPrivate($hook, 'originalMmRelations', $dataHandler)['5'] ?? null,
         );
     }
 
@@ -1893,14 +2056,15 @@ final class SecretTcaHookTest extends TestCase
 
         $hook = $this->hookWith($this->recordPool());
 
-        $fieldArray = ['description' => 'edited', 'secret_input' => 'plaintext'];
-        $messages   = [];
-        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $this->capturingDataHandler($messages));
+        $fieldArray  = ['description' => 'edited', 'secret_input' => 'plaintext'];
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $dataHandler);
 
         self::assertNull($fieldArray);
-        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets'));
-        self::assertSame([], $this->readPrivate($hook, 'originalMetadata'));
-        self::assertSame([], $this->readPrivate($hook, 'originalMmRelations'));
+        self::assertSame([], $this->readPrivate($hook, 'pendingSecrets', $dataHandler));
+        self::assertSame([], $this->readPrivate($hook, 'originalMetadata', $dataHandler));
+        self::assertSame([], $this->readPrivate($hook, 'originalMmRelations', $dataHandler));
     }
 
     /**
@@ -2051,17 +2215,17 @@ final class SecretTcaHookTest extends TestCase
         $hook = $this->hookWith($pool);
 
         $fieldArray  = ['allowed_groups' => '3,4'];
-        $dataHandler = $this->createMock(DataHandler::class);
+        $messages    = [];
+        $dataHandler = $this->capturingDataHandler($messages);
         $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 5, $dataHandler);
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
 
-        $messages = [];
         $hook->processDatamap_afterDatabaseOperations(
             'update',
             self::TABLE,
             5,
             $fieldArray,
-            $this->capturingDataHandler($messages),
+            $dataHandler,
         );
 
         self::assertCount(1, $messages);
@@ -2152,13 +2316,12 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
-     * Queue $uid as a creation this hook rolled back, the state
+     * Queue $uid as a creation this hook rolled back in a run of the DataHandler, the state
      * processDatamap_afterAllOperations() acts on.
      */
-    private function queueRevertedCreation(SecretTcaHook $hook, int $uid): void
+    private function queueRevertedCreation(SecretTcaHook $hook, int $uid, DataHandler $dataHandler): void
     {
-        $property = (new ReflectionClass($hook))->getProperty('revertedCreations');
-        $property->setValue($hook, [$uid => true]);
+        $this->invokePrivate($hook, 'queueRelationPurge', [$uid, $dataHandler]);
     }
 
     /**
@@ -2487,11 +2650,15 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
+     * What the hook keeps for a run of the DataHandler.
+     *
      * @return array<array-key, mixed>
      */
-    private function readPrivate(SecretTcaHook $hook, string $property): array
+    private function readPrivate(SecretTcaHook $hook, string $property, DataHandler $dataHandler): array
     {
-        $value = (new ReflectionClass($hook))->getProperty($property)->getValue($hook);
+        $map = (new ReflectionClass($hook))->getProperty($property)->getValue($hook);
+        self::assertInstanceOf(WeakMap::class, $map);
+        $value = $map[$dataHandler] ?? [];
         self::assertIsArray($value);
 
         return $value;

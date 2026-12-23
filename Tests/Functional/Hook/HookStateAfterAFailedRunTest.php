@@ -13,10 +13,12 @@ use LogicException;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Hook\Fixtures\RefusingHook;
+use Netresearch\NrVault\Tests\Functional\Hook\Fixtures\RestartingHook;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -30,6 +32,7 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
  */
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(FlexFormVaultHook::class)]
+#[CoversClass(SecretTcaHook::class)]
 #[CoversClass(WorkspaceDiscardCleanup::class)]
 final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
 {
@@ -65,6 +68,58 @@ final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
 
         self::assertSame('later title', $this->readRow($uid)['title'], 'Core performed the second update');
         self::assertSame('stored-value', $vault->retrieve($identifier));
+        $this->assertAuditChainIsValid();
+    }
+
+    /**
+     * The same for the form of the secret record itself.
+     */
+    #[Test]
+    public function aValueOfARefusedSecretEditIsNotStoredByALaterEditOfTheSecret(): void
+    {
+        $vault      = $this->get(VaultServiceInterface::class);
+        $identifier = $this->generateUuidV7();
+        $vault->store($identifier, 'stored-value');
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret');
+        $uid        = $connection->select(['uid'], 'tx_nrvault_secret', ['identifier' => $identifier])->fetchOne();
+        self::assertIsNumeric($uid);
+        $uid         = (int) $uid;
+        $description = static fn (): mixed => $connection->select(['description'], 'tx_nrvault_secret', ['uid' => $uid])->fetchOne();
+
+        $this->withRefusingHook('processDatamapClass', fn (): DataHandler => $this->save(['tx_nrvault_secret' => [$uid => [
+            'description'  => 'refused',
+            'secret_input' => 'refused-value',
+        ]]]));
+        self::assertNotSame('refused', $description(), 'Core refused the first edit');
+
+        $this->save(['tx_nrvault_secret' => [$uid => ['description' => 'later']]]);
+
+        self::assertSame('later', $description(), 'Core performed the second edit');
+        self::assertSame('stored-value', $vault->retrieve($identifier));
+        $this->assertAuditChainIsValid();
+    }
+
+    /**
+     * Another hook runs the same command on the same DataHandler between its
+     * refusal and its cancellation. Core must carry out neither.
+     */
+    #[Test]
+    public function aRefusedCommandStaysRefusedWhenAnotherHookRunsItAgain(): void
+    {
+        $identifier = $this->generateUuidV7();
+        $this->get(VaultServiceInterface::class)->store($identifier, 'stored-value');
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret');
+        $connection->update('tx_nrvault_secret', ['deleted' => 1], ['identifier' => $identifier]);
+        $uid = $connection->fetchOne('SELECT uid FROM tx_nrvault_secret WHERE identifier = ?', [$identifier]);
+        self::assertIsNumeric($uid);
+
+        $this->withRefusingHook('processCmdmapClass', static function () use ($uid): void {
+            $handler = GeneralUtility::makeInstance(DataHandler::class);
+            $handler->start([], ['tx_nrvault_secret' => [(int) $uid => ['undelete' => 1]]]);
+            $handler->process_cmdmap();
+        }, RestartingHook::class);
+
+        self::assertEquals(1, $connection->fetchOne('SELECT deleted FROM tx_nrvault_secret WHERE uid = ?', [(int) $uid]));
         $this->assertAuditChainIsValid();
     }
 
@@ -140,13 +195,14 @@ final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
     /**
      * @param 'processCmdmapClass'|'processDatamapClass' $type
      * @param callable(): mixed                          $run
+     * @param class-string                               $hook
      */
-    private function withRefusingHook(string $type, callable $run): void
+    private function withRefusingHook(string $type, callable $run, string $hook = RefusingHook::class): void
     {
         $before = $GLOBALS['TYPO3_CONF_VARS'];
         /** @var array{SC_OPTIONS: array<string, array<string, array<string, class-string>>>} $configuration */
         $configuration                                                                   = $before;
-        $configuration['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php'][$type]['refusing'] = RefusingHook::class;
+        $configuration['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php'][$type]['refusing'] = $hook;
         $GLOBALS['TYPO3_CONF_VARS']                                                      = $configuration;
 
         try {

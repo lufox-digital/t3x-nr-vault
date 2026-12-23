@@ -1453,6 +1453,38 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * What the workspace recorded for a discarded version is dropped when the
+     * outer command ends. A nested DataHandler runs its command map before core
+     * removed the version, and must not take the outer command's note of it.
+     */
+    #[Test]
+    public function aNestedDataHandlerKeepsTheOuterDiscardedVersion(): void
+    {
+        $this->mockDiscard(holders: 1);
+        $connection = $this->createMock(Connection::class);
+        $connection->method('count')->willReturn(0);
+        $deletes = new class {
+            public int $count = 0;
+        };
+        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', ['tablename' => 'tx_test', 'record_uid' => 5, 'workspace' => 1, 'version_uid' => 7])->willReturnCallback(static function () use ($deletes): int {
+            return ++$deletes->count;
+        });
+        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $nested                     = $this->createMock(DataHandler::class);
+        $nested->BE_USER            = $this->backendUserIn(1);
+
+        $this->subject->processCmdmap_preProcess('version', 'tx_test', 7, ['action' => 'clearWSID'], $this->dataHandler, false);
+        $this->subject->processCmdmap_discardAction('tx_test', 7, ['uid' => 7, 't3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID]);
+        $this->subject->processCmdmap_beforeStart($nested);
+        $this->subject->processCmdmap_preProcess('move', 'tx_test', 3, 1, $nested, false);
+        $this->subject->processCmdmap_postProcess('move', 'tx_test', 3, 1, $nested, false);
+        self::assertSame(0, $deletes->count, 'The nested command must leave the note of the outer one alone');
+
+        $this->subject->processCmdmap_postProcess('version', 'tx_test', 7, ['action' => 'clearWSID'], $this->dataHandler, false);
+    }
+
+    /**
      * A delete that fails is reported and logged on the DataHandler.
      */
     #[Test]
@@ -1729,16 +1761,18 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
-     * Another hook starts a command map on the same DataHandler between the
-     * refusal and its cancellation: core must still not delete the record.
+     * Another hook runs the same delete on the same DataHandler between the
+     * refusal and its cancellation: core must delete the record in neither.
      */
     #[Test]
-    public function aRefusedDeleteStaysRefusedWhenAnotherCommandMapStarts(): void
+    public function aRefusedDeleteStaysRefusedWhenAnotherHookRunsItAgain(): void
     {
-        $this->refuseDelete(1);
+        $this->refuseDelete(2);
         $this->subject->processCmdmap_beforeStart($this->dataHandler);
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
 
-        self::assertTrue($this->isDeleteCancelled($this->dataHandler));
+        self::assertTrue($this->isDeleteCancelled($this->dataHandler), 'The inner delete');
+        self::assertTrue($this->isDeleteCancelled($this->dataHandler), 'The outer delete');
     }
 
     /**
@@ -3740,12 +3774,12 @@ final class DataHandlerHookTest extends TestCase
         ]);
         $row = ['uid' => 42, 'api_key' => self::EXISTING_UUID];
         $this->mockRows($row, $row);
+        $this->dataHandler->expects(self::exactly($refusals))->method('log')->with('tx_test', 42, 3, null, 1, self::stringContains('The record was preserved'));
         $this->vaultService->method('assertDeletable')->willReturnCallback(static function () use (&$refusals): void {
             if ($refusals-- > 0) {
                 throw new VaultException(self::DELETE_DENIED, 1797976201);
             }
         });
-        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 42, 3, null, 1, self::stringContains('The record was preserved'));
 
         $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
     }

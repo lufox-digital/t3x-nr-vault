@@ -400,7 +400,11 @@ final class WorkspaceDiscardCleanup
         }
     }
 
-    private function innermostCommandHandler(): ?DataHandler
+    /**
+     * The DataHandler whose command runs right now, for the discard hook, which
+     * core calls without it.
+     */
+    public function innermostCommandHandler(): ?DataHandler
     {
         for ($i = count($this->commandHandlers) - 1; $i >= 0; --$i) {
             $dataHandler = $this->commandHandlers[$i]->get();
