@@ -1,3 +1,0 @@
-- Before deploying, add the exact Vault host to `HTTP.allowed_hosts`, even for a public Vault server. HashiCorp storage and Transit cannot read credentials until the host is listed. If the list was empty, also list any API and OAuth token hosts that nr-vault must still reach.
-- A literal entry also lets an enabled audit webhook reach the private Vault host on any reachable port or path. Review webhook settings, editing rights and outbound network rules before adding the host.
-- Master-key rotation now stops if an omitted key file would require an unavailable or invalid configured provider. Restore the configured provider before rotating.

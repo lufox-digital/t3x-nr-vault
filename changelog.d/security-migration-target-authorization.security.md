@@ -1,1 +1,0 @@
-- Bind migration targets to one-time server-side wizard state and enforce current scanner, table, and field authorization before database access.
