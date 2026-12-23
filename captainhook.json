@@ -60,6 +60,14 @@
         "enabled": true,
         "actions": [
             {
+                "action": "gitleaks git --log-opts=\"origin/main..HEAD\" --redact --verbose --no-banner",
+                "conditions": [
+                    {
+                        "exec": "command -v gitleaks"
+                    }
+                ]
+            },
+            {
                 "action": "composer ci:test:php:unit",
                 "conditions": [
                     {
