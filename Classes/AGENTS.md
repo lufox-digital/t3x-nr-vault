@@ -37,6 +37,7 @@ Strict types, final classes, readonly properties, constructor promotion. DI via 
 | `Classes/Hook/VaultFailureReporter.php` | `report()` logs the cause and returns a message without it. Hooks run a vault change through `runChange()` or catch `MutationNotificationException` themselves: the change is saved. |
 | `Classes/Hook/WorkspaceVersionLookup.php` | Stateless workspace questions of the hooks: target workspace, version of a live record, the versions holding an identifier, delete placeholder |
 | `Classes/Hook/SecretTcaHook.php` | `tx_nrvault_secret` datamap guard; compensating rollback incl. MM ACL tiers |
+| `Classes/Hook/PageSecretsHook.php` | Deletes the secrets that lie on a deleted page through the vault, or refuses the page delete. It moves them to the root for the time of the command, so a page with secrets can only be deleted through a command map. Do not read `pid` of a secret inside a page delete: it is 0 until the command ends. |
 | `Classes/Command/VaultMigrateFieldCommand.php` | `vault:migrate-field` CLI |
 | `Classes/Command/VaultRotateMasterKeyCommand.php` | `vault:rotate-master-key` CLI |
 | `Classes/Upgrades/AuditHmacMigration.php` | Install-tool migration to HMAC chain (logic; version-neutral) |
