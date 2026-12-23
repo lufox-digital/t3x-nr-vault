@@ -14,6 +14,7 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Psr\Log\LoggerInterface;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 
+use function is_array;
 use function is_string;
 
 /**
@@ -246,6 +247,24 @@ final readonly class VaultFieldResolver
         }
 
         return $this->isSharedConfiguration($schema->getField($column)->getConfiguration());
+    }
+
+    /**
+     * Whether a translation can follow another record with this column, field
+     * by field (`allowLanguageSynchronization`).
+     *
+     * @param string $table  The table name
+     * @param string $column The column name
+     */
+    public function isSynchronisedColumn(string $table, string $column): bool
+    {
+        if (!$this->tcaSchemaFactory->has($table) || !$this->tcaSchemaFactory->get($table)->hasField($column)) {
+            return false;
+        }
+
+        $behaviour = $this->tcaSchemaFactory->get($table)->getField($column)->getConfiguration()['behaviour'] ?? null;
+
+        return is_array($behaviour) && (bool) ($behaviour['allowLanguageSynchronization'] ?? false);
     }
 
     /**

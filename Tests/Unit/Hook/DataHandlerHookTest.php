@@ -20,6 +20,7 @@ use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
@@ -4168,6 +4169,7 @@ final class DataHandlerHookTest extends TestCase
             ),
             $replacedSecretCleanup,
             $preparedVersionRows,
+            new LanguageParentHook($this->tcaSchemaFactory, $this->createMock(FlexFormTools::class), new VaultFailureReporter($this->failureLogger)),
         );
     }
 
