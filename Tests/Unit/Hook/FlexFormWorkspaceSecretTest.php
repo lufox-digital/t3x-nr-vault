@@ -762,6 +762,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
             new RecordLinkFactory($pool, $this->tcaSchemaFactory),
             $cleanup,
             new WorkspaceVersionLookup($pool),
+            $this->cleanupOfReplacedSecrets($vault, self::createStub(LoggerInterface::class)),
         );
     }
 }

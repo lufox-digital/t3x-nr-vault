@@ -124,6 +124,7 @@ final class FlexFormVaultHookTest extends TestCase
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
+            $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
         );
     }
 

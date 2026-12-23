@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Hook;
 
+use ArrayObject;
 use Doctrine\DBAL\Result;
 use Error;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -3765,6 +3766,90 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
+     * A retype whose new secret is stored: the replaced one goes only when the
+     * run is over, because translations are written after their default record.
+     */
+    #[Test]
+    public function aReplacedSecretIsDeletedAfterTheWholeRun(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $deleted = new ArrayObject();
+        $this->vaultService->method('delete')->willReturnCallback(static function (string $identifier) use ($deleted): void {
+            $deleted[] = $identifier;
+        });
+
+        $this->retypeAndPersist();
+        self::assertCount(0, $deleted, 'Nothing is deleted while records are still written');
+
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+        self::assertSame([self::EXISTING_UUID], $deleted->getArrayCopy());
+    }
+
+    /**
+     * The new secret could not be stored: the field names the old one again,
+     * which is not deleted.
+     */
+    #[Test]
+    public function aRetypeThatFailsToStoreKeepsTheReplacedSecret(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->method('store')->willThrowException(new VaultException(self::STORAGE_FAILED));
+        $this->vaultService->expects(self::never())->method('delete');
+        $this->connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 42]);
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * Core calls no hook for a record it refuses to write.
+     */
+    #[Test]
+    public function aRetypeCoreDidNotWriteDeletesNothing(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $fieldArray = ['api_key' => ['value' => 'retyped', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * A run that threw leaves its replaced secrets behind; the next run of the
+     * same DataHandler does not delete them.
+     */
+    #[Test]
+    public function aReplacedSecretOfARunThatThrewIsKept(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_beforeStart($this->dataHandler);
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * A failing lookup of what the record stores proves nothing: the new value
+     * is saved, the submitted identifier selects nothing.
+     */
+    #[Test]
+    public function aRetypeWhoseStoredIdentifierCannotBeReadDeletesNothing(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('db down', 1798047601));
+        $this->failureLogger->expects(self::once())->method('error');
+        $this->vaultService->expects(self::once())->method('store');
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
      * A delete of tx_test:42 whose secret refuses the first $refusals deletes.
      */
     private function refuseDelete(int $refusals): void
@@ -3902,6 +3987,23 @@ final class DataHandlerHookTest extends TestCase
         $this->connectionPool->method('getConnectionForTable')->willReturn($this->connection);
     }
 
+    private function stubLiveRecordWithASecret(): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->stubConnection();
+    }
+
+    /**
+     * Clear tx_test:42, type a new value and run the hook's two passes.
+     */
+    private function retypeAndPersist(): void
+    {
+        $fieldArray = ['api_key' => ['value' => 'retyped', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $this->dataHandler);
+    }
+
     /**
      * The query builder the hook reads rows through, without restrictions,
      * answering with $result. It has no translations.
@@ -3973,6 +4075,7 @@ final class DataHandlerHookTest extends TestCase
             $recordLinkFactory,
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
             $workspaceVersionLookup,
+            $replacedSecretCleanup = $this->cleanupOfReplacedSecrets($this->vaultService, $this->failureLogger),
         );
 
         return new DataHandlerHook(
@@ -4003,6 +4106,7 @@ final class DataHandlerHookTest extends TestCase
                 $this->accessControlGranting(),
                 self::createStub(AuditLogServiceInterface::class),
             ),
+            $replacedSecretCleanup,
         );
     }
 

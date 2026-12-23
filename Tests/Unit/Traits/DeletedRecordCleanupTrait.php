@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Unit\Traits;
 
 use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
+use Netresearch\NrVault\Hook\ReplacedSecretCleanup;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
@@ -29,6 +30,20 @@ trait DeletedRecordCleanupTrait
 {
     protected function cleanupAfterCoreDeleted(VaultServiceInterface $vault, LoggerInterface $logger): RecordDeleteCleanup
     {
+        return new RecordDeleteCleanup($vault, $this->resolverFindingNoHolder($vault, $logger), new VaultFailureReporter($logger));
+    }
+
+    /**
+     * A {@see ReplacedSecretCleanup} that sees no row holding a replaced
+     * secret.
+     */
+    protected function cleanupOfReplacedSecrets(VaultServiceInterface $vault, LoggerInterface $logger): ReplacedSecretCleanup
+    {
+        return new ReplacedSecretCleanup($vault, $this->resolverFindingNoHolder($vault, $logger), new VaultFailureReporter($logger));
+    }
+
+    private function resolverFindingNoHolder(VaultServiceInterface $vault, LoggerInterface $logger): TranslationSharedSecretResolver
+    {
         $count = self::createStub(Result::class);
         $count->method('fetchOne')->willReturn(0);
 
@@ -42,13 +57,9 @@ trait DeletedRecordCleanupTrait
         $pool = self::createStub(ConnectionPool::class);
         $pool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
 
-        return new RecordDeleteCleanup(
-            $vault,
-            new TranslationSharedSecretResolver(
-                $pool,
-                new VaultFieldResolver($vault, self::createStub(TcaSchemaFactory::class), $logger),
-            ),
-            new VaultFailureReporter($logger),
+        return new TranslationSharedSecretResolver(
+            $pool,
+            new VaultFieldResolver($vault, self::createStub(TcaSchemaFactory::class), $logger),
         );
     }
 }

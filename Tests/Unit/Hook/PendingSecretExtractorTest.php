@@ -115,6 +115,7 @@ final class PendingSecretExtractorTest extends TestCase
 
         self::assertInstanceOf(PendingSecret::class, $pending);
         self::assertTrue($pending->isNew);
+        self::assertSame(self::EXISTING_UUID, $pending->replacedIdentifier);
         self::assertNotSame(self::EXISTING_UUID, $pending->identifier);
         self::assertMatchesRegularExpression(self::UUID_V7_PATTERN, $pending->identifier);
     }

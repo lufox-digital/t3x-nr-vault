@@ -38,7 +38,10 @@ final class PendingSecretExtractor
      * explicit clear.
      *
      * Returns:
-     * - a {@see PendingSecret} with a non-empty value for a new / rotated secret,
+     * - a {@see PendingSecret} with a non-empty value for a new / rotated secret;
+     *   a new one names the submitted identifier it replaces (the clear control
+     *   was used before typing), which the caller has to compare with the
+     *   record,
      * - a {@see PendingSecret} with an empty value to DELETE the secret, but only
      *   when the field was explicitly cleared (checksum blanked while an
      *   identifier is still present),
@@ -60,7 +63,7 @@ final class PendingSecretExtractor
             $vaultIdentifier = $isNewSecret ? IdentifierValidator::generateUuid() : $existingIdentifier;
 
             return $isNewSecret
-                ? PendingSecret::createNew($secretValue, $vaultIdentifier)
+                ? PendingSecret::createNew($secretValue, $vaultIdentifier, $existingIdentifier)
                 : PendingSecret::createUpdate($secretValue, $vaultIdentifier, $originalChecksum);
         }
 
