@@ -289,6 +289,7 @@ final class SecretTcaHook
          */
         private readonly ?ConnectionPool $connectionPool = null,
         private readonly ?SiteSecretNamespaceValidator $siteNamespaceValidator = null,
+        private readonly ?VaultFailureReporter $failureReporter = null,
     ) {
         $this->pendingSecrets       = new WeakMap();
         $this->handledCommands      = new WeakMap();
@@ -615,8 +616,7 @@ final class SecretTcaHook
                 } catch (MutationNotificationException $e) {
                     // The value is stored; only a listener of the event failed.
                     $secretStored = true;
-                    /** @phpstan-ignore method.internal */
-                    $dataHandler->log(self::TABLE, $uid, 2, null, 4, $e->getMessage());
+                    $this->reportNotificationFailure($e, $uid, 'secret_input', $dataHandler);
                 } catch (Throwable $e) {
                     /** @phpstan-ignore method.internal */
                     $dataHandler->log(
@@ -787,8 +787,7 @@ final class SecretTcaHook
                 'Vault secret deletion requires being its owner or an administrator AND holding the secret.delete permission',
             );
         } catch (MutationNotificationException $e) {
-            /** @phpstan-ignore method.internal */
-            $dataHandler?->log(self::TABLE, $uid, 3, null, 4, $e->getMessage());
+            $this->reportNotificationFailure($e, $uid, 'identifier', $dataHandler);
         } catch (Throwable $e) {
             // Audit-write failure (the service reverted the delete) or any
             // other vault error: the record is preserved.
@@ -828,6 +827,13 @@ final class SecretTcaHook
         $key = $command . ':' . $uid;
         if (isset($this->handledCommands[$dataHandler][$key]) || isset($this->handledCommands[$this][$key])) {
             $commandIsProcessed = true;
+        }
+    }
+
+    private function reportNotificationFailure(MutationNotificationException $error, int $uid, string $fieldName, ?DataHandler $dataHandler): void
+    {
+        if ($dataHandler instanceof DataHandler) {
+            $this->failureReporter?->reportNotificationFailure($error, $dataHandler, self::TABLE, $uid, $fieldName);
         }
     }
 

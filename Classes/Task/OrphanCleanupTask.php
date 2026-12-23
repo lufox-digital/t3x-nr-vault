@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Task;
 use Netresearch\NrVault\Domain\Dto\OrphanReference;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\TechnicalActorException;
 use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Service\OrphanReferenceCheckerInterface;
@@ -234,6 +235,10 @@ final class OrphanCleanupTask extends AbstractTask
         try {
             $vaultService->delete($identifier, 'Scheduler orphan cleanup');
             $logger->info('Deleted orphan secret', ['identifier' => $identifier]);
+
+            return true;
+        } catch (MutationNotificationException) {
+            $logger->warning('Deleted orphan secret, but a listener of the delete event failed', ['identifier' => $identifier]);
 
             return true;
         } catch (Throwable $e) {

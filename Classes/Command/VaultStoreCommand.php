@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Command;
 
 use InvalidArgumentException;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -182,8 +183,12 @@ final class VaultStoreCommand extends Command
         // copy of the plaintext, and sodium_memzero() below separates the
         // copy-on-write pair instead of wiping both — the secret would survive
         // in memory in the copy the command believes it has cleared.
-        $store = function () use ($identifier, &$value, $options): void {
-            $this->vaultService->store($identifier, $value, $options);
+        $store = function () use ($identifier, &$value, $options, $io): void {
+            try {
+                $this->vaultService->store($identifier, $value, $options);
+            } catch (MutationNotificationException $e) {
+                $io->warning($e->getMessage());
+            }
         };
 
         try {

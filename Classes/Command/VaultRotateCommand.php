@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Command;
 
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -99,7 +100,12 @@ final class VaultRotateCommand extends Command
         }
 
         try {
-            $this->vaultService->rotate($identifier, $newValue, $reason);
+            try {
+                $this->vaultService->rotate($identifier, $newValue, $reason);
+            } catch (MutationNotificationException $e) {
+                $io->warning($e->getMessage());
+            }
+
             $io->success(sprintf('Secret "%s" rotated successfully', $identifier));
 
             // Show rotation info

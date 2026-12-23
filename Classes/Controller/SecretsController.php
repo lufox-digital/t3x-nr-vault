@@ -16,6 +16,7 @@ use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -363,7 +364,11 @@ final readonly class SecretsController
         }
 
         try {
-            $this->vaultService->delete($identifier, $reason);
+            try {
+                $this->vaultService->delete($identifier, $reason);
+            } catch (MutationNotificationException $e) {
+                $this->addFlashMessage($e->getMessage(), ContextualFeedbackSeverity::WARNING);
+            }
 
             $this->addFlashMessage(
                 $lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:secrets.delete.success'),
