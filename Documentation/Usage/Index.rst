@@ -120,11 +120,9 @@ product guarantees about a secret, not who is trusted with it.
             It would, however, claim the original's identifier and can shadow
             it — breaking a secret that was never touched.
     *   -   Move
-        -   Secrets live on the root level of the page tree. A secret moved
-            onto a page is deleted along with that page, through a code path
-            that applies no vault permission check and writes no audit entry.
-            The page a secret sits on grants nothing — the access scope is the
-            record's own :guilabel:`Scope page` field.
+        -   A secret is deleted together with the page it lies on, see
+            :ref:`usage-secrets-on-pages`. That page grants nothing — the
+            access scope is the record's own :guilabel:`Scope page` field.
 
 ..  note::
 
@@ -133,6 +131,35 @@ product guarantees about a secret, not who is trusted with it.
     That is deliberate — it keeps the delete auditable — but do not read a
     deleted secret as a disposed one. :ref:`operations-decommissioning` covers
     actual disposal.
+
+.. _usage-secrets-on-pages:
+
+Secrets on pages
+----------------
+
+A secret may lie at the root level or on a page. The vault module creates it at
+the root level; the list module can create it on any page the editor may write
+to. Deleting a page deletes the secrets on it and on its subpages:
+
+-  Every one of them needs the right to delete it: ``tx_nrvault:secret.delete``,
+   and being its owner or an administrator. The user also needs the right to
+   change the table of the secrets. If one is missing, the page is not deleted
+   and the backend says so; a refusal by the vault is audited.
+-  The secrets are deleted once TYPO3 has deleted the page. Each delete is
+   written to the audit log. If TYPO3 refuses to delete the page, the secrets
+   stay on it.
+-  Deleting a page in a workspace leaves its secrets alone. Publishing that
+   delete asks for the rights of the user who publishes. If the vault refuses,
+   the live page stays and the staged delete is gone.
+-  Restoring the page from the recycler does not restore its secrets: the vault
+   has no restore operation. The deleted rows still name the page.
+
+While TYPO3 deletes the page, its secrets lie at the root level and stay
+usable. If the delete fails, they get their page back, at the latest when PHP
+ends. A process that is killed in between leaves them at the root level.
+
+A script has to delete such a page with a command map of the DataHandler. A
+direct call of ``DataHandler::deleteAction()`` is refused.
 
 .. _usage-viewing-secrets:
 

@@ -971,8 +971,8 @@ final class SecretTcaHookTest extends TestCase
         ];
         yield 'move' => [
             'move',
-            'A vault secret cannot be moved: it belongs on the root level, where no page '
-            . 'operation can delete it unaudited.',
+            'A vault secret cannot be moved: the page it lies on grants nothing, and the secret '
+            . 'would be deleted together with the new page.',
         ];
     }
 

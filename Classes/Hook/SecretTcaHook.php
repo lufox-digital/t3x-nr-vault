@@ -174,13 +174,10 @@ final class SecretTcaHook
      *    SecretRepository::findByIdentifier() has no ORDER BY: the empty
      *    clone can win the lookup and make retrieve() fail for every
      *    consumer of a secret that is still perfectly intact.
-     *  - `move` is the only command that can take a secret off the root level
-     *    and into the page tree. A record on a page is deleted by
-     *    DataHandler::deleteSpecificPage(), which calls deleteRecord()
-     *    directly — that path never reaches this hook, so the per-secret ACL
-     *    and the audit entry are both skipped. `pid` carries no vault meaning
-     *    (the ACL scope is the separate `scope_pid` column), so the move buys
-     *    nothing and costs the record its protection.
+     *  - `move` would tie an existing secret to another page: it is deleted
+     *    with the page it lies on (see {@see PageSecretsHook}). `pid` carries no
+     *    other vault meaning (the ACL scope is the separate `scope_pid`
+     *    column), so the move buys nothing.
      *
      * @var array<string, string>
      */
@@ -189,8 +186,8 @@ final class SecretTcaHook
             . 'and its delete is documented as not reversible.',
         'copy' => 'A vault secret cannot be copied: the copy would carry no encrypted value and would '
             . 'claim the original identifier, shadowing it.',
-        'move' => 'A vault secret cannot be moved: it belongs on the root level, where no page '
-            . 'operation can delete it unaudited.',
+        'move' => 'A vault secret cannot be moved: the page it lies on grants nothing, and the secret '
+            . 'would be deleted together with the new page.',
     ];
 
     /**
