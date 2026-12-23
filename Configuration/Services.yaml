@@ -333,6 +333,9 @@ services:
   Netresearch\NrVault\Hook\SecretTcaHook:
     public: true
 
+  Netresearch\NrVault\Hook\PageSecretsHook:
+    public: true
+
   # FormEngine instantiates form-element nodes via NodeFactory which uses
   # makeInstance; the resolved service must be public.
   Netresearch\NrVault\Service\VaultFieldPermissionService:

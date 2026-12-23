@@ -24,10 +24,22 @@ final class CallbackDataHandlerHook
     /** @var (Closure(): void)|null */
     public static ?Closure $beforeCommand = null;
 
+    /** @var (Closure(): void)|null after the vault hooks saw the record core is about to delete */
+    public static ?Closure $onDelete = null;
+
     public function processDatamap_postProcessFieldArray(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $callback          = self::$beforeWrite;
         self::$beforeWrite = null;
+        if ($callback instanceof Closure) {
+            $callback();
+        }
+    }
+
+    public function processCmdmap_deleteAction(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $callback       = self::$onDelete;
+        self::$onDelete = null;
         if ($callback instanceof Closure) {
             $callback();
         }

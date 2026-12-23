@@ -11,6 +11,7 @@ use Netresearch\NrVault\Form\Element\VaultSecretElement;
 use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\VaultPermission;
 
@@ -73,4 +74,8 @@ defined('TYPO3') || exit;
 
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = SecretTcaHook::class;
+
+    // Secrets that lie on a page are deleted with it through the vault
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
+        = PageSecretsHook::class;
 })();
