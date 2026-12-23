@@ -22,6 +22,7 @@ use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
@@ -3746,7 +3747,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->connectionPool->method('getConnectionForTable')->willThrowException(new RuntimeException('db down', 1795200002));
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('db down', 1795200002));
         $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 7, 2, null, 1, self::stringContains('could not be compared with the live record before publishing'));
 
         $command = ['action' => 'publish', 'swapWith' => 8];
@@ -3782,7 +3783,7 @@ final class DataHandlerHookTest extends TestCase
 
         self::assertSame([
             ['tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 8]],
-            ['tx_test', ['api_key' => self::SECOND_UUID], ['uid' => 8]],
+            ['tx_test', ['api_key' => self::SECOND_UUID], ['uid' => 8, 't3ver_wsid' => 0, 'api_key' => self::EXISTING_UUID]],
         ], $updates, 'The version gets the live identifier, then back what it held');
     }
 
@@ -4133,6 +4134,7 @@ final class DataHandlerHookTest extends TestCase
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
             $workspaceVersionLookup,
             $replacedSecretCleanup = $this->cleanupOfReplacedSecrets($this->vaultService, $this->failureLogger),
+            $preparedVersionRows   = new PreparedVersionRows($this->connectionPool, $this->failureLogger),
         );
 
         return new DataHandlerHook(
@@ -4165,6 +4167,7 @@ final class DataHandlerHookTest extends TestCase
                 new VaultMutationTransaction($this->connectionPool),
             ),
             $replacedSecretCleanup,
+            $preparedVersionRows,
         );
     }
 
