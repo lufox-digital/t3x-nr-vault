@@ -71,8 +71,8 @@ final class InventoryConsistencyCheckTest extends TestCase
 
     /**
      * The restore this check exists for: the audit log came back, the secrets
-     * did not. Nothing in the extension removes a secret row — a delete sets
-     * `deleted = 1` — so a create with no row behind it is a lost row.
+     * did not. A delete leaves a row with `deleted = 1` for the identifier, so
+     * a create with no row behind it is a lost row.
      */
     #[Test]
     public function secretsTheAuditLogRemembersButTheTableDoesNotAreCritical(): void

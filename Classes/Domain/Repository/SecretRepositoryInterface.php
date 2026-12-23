@@ -122,6 +122,11 @@ interface SecretRepositoryInterface
      */
     public function setMetadata(int $uid, array $metadata): void;
 
+    /**
+     * Soft-delete the secret. The row of an earlier deleted secret with the
+     * same identifier is removed: the table holds one deleted row per
+     * identifier.
+     */
     public function delete(Secret $secret): void;
 
     /**

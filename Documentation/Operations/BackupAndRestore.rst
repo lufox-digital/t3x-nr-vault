@@ -278,7 +278,8 @@ used yet:
 ``inventory.missing_secrets``
     Identifiers the audit log records as created that have no row in
     ``tx_nrvault_secret``. A delete is a soft delete — the row stays with
-    ``deleted = 1`` — and nothing removes a secret row outright, so a create
+    ``deleted = 1`` — and only a later deleted secret with the same identifier
+    replaces it, so every identifier in the log still has a row and a create
     with nothing behind it is a lost row rather than a deleted one. Reported as
     CRITICAL: the plaintext exists nowhere else.
 

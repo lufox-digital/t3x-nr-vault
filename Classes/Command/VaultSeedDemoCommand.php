@@ -80,7 +80,7 @@ final class VaultSeedDemoCommand extends Command
 
         if ($existing !== [] && $force) {
             // Soft delete (deleted=1); UNIQUE KEY (identifier, deleted) lets reseed
-            // insert fresh deleted=0 rows. Dev-only: tombstone rows accumulate.
+            // insert fresh deleted=0 rows. One tombstone per identifier stays.
             foreach ($existing as $identifier) {
                 try {
                     $this->vaultService->delete($identifier, 'demo reseed');
