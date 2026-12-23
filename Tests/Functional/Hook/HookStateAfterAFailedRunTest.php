@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
 use LogicException;
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
@@ -64,6 +65,7 @@ final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
 
         self::assertSame('later title', $this->readRow($uid)['title'], 'Core performed the second update');
         self::assertSame('stored-value', $vault->retrieve($identifier));
+        $this->assertAuditChainIsValid();
     }
 
     /**
@@ -105,6 +107,7 @@ final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
         self::assertSame(1, preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $row['settings'], $match), 'The FlexForm holds an identifier');
         $vault = $this->get(VaultServiceInterface::class);
         self::assertSame(['plain-value', 'flex-value'], [$vault->retrieve($row['api_key']), $vault->retrieve($match[0])]);
+        $this->assertAuditChainIsValid();
     }
 
     /**
@@ -114,6 +117,11 @@ final class HookStateAfterAFailedRunTest extends AbstractVaultFunctionalTestCase
     {
         yield 'a copy only' => [false];
         yield 'a data map, then the copy' => [true];
+    }
+
+    private function assertAuditChainIsValid(): void
+    {
+        self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid());
     }
 
     /**

@@ -146,9 +146,8 @@ final class WorkspaceDiscardCleanup
         foreach ($vaultFields as $fieldName) {
             $identifier = $record[$fieldName] ?? '';
             if (is_string($identifier) && $identifier !== '') {
-                $discarded                                        = $this->discardedVersionSecrets[$dataHandler] ?? [];
-                $discarded[$table][(int) $versionUid][$fieldName] = $identifier;
-                $this->discardedVersionSecrets[$dataHandler]      = $discarded;
+                $this->discardedVersionSecrets[$dataHandler] ??= [];
+                $this->discardedVersionSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $identifier;
             }
         }
     }

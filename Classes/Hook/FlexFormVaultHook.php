@@ -433,13 +433,12 @@ final class FlexFormVaultHook
             }
 
             if ($identifiers !== []) {
-                $liveUid                                       = $record['t3ver_oid'] ?? 0;
-                $discarded                                     = $this->discardedFlexSecrets[$dataHandler] ?? [];
-                $discarded[$table][(int) $versionUid][$column] = [
+                $liveUid = $record['t3ver_oid'] ?? 0;
+                $this->discardedFlexSecrets[$dataHandler] ??= [];
+                $this->discardedFlexSecrets[$dataHandler][$table][(int) $versionUid][$column] = [
                     'uids'        => array_values(array_filter([(int) $versionUid, is_numeric($liveUid) ? (int) $liveUid : 0], static fn (int $candidate): bool => $candidate > 0)),
                     'identifiers' => $identifiers,
                 ];
-                $this->discardedFlexSecrets[$dataHandler] = $discarded;
             }
         }
     }
@@ -1622,9 +1621,8 @@ final class FlexFormVaultHook
             return;
         }
 
-        $pending                                = $this->pendingFlexSecrets[$dataHandler] ?? [];
-        $pending[$table][$id][]                 = $secret;
-        $this->pendingFlexSecrets[$dataHandler] = $pending;
+        $this->pendingFlexSecrets[$dataHandler] ??= [];
+        $this->pendingFlexSecrets[$dataHandler][$table][$id][] = $secret;
     }
 
     /**
@@ -1923,9 +1921,8 @@ final class FlexFormVaultHook
             $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $newXml], ['uid' => $versionUid]);
         }
 
-        $kept                                    = $this->keptLiveFlexSecrets[$dataHandler] ?? [];
-        $kept[$table][$versionUid][$column]      = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
-        $this->keptLiveFlexSecrets[$dataHandler] = $kept;
+        $this->keptLiveFlexSecrets[$dataHandler] ??= [];
+        $this->keptLiveFlexSecrets[$dataHandler][$table][$versionUid][$column] = ['xml' => $versionXml, 'displaced' => $displaced, 'live' => is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0];
     }
 
     /**

@@ -286,9 +286,11 @@ final class DataHandlerHook
         foreach ($vaultFieldNames as $fieldName) {
             // A marker of an earlier write of this record and field never
             // outlives the write that set it: only a write staged below sets it.
-            $draftWrites = $this->draftWrites[$run] ?? [];
-            unset($draftWrites[$table][$id][$fieldName]);
-            $this->draftWrites[$run] = $draftWrites;
+            if (isset($this->draftWrites[$run][$table][$id][$fieldName])) {
+                $draftWrites = $this->draftWrites[$run];
+                unset($draftWrites[$table][$id][$fieldName]);
+                $this->draftWrites[$run] = $draftWrites;
+            }
 
             // Check if field is in the data being saved
             if (!isset($fieldArray[$fieldName])) {
@@ -362,18 +364,16 @@ final class DataHandlerHook
             }
 
             if ($dataHandler instanceof DataHandler && !$pending->isNew && $pending->identifier !== '' && is_numeric($id)) {
-                $submitted                                = $this->submittedIdentifiers[$dataHandler] ?? [];
-                $submitted[$table][(int) $id][$fieldName] = $pending->identifier;
-                $this->submittedIdentifiers[$dataHandler] = $submitted;
+                $this->submittedIdentifiers[$dataHandler] ??= [];
+                $this->submittedIdentifiers[$dataHandler][$table][(int) $id][$fieldName] = $pending->identifier;
             }
 
             // Store pending secret for post-processing
-            $pendingSecrets                          = $this->pendingSecrets[$run] ?? [];
-            $pendingSecrets[$table][$id][$fieldName] = $pending;
-            $this->pendingSecrets[$run]              = $pendingSecrets;
+            $this->pendingSecrets[$run] ??= [];
+            $this->pendingSecrets[$run][$table][$id][$fieldName] = $pending;
             if (is_array($staged)) {
-                $draftWrites[$table][$id][$fieldName] = ['live' => $staged['live'], 'workspace' => $staged['workspace'], 'restore' => $staged['restore'], 'liveIdentifier' => $staged['liveIdentifier'], 'liveVersion' => $staged['liveVersion'], 'created' => $staged['created'], 'copyAccess' => $staged['copyAccess']];
-                $this->draftWrites[$run]              = $draftWrites;
+                $this->draftWrites[$run] ??= [];
+                $this->draftWrites[$run][$table][$id][$fieldName] = ['live' => $staged['live'], 'workspace' => $staged['workspace'], 'restore' => $staged['restore'], 'liveIdentifier' => $staged['liveIdentifier'], 'liveVersion' => $staged['liveVersion'], 'created' => $staged['created'], 'copyAccess' => $staged['copyAccess']];
             }
 
             // Store UUID in the database field (empty string if clearing)
@@ -405,11 +405,20 @@ final class DataHandlerHook
         // Process pending secrets for this record. In a workspace core writes
         // a live uid's data to its version and passes the version uid here,
         // while the pending secret was registered under the live uid (#582).
-        $run              = isset($this->pendingSecrets[$dataHandler]) ? $dataHandler : $this;
+        // A secret registered without a DataHandler is found under this hook.
+        $run        = $dataHandler;
+        $pendingKey = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler, $this->pendingSecrets[$run][$table] ?? []);
+        if (!isset($this->pendingSecrets[$run][$table][$pendingKey])) {
+            $run        = $this;
+            $pendingKey = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler, $this->pendingSecrets[$run][$table] ?? []);
+        }
+
         $pendingSecrets   = $this->pendingSecrets[$run] ?? [];
         $draftWrites      = $this->draftWrites[$run] ?? [];
-        $pendingKey       = $this->pendingKeyOf($table, $id, $uid, $status, $dataHandler, $pendingSecrets[$table] ?? []);
         $pendingForRecord = $pendingSecrets[$table][$pendingKey] ?? [];
+        if ($pendingForRecord === []) {
+            return;
+        }
 
         foreach ($pendingForRecord as $fieldName => $pending) {
             // Roll back the dangling UUID - clear the field so no orphan
@@ -543,6 +552,14 @@ final class DataHandlerHook
         if ($command !== 'delete') {
             return;
         }
+
+        // What an earlier delete of the record left when another hook ended it
+        // with a throw before processCmdmap(). Not dropped at the start of a
+        // command map: another hook may start one on this DataHandler between
+        // a refusal and its cancellation, and core must not delete then.
+        $denied = $this->deniedDeletions[$dataHandler] ?? [];
+        unset($denied[$table][(int) $id]);
+        $this->deniedDeletions[$dataHandler] = $denied;
 
         // A table without vault fields of its own can still have inline
         // children that do, and a discard of its workspace version reaches them.
@@ -831,7 +848,6 @@ final class DataHandlerHook
             $this->publishedClears[$dataHandler],
             $this->publishedVersions[$dataHandler],
             $this->duplicationCommands[$dataHandler],
-            $this->deniedDeletions[$dataHandler],
         );
     }
 
@@ -1423,9 +1439,8 @@ final class DataHandlerHook
             // record that goes away.
             $placeholder = is_array($version) && is_numeric($version['t3ver_state'] ?? null) && (int) $version['t3ver_state'] === 2;
             if ($workspace > 0) {
-                $published                             = $this->publishedVersions[$dataHandler] ?? [];
-                $published[$table][(int) $versionUid]  = ['live' => (int) $id, 'workspace' => $workspace];
-                $this->publishedVersions[$dataHandler] = $published;
+                $this->publishedVersions[$dataHandler] ??= [];
+                $this->publishedVersions[$dataHandler][$table][(int) $versionUid] = ['live' => (int) $id, 'workspace' => $workspace];
             }
 
             foreach ($vaultFields as $fieldName) {
@@ -1447,24 +1462,21 @@ final class DataHandlerHook
                 $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, (int) $versionUid, $liveId, $dataHandler) : null;
                 $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
                 if ($recorded === '' && $draftId === '') {
-                    $clears                                        = $this->publishedClears[$dataHandler] ?? [];
-                    $clears[$table][(int) $versionUid][$fieldName] = $plan;
-                    $this->publishedClears[$dataHandler]           = $clears;
+                    $this->publishedClears[$dataHandler] ??= [];
+                    $this->publishedClears[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
 
                     continue;
                 }
 
                 if ($recorded !== null && $recorded !== '' && $recorded === $draftId) {
-                    $drafts                                        = $this->publishedDrafts[$dataHandler] ?? [];
-                    $drafts[$table][(int) $versionUid][$fieldName] = $plan;
-                    $this->publishedDrafts[$dataHandler]           = $drafts;
+                    $this->publishedDrafts[$dataHandler] ??= [];
+                    $this->publishedDrafts[$dataHandler][$table][(int) $versionUid][$fieldName] = $plan;
                 } elseif ($liveId === $draftId) {
                     continue;
                 }
 
-                $kept                                        = $this->keptLiveSecrets[$dataHandler] ?? [];
-                $kept[$table][(int) $versionUid][$fieldName] = $draftId;
-                $this->keptLiveSecrets[$dataHandler]         = $kept;
+                $this->keptLiveSecrets[$dataHandler] ??= [];
+                $this->keptLiveSecrets[$dataHandler][$table][(int) $versionUid][$fieldName] = $draftId;
                 $connection->update($table, [$fieldName => $liveId], ['uid' => (int) $versionUid]);
             }
         } catch (Throwable $e) {
@@ -2020,9 +2032,8 @@ final class DataHandlerHook
             'operation'  => 'delete',
         ]);
 
-        $denied                              = $this->deniedDeletions[$dataHandler] ?? [];
-        $denied[$table][$uid]                = true;
-        $this->deniedDeletions[$dataHandler] = $denied;
+        $this->deniedDeletions[$dataHandler] ??= [];
+        $this->deniedDeletions[$dataHandler][$table][$uid] = true;
 
         /** @phpstan-ignore method.internal */
         $dataHandler->log(

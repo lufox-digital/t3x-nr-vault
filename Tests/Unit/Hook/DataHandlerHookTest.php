@@ -1705,28 +1705,70 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
-     * A delete is cancelled for the command that was refused, not for a later
-     * delete of the same record: the command may end between the refusal and
-     * its cancellation when another hook throws.
+     * A delete is cancelled for the DataHandler that was refused.
      */
     #[Test]
-    #[DataProvider('laterDeletesOfARefusedRecord')]
-    public function aRefusedDeleteCancelsNoLaterDelete(bool $sameDataHandler): void
+    public function aRefusedDeleteCancelsNoDeleteOfAnotherDataHandler(): void
+    {
+        $this->refuseDelete(1);
+
+        self::assertFalse($this->isDeleteCancelled($this->createMock(DataHandler::class)));
+    }
+
+    /**
+     * Another hook ended the refused delete with a throw before its
+     * cancellation. The next delete of the record is judged on its own.
+     */
+    #[Test]
+    public function aRefusedDeleteThatThrewCancelsNoLaterDeleteOfTheSameDataHandler(): void
+    {
+        $this->refuseDelete(1);
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+
+        self::assertFalse($this->isDeleteCancelled($this->dataHandler));
+    }
+
+    /**
+     * Another hook starts a command map on the same DataHandler between the
+     * refusal and its cancellation: core must still not delete the record.
+     */
+    #[Test]
+    public function aRefusedDeleteStaysRefusedWhenAnotherCommandMapStarts(): void
+    {
+        $this->refuseDelete(1);
+        $this->subject->processCmdmap_beforeStart($this->dataHandler);
+
+        self::assertTrue($this->isDeleteCancelled($this->dataHandler));
+    }
+
+    /**
+     * A direct call without a DataHandler registers the secret under the hook.
+     * What the DataHandler of the write callback registered itself, or an
+     * entry its last record left, does not hide it.
+     */
+    #[Test]
+    public function aSecretRegisteredWithoutADataHandlerIsStoredByOneThatWroteBefore(): void
     {
         $this->mockTcaSchemaForTable('tx_test', [
             'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
         ]);
-        $this->mockRows(['uid' => 42, 'api_key' => self::EXISTING_UUID]);
-        $this->vaultService->method('assertDeletable')->willThrowException(new VaultException(self::DELETE_DENIED, 1797976201));
-        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 42, 3, null, 1, self::stringContains('The record was preserved'));
-        $later = $sameDataHandler ? $this->dataHandler : $this->createMock(DataHandler::class);
+        $stored = [];
+        $this->vaultService->method('store')->willReturnCallback(static function (string $identifier, string $value) use (&$stored): void {
+            $stored[] = $value;
+        });
+        $this->dataHandler->substNEWwithIDs = ['NEW1' => 1, 'NEW2' => 2, 'NEW3' => 3];
+        $first                              = ['api_key' => 'first'];
+        $second                             = ['api_key' => 'second'];
+        $third                              = ['api_key' => 'third'];
 
-        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
-        $this->subject->processCmdmap_beforeStart($later);
-        $commandIsProcessed = false;
-        $this->subject->processCmdmap('delete', 'tx_test', 42, null, $commandIsProcessed, $later, false);
+        $this->subject->processDatamap_preProcessFieldArray($first, 'tx_test', 'NEW1', $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW1', $first, $this->dataHandler);
+        $this->subject->processDatamap_preProcessFieldArray($third, 'tx_test', 'NEW3', $this->dataHandler);
+        $this->subject->processDatamap_preProcessFieldArray($second, 'tx_test', 'NEW2');
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW2', $second, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('new', 'tx_test', 'NEW3', $third, $this->dataHandler);
 
-        self::assertFalse($commandIsProcessed);
+        self::assertSame(['first', 'second', 'third'], $stored);
     }
 
     /**
@@ -1748,15 +1790,6 @@ final class DataHandlerHookTest extends TestCase
         $this->subject->processCmdmap('delete', 'tx_test', 42, null, $commandIsProcessed, $reused, false);
 
         self::assertFalse($commandIsProcessed);
-    }
-
-    /**
-     * @return iterable<string, array{bool}>
-     */
-    public static function laterDeletesOfARefusedRecord(): iterable
-    {
-        yield 'another DataHandler' => [false];
-        yield 'the next command map of the same DataHandler' => [true];
     }
 
     /**
@@ -3695,6 +3728,34 @@ final class DataHandlerHookTest extends TestCase
         $command = ['action' => 'publish', 'swapWith' => 8];
         $this->subject->processCmdmap_preProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
         $this->subject->processCmdmap_postProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
+    }
+
+    /**
+     * A delete of tx_test:42 whose secret refuses the first $refusals deletes.
+     */
+    private function refuseDelete(int $refusals): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $row = ['uid' => 42, 'api_key' => self::EXISTING_UUID];
+        $this->mockRows($row, $row);
+        $this->vaultService->method('assertDeletable')->willReturnCallback(static function () use (&$refusals): void {
+            if ($refusals-- > 0) {
+                throw new VaultException(self::DELETE_DENIED, 1797976201);
+            }
+        });
+        $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 42, 3, null, 1, self::stringContains('The record was preserved'));
+
+        $this->subject->processCmdmap_preProcess('delete', 'tx_test', 42, null, $this->dataHandler, false);
+    }
+
+    private function isDeleteCancelled(DataHandler $dataHandler): bool
+    {
+        $commandIsProcessed = false;
+        $this->subject->processCmdmap('delete', 'tx_test', 42, null, $commandIsProcessed, $dataHandler, false);
+
+        return $commandIsProcessed;
     }
 
     /**
