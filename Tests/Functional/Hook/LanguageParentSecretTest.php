@@ -154,7 +154,7 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
     #[Test]
     public function aParentWhoseVersionHoldsTheSecretIsRefusedInTheWorkspace(): void
     {
-        $this->insert('sys_workspace', ['uid' => 1, 'pid' => 0, 'title' => 'Workspace', 'members' => 'be_users_' . self::EDITOR]);
+        $this->createWorkspaces();
         $ownParent   = $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'own-value');
         $newParent   = $this->record(self::EXCLUDED, self::FOREIGN_PAGE, null);
         $translation = $this->translationOf(self::EXCLUDED, $ownParent);
@@ -239,16 +239,27 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
      * A parent that is created in the same run belongs to the user.
      */
     #[Test]
-    public function aParentOfTheSameRunIsAccepted(): void
+    #[DataProvider('idsOfAParentOfTheSameRun')]
+    public function aParentOfTheSameRunIsAccepted(string $id): void
     {
         $this->setUpBackendUser(self::EDITOR);
         $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
-        $dataHandler->start([self::EXCLUDED => ['NEW2' => ['pid' => self::EDITOR_PAGE, 'title' => 'Parent', 'api_token' => 'a value'], 'NEW1' => ['pid' => self::EDITOR_PAGE, 'title' => 'New', 'sys_language_uid' => 1, 'l10n_parent' => 'NEW2']]], []);
+        $dataHandler->start([self::EXCLUDED => [$id => ['pid' => self::EDITOR_PAGE, 'title' => 'Parent', 'api_token' => 'a value'], 'NEW1' => ['pid' => self::EDITOR_PAGE, 'title' => 'New', 'sys_language_uid' => 1, 'l10n_parent' => $id]]], []);
         $dataHandler->process_datamap();
 
         self::assertSame('', $this->errorsOf($dataHandler));
         /** @phpstan-ignore property.internal */
-        self::assertSame($dataHandler->substNEWwithIDs['NEW2'] ?? null, $this->intOf(self::EXCLUDED, $this->newUidOf($dataHandler), 'l10n_parent'));
+        self::assertSame($dataHandler->substNEWwithIDs[$id] ?? null, $this->intOf(self::EXCLUDED, $this->newUidOf($dataHandler), 'l10n_parent'));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function idsOfAParentOfTheSameRun(): iterable
+    {
+        yield 'letters and digits' => ['NEW2'];
+        yield 'with a hyphen' => ['NEW-2'];
+        yield 'with a dot' => ['NEW65f.2'];
     }
 
     /**
@@ -400,6 +411,67 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         self::assertSame('', $this->errorsOf($dataHandler));
         self::assertSame($this->copyOf($dataHandler, $table, $original), $this->intOf($table, $this->copyOf($dataHandler, $table, $translation), 'l10n_parent'));
         self::assertNotSame($this->identifierIn($table, $original), $this->identifierIn($table, $this->copyOf($dataHandler, $table, $translation)));
+    }
+
+    /**
+     * The version another workspace has of the own parent holds a value that is
+     * not published yet. Core stores the live record and its value.
+     *
+     * @param int $workspace the workspace the editor works in
+     */
+    #[Test]
+    #[DataProvider('workspaces')]
+    public function aVersionOfTheParentStandsForTheLiveRecord(int $workspace): void
+    {
+        $this->createWorkspaces();
+        $parent      = $this->record(self::EXCLUDED, self::EDITOR_PAGE, null);
+        $translation = $this->translationOf(self::EXCLUDED, $parent);
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertSame('', $this->save(self::EXCLUDED, $parent, ['api_token' => 'staged-value']));
+        $version = $this->getConnectionPool()->getConnectionForTable(self::EXCLUDED)->select(['uid', 'api_token'], self::EXCLUDED, ['t3ver_oid' => $parent, 't3ver_wsid' => 1])->fetchAssociative();
+        self::assertIsArray($version);
+        self::assertIsNumeric($version['uid']);
+        $this->setUpBackendUser(self::EDITOR);
+        $GLOBALS['BE_USER']->setWorkspace($workspace);
+
+        self::assertSame('', $this->save(self::EXCLUDED, $translation, ['l10n_parent' => $version['uid'], 'title' => 'Changed']));
+
+        self::assertSame($parent, $this->intOf(self::EXCLUDED, $translation, 'l10n_parent'));
+        self::assertSame('', $this->valueOf(self::EXCLUDED, $translation), 'The live translation has no staged secret');
+        if ($workspace === 1) {
+            $row = $this->getConnectionPool()->getConnectionForTable(self::EXCLUDED)->select(['l10n_parent', 'api_token'], self::EXCLUDED, ['t3ver_oid' => $translation, 't3ver_wsid' => 1])->fetchAssociative();
+            self::assertSame(['l10n_parent' => $parent, 'api_token' => $version['api_token']], $row, 'Its version shares the staged one');
+        }
+    }
+
+    /**
+     * @return iterable<string, array{int}>
+     */
+    public static function workspaces(): iterable
+    {
+        yield 'live' => [0];
+        yield 'the workspace of the version' => [1];
+        yield 'another workspace' => [2];
+    }
+
+    /**
+     * @param int $workspace the workspace the editor works in
+     */
+    #[Test]
+    #[DataProvider('workspaces')]
+    public function aParentThatExistsOnlyInAWorkspaceIsAcceptedThereOnly(int $workspace): void
+    {
+        $this->createWorkspaces();
+        $translation = $this->translationOf(self::EXCLUDED, $this->record(self::EXCLUDED, self::EDITOR_PAGE, null));
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        $parent = $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'staged-value');
+        $this->setUpBackendUser(self::EDITOR);
+        $GLOBALS['BE_USER']->setWorkspace($workspace);
+
+        $errors = $this->save(self::EXCLUDED, $translation, ['l10n_parent' => $parent, 'title' => 'Changed']);
+
+        self::assertSame($workspace !== 1, str_contains($errors, self::REFUSAL), $errors);
+        self::assertSame('', $this->valueOf(self::EXCLUDED, $translation));
     }
 
     /**
@@ -649,6 +721,47 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * The type of the parent has no vault field now, but it can change.
+     */
+    #[Test]
+    #[DataProvider('vaultStructures')]
+    public function aFlexFormWithAVaultFieldInAnotherTypeNeedsTheRight(string $vault): void
+    {
+        $plain = '<T3DataStructure><sheets><sDEF><ROOT><type>array</type><el><note><label>Note</label><config><type>input</type></config></note></el></ROOT></sDEF></sheets></T3DataStructure>';
+        /** @var array<string, array{ctrl: array<string, mixed>, columns: array<string, array{config: array<string, mixed>}>, types: array<array-key, array<string, mixed>>}> $tca */
+        $tca = $GLOBALS['TCA'];
+        foreach (['settings', 'settings_extra'] as $column) {
+            $tca[self::FLEX]['columns'][$column]['config']['ds'] = (new Typo3Version())->getMajorVersion() >= 14 ? $plain : ['default' => $plain];
+        }
+
+        if ((new Typo3Version())->getMajorVersion() >= 14) {
+            $tca[self::FLEX]['ctrl']['type']        = 'title';
+            $tca[self::FLEX]['types']['with-vault'] = ['showitem' => 'title, settings', 'columnsOverrides' => ['settings' => ['config' => ['ds' => $vault]]]];
+        } else {
+            $tca[self::FLEX]['columns']['settings']['config']['ds_pointerField'] = 'title';
+            $tca[self::FLEX]['columns']['settings']['config']['ds']              = ['default' => $plain, 'with-vault' => $vault];
+        }
+
+        $GLOBALS['TCA'] = $tca;
+        /** @phpstan-ignore method.internal */
+        $this->get(TcaSchemaFactory::class)->rebuild($tca);
+        $newParent   = $this->record(self::FLEX, self::FOREIGN_PAGE, null);
+        $translation = $this->translationOf(self::FLEX, $this->record(self::FLEX, self::EDITOR_PAGE, null));
+        $this->setUpBackendUser(self::EDITOR);
+
+        self::assertStringContainsString(self::REFUSAL, $this->save(self::FLEX, $translation, ['l10n_parent' => $newParent]));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function vaultStructures(): iterable
+    {
+        yield 'in the TCA' => ['<T3DataStructure><sheets><sDEF><ROOT><type>array</type><el><apiKey><label>Key</label><config><type>input</type><renderType>vaultSecret</renderType></config></apiKey></el></ROOT></sDEF></sheets></T3DataStructure>'];
+        yield 'in a file' => ['FILE:EXT:nr_vault_test/Configuration/FlexForms/VaultField.xml'];
+    }
+
+    /**
      * A FlexForm column without a vault field is no concern of the vault.
      */
     #[Test]
@@ -734,6 +847,13 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         self::assertIsNumeric($uid);
 
         return (int) $uid;
+    }
+
+    private function createWorkspaces(): void
+    {
+        foreach ([1, 2] as $uid) {
+            $this->insert('sys_workspace', ['uid' => $uid, 'pid' => 0, 'title' => 'Workspace', 'members' => 'be_users_' . self::EDITOR]);
+        }
     }
 
     private function copy(string $table, int $uid, int $page): DataHandler
