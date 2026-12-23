@@ -13,21 +13,25 @@ import subprocess
 import sys
 import time
 
-# Scheduling hints from evidence run 51285615304, in seconds, including setup;
-# the split shards are estimates from separate runs of their test classes.
+# Scheduling hints from evidence run 51308191032, in seconds, including setup;
+# the parts of Command are estimates from separate runs of its test classes.
 # They affect placement only. New directories are discovered and get 60 seconds.
-WEIGHTS = {"Command": 643, "Security": 493, "Http": 443, "Audit": 429,
-           "Hook-1": 350, "Hook-2": 250, "Hook-3": 250,
-           "Service-1": 250, "Service-2": 250, "Service-3": 250, "Domain": 123}
+WEIGHTS = {"Security": 548, "Http": 537, "Audit": 462,
+           "Hook-1": 413, "Hook-3": 338, "Hook-2": 237,
+           "Command-1": 250, "Command-2": 250, "Domain": 131}
 # After every test Xdebug hands PHPUnit the paths of all classes the process has
 # loaded, up to 4096 per method. A test therefore costs more the more classes
 # ran before it, and a directory of tests for path-rich classes outgrows one
 # process. These directories run as several processes, each with whole test
 # classes; discover() finds the classes, so a new one is always assigned.
-UNIT_PARTS = {"Hook": 3, "Service": 3}
+UNIT_PARTS = {"Command": 2, "Hook": 3, "Service": 3}
 FUNCTIONAL_PARTS = 5
 # Seconds of single test classes that dominate a part. Placement only.
-CLASS_WEIGHTS = {"Tests/Unit/Hook/DataHandlerHookTest.php": 350,
+CLASS_WEIGHTS = {"Tests/Unit/Command/VaultCleanupOrphansCommandTest.php": 35,
+                 "Tests/Unit/Command/VaultMigrateFieldCommandTest.php": 30,
+                 "Tests/Unit/Command/VaultRotateMasterKeyCommandTest.php": 25,
+                 "Tests/Unit/Command/VaultAuditCommandTest.php": 10,
+                 "Tests/Unit/Hook/DataHandlerHookTest.php": 350,
                  "Tests/Unit/Hook/FlexFormVaultHookTest.php": 60,
                  "Tests/Unit/Hook/SecretTcaHookTest.php": 45,
                  "Tests/Unit/Hook/FlexFormDeletePreflightTest.php": 30,
