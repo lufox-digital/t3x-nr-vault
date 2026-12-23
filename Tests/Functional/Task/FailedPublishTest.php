@@ -47,6 +47,9 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 
     private const FLEX_TABLE = 'tx_nrvaulttest_versionedflex';
 
+    /** Translated, with an `l10n_mode = exclude` vault field. */
+    private const TRANSLATED_TABLE = 'tx_nrvaulttest_versionedl10n';
+
     private const WORKSPACE = 1;
 
     private const FAILURE = 1798052501;
@@ -147,14 +150,8 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     #[Test]
     public function aFlexFormVersionGetsItsValueBack(): void
     {
-        $liveUid = $this->createRecord(self::FLEX_TABLE, []);
-        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
-        $this->actionService->modifyRecord(self::FLEX_TABLE, $liveUid, ['settings' => $this->flex('version-value')]);
-        $versionUid = $this->versionOf(self::FLEX_TABLE, $liveUid);
-        $versionXml = $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings');
-        $GLOBALS['BE_USER']->setWorkspace(0);
-        $this->actionService->modifyRecord(self::FLEX_TABLE, $liveUid, ['settings' => $this->flex('live-value')]);
-        $otherUid = $this->createRecord(self::TABLE, []);
+        [$liveUid, $versionUid, $versionXml] = $this->createFlexVersion();
+        $otherUid                            = $this->createRecord(self::TABLE, []);
 
         $this->failPublish(self::FLEX_TABLE, $liveUid, $versionUid);
         self::assertNotSame($versionXml, $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings'), 'The failed publish left the prepared row');
@@ -177,6 +174,85 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         $this->actionService->deleteRecord(self::TABLE, $otherUid);
 
         self::assertSame('later-value', $this->columnOf(self::TABLE, $versionUid, 'api_key'));
+    }
+
+    /**
+     * The version of a translation shares the draft. While the publish of the
+     * default record is prepared, that version is the only row that names the
+     * draft; it must not be deleted with it.
+     */
+    #[Test]
+    #[DataProvider('commandsThatRemoveAVersion')]
+    public function aDraftOfAPreparedVersionIsNotDeletedWithTheVersionOfItsTranslation(string $action): void
+    {
+        [$liveUid, $translationUid, $liveId] = $this->createTranslatedRecord();
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TRANSLATED_TABLE, $translationUid, ['title' => 'Translation of the version']);
+        $this->actionService->modifyRecord(self::TRANSLATED_TABLE, $liveUid, ['api_token' => $this->changed($liveId)]);
+        $versionUid            = $this->versionOf(self::TRANSLATED_TABLE, $liveUid);
+        $translationVersionUid = $this->versionOf(self::TRANSLATED_TABLE, $translationUid);
+        $draftId               = $this->columnOf(self::TRANSLATED_TABLE, $versionUid, 'api_token');
+        self::assertSame($draftId, $this->columnOf(self::TRANSLATED_TABLE, $translationVersionUid, 'api_token'));
+        $failedDataHandler = $this->failPublish(self::TRANSLATED_TABLE, $liveUid, $versionUid);
+
+        if ($action === 'publish') {
+            $this->publish(self::TRANSLATED_TABLE, $translationUid, $translationVersionUid);
+        } else {
+            $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+            $this->actionService->clearWorkspaceRecord(self::TRANSLATED_TABLE, $translationVersionUid);
+        }
+
+        self::assertSame(0, $this->getConnectionPool()->getConnectionForTable(self::TRANSLATED_TABLE)->count('*', self::TRANSLATED_TABLE, ['uid' => $translationVersionUid]), 'The version of the translation is gone');
+        self::assertTrue($this->vaultService->exists($draftId), 'The draft is kept for the prepared version');
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $failedDataHandler->process_cmdmap();
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        self::assertSame('draft-value', $this->vaultService->retrieve($liveId), 'The staged change is still there to publish');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function commandsThatRemoveAVersion(): iterable
+    {
+        yield 'publish' => ['publish'];
+        yield 'discard' => ['discard'];
+    }
+
+    /**
+     * Another process deleted the draft meanwhile. The version keeps naming the
+     * live secret: a field that names a deleted secret refuses a new value.
+     */
+    #[Test]
+    public function aVersionDoesNotGetADeletedSecretBack(): void
+    {
+        [$liveUid, $versionUid, $liveId, $draftId] = $this->createStagedDraft();
+        $otherUid                                  = $this->createRecord(self::TABLE, []);
+        $this->failPublish(self::TABLE, $liveUid, $versionUid);
+        $this->vaultService->delete($draftId);
+
+        $this->actionService->deleteRecord(self::TABLE, $otherUid);
+
+        self::assertSame($liveId, $this->columnOf(self::TABLE, $versionUid, 'api_key'));
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->changed($liveId)]);
+        $this->publish(self::TABLE, $liveUid, $versionUid);
+        self::assertSame('draft-value', $this->vaultService->retrieve($liveId), 'The change can be entered again');
+    }
+
+    #[Test]
+    public function aFlexFormVersionDoesNotGetADeletedSecretBack(): void
+    {
+        [$liveUid, $versionUid, $versionXml] = $this->createFlexVersion();
+        $otherUid                            = $this->createRecord(self::TABLE, []);
+        $this->failPublish(self::FLEX_TABLE, $liveUid, $versionUid);
+        $prepared = $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings');
+        self::assertSame(1, preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $versionXml, $match));
+        $this->vaultService->delete($match[0]);
+
+        $this->actionService->deleteRecord(self::TABLE, $otherUid);
+
+        self::assertSame($prepared, $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings'));
     }
 
     /**
@@ -304,17 +380,62 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         $liveUid = $this->createRecord(self::TABLE, ['api_key' => 'live-value']);
         $liveId  = $this->columnOf(self::TABLE, $liveUid, 'api_key');
         $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
-        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => [
-            'value'             => 'draft-value',
-            '_vault_identifier' => $liveId,
-            '_vault_checksum'   => $this->get(EncryptionServiceInterface::class)->calculateChecksum('live-value'),
-        ]]);
+        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => $this->changed($liveId)]);
         $GLOBALS['BE_USER']->setWorkspace(0);
         $versionUid = $this->versionOf(self::TABLE, $liveUid);
         $draftId    = $this->columnOf(self::TABLE, $versionUid, 'api_key');
         self::assertNotSame($liveId, $draftId);
 
         return [$liveUid, $versionUid, $liveId, $draftId];
+    }
+
+    /**
+     * The form's value for a field that is changed from live-value to
+     * draft-value.
+     *
+     * @return array<string, string>
+     */
+    private function changed(string $liveId): array
+    {
+        return [
+            'value'             => 'draft-value',
+            '_vault_identifier' => $liveId,
+            '_vault_checksum'   => $this->get(EncryptionServiceInterface::class)->calculateChecksum('live-value'),
+        ];
+    }
+
+    /**
+     * A record and its translation, which shares its vault field.
+     *
+     * @return array{int, int, string} default uid, translation uid, live identifier
+     */
+    private function createTranslatedRecord(): array
+    {
+        $liveUid    = $this->createRecord(self::TRANSLATED_TABLE, ['api_token' => 'live-value']);
+        $liveId     = $this->columnOf(self::TRANSLATED_TABLE, $liveUid, 'api_token');
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::TRANSLATED_TABLE);
+        $connection->insert(self::TRANSLATED_TABLE, ['pid' => 1, 'title' => 'Translation', 'sys_language_uid' => 1, 'l10n_parent' => $liveUid, 'api_token' => $liveId]);
+
+        return [$liveUid, (int) $connection->lastInsertId(), $liveId];
+    }
+
+    /**
+     * A version whose FlexForm holds a secret of its own, while the live record
+     * got one after the version was created.
+     *
+     * @return array{int, int, string} live uid, version uid, XML of the version
+     */
+    private function createFlexVersion(): array
+    {
+        $liveUid = $this->createRecord(self::FLEX_TABLE, []);
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::FLEX_TABLE, $liveUid, ['settings' => $this->flex('version-value')]);
+        $versionUid = $this->versionOf(self::FLEX_TABLE, $liveUid);
+        $versionXml = $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings');
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $this->actionService->modifyRecord(self::FLEX_TABLE, $liveUid, ['settings' => $this->flex('live-value')]);
+
+        return [$liveUid, $versionUid, $versionXml];
     }
 
     /**

@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use Error;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
@@ -143,7 +144,7 @@ final class FlexFormCopyLinkFailureTest extends TestCase
                 new TranslationSharedSecretResolver($pool, new VaultFieldResolver($vault, $this->tcaSchemaFactory, $logger)),
                 new VaultFailureReporter($logger),
             ),
-            new PreparedVersionRows($pool, $logger),
+            new PreparedVersionRows($pool, $logger, self::createStub(SecretRepositoryInterface::class)),
         );
         $caught = null;
 

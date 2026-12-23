@@ -1238,3 +1238,6 @@ Netresearch\NrVault\Storage\HashiCorp\KvStoreInterface (interface)
   method read(string $identifier): ?array
   method reference(string $identifier): string
   method write(string $identifier, array $data): void
+
+Netresearch\NrVault\Utility\PreparedValuesInterface (interface)
+  method holds(string $table, string $column, string $identifier, array $excluding = …): bool

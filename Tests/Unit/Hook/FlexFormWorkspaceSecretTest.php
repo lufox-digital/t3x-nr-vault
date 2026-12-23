@@ -15,6 +15,7 @@ use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
@@ -776,7 +777,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
             $cleanup,
             new WorkspaceVersionLookup($pool),
             $this->cleanupOfReplacedSecrets($vault, self::createStub(LoggerInterface::class)),
-            new PreparedVersionRows($pool, self::createStub(LoggerInterface::class)),
+            new PreparedVersionRows($pool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
         );
     }
 }

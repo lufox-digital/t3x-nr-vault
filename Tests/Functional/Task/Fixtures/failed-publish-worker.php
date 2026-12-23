@@ -7,6 +7,7 @@
 
 declare(strict_types=1);
 
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Psr\Log\NullLogger;
 use TYPO3\CMS\Core\Database\ConnectionPool;
@@ -41,11 +42,11 @@ restore_exception_handler();
 ini_set('display_errors', '1');
 
 $pool        = new ConnectionPool();
-$rows        = new PreparedVersionRows($pool, new NullLogger());
+$rows        = new PreparedVersionRows($pool, new NullLogger(), new SecretRepository($pool));
 $dataHandler = (new ReflectionClass(DataHandler::class))->newInstanceWithoutConstructor();
 
 [$table, $versionUid, $workspace, $column, $held, $live] = $settings['row'];
-$rows->write($dataHandler, $table, $versionUid, $workspace, $column, $held, $live);
+$rows->write($dataHandler, $table, $versionUid, $workspace, $column, $held, [$held], $live);
 $prepared = $pool->getConnectionForTable($table)->select([$column], $table, ['uid' => $versionUid])->fetchOne();
 echo 'prepared ' . (is_string($prepared) ? $prepared : '') . "\n";
 

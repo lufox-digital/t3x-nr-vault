@@ -9,6 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Utility\PreparedValuesInterface;
 use Psr\Log\LoggerInterface;
 use Throwable;
 use TYPO3\CMS\Core\Database\ConnectionPool;
@@ -28,11 +31,12 @@ use function in_array;
  *
  * A row is put back only while it is still that version of that workspace and
  * its column holds exactly what was written for the publish: a later write
- * wins, and a row core swapped with the live record is not touched.
+ * wins, and a row core swapped with the live record is not touched. A secret
+ * that was deleted meanwhile is not named again: the row stays as prepared.
  */
-final class PreparedVersionRows
+final class PreparedVersionRows implements PreparedValuesInterface
 {
-    /** @var array<string, array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, written: string}> */
+    /** @var array<string, array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}> */
     private array $rows = [];
 
     private bool $restoresAtShutdown = false;
@@ -40,13 +44,18 @@ final class PreparedVersionRows
     public function __construct(
         private readonly ConnectionPool $connectionPool,
         private readonly LoggerInterface $logger,
+        private readonly SecretRepositoryInterface $secretRepository,
     ) {}
 
     /**
-     * Set the column of a version for its publish. $held is what it holds now.
+     * Set the column of a version for its publish. $held is what it holds now,
+     * $replaced the identifiers in it that $written does not name.
+     *
+     * @param list<string> $replaced
      */
-    public function write(DataHandler $dataHandler, string $table, int $uid, int $workspace, string $column, string $held, string $written): void
+    public function write(DataHandler $dataHandler, string $table, int $uid, int $workspace, string $column, string $held, array $replaced, string $written): void
     {
+        $secrets = array_values(array_filter($replaced, $this->isStored(...)));
         $this->restoreAtShutdown();
         // Noted before the write: taking back a write that did not happen
         // matches no row.
@@ -57,6 +66,7 @@ final class PreparedVersionRows
             'workspace'   => $workspace,
             'column'      => $column,
             'held'        => $held,
+            'secrets'     => $secrets,
             'written'     => $written,
         ];
         $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $written], ['uid' => $uid]);
@@ -74,6 +84,15 @@ final class PreparedVersionRows
             return;
         }
 
+        foreach ($row['secrets'] as $identifier) {
+            if (!$this->isStored($identifier)) {
+                unset($this->rows[$key]);
+                $this->logger->warning('The publish of a workspace version failed, and the secret it held was deleted meanwhile; its vault field names the live secret', ['table' => $table, 'uid' => $uid, 'column' => $column]);
+
+                return;
+            }
+        }
+
         $this->connectionPool->getConnectionForTable($table)->update(
             $table,
             [$column => $row['held']],
@@ -88,6 +107,24 @@ final class PreparedVersionRows
     public function forget(string $table, int $uid, string $column): void
     {
         unset($this->rows[$this->key($table, $uid, $column)]);
+    }
+
+    /**
+     * Whether a prepared row held this identifier in this column and may get it
+     * back. The table does not show it, so whoever deletes a secret that no row
+     * holds asks here too.
+     *
+     * @param list<int> $excluding uids that do not count
+     */
+    public function holds(string $table, string $column, string $identifier, array $excluding = []): bool
+    {
+        foreach ($this->rows as $row) {
+            if ($row['table'] === $table && $row['column'] === $column && in_array($identifier, $row['secrets'], true) && !in_array($row['uid'], $excluding, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -128,7 +165,7 @@ final class PreparedVersionRows
     }
 
     /**
-     * @param callable(array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, written: string}): bool $isLeftOver
+     * @param callable(array{dataHandler: WeakReference<DataHandler>, table: string, uid: int, workspace: int, column: string, held: string, secrets: list<string>, written: string}): bool $isLeftOver
      */
     private function restore(callable $isLeftOver): void
     {
@@ -148,6 +185,14 @@ final class PreparedVersionRows
                 ]);
             }
         }
+    }
+
+    /**
+     * A disabled secret counts: it can be enabled again.
+     */
+    private function isStored(string $identifier): bool
+    {
+        return $identifier !== '' && $this->secretRepository->findByIdentifierIncludingDisabled($identifier) instanceof Secret;
     }
 
     private function key(string $table, int $uid, string $column): string

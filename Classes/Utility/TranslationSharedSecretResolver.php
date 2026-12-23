@@ -36,6 +36,9 @@ final readonly class TranslationSharedSecretResolver
     public function __construct(
         private ConnectionPool $connectionPool,
         private VaultFieldResolver $vaultFieldResolver,
+        // A version prepared for its publish names the live secret in the
+        // table, but may get back what it held.
+        private ?PreparedValuesInterface $preparedValues = null,
     ) {}
 
     /**
@@ -120,6 +123,10 @@ final readonly class TranslationSharedSecretResolver
         string $identifier,
         int $uid,
     ): bool {
+        if ($this->preparedValues?->holds($table, $column, $identifier, [$uid]) === true) {
+            return true;
+        }
+
         $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
         $queryBuilder->andWhere(
             $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
@@ -145,6 +152,10 @@ final readonly class TranslationSharedSecretResolver
      */
     public function isValueHeldByAnyRow(string $table, string $column, string $identifier, array $excluding = []): bool
     {
+        if ($this->preparedValues?->holds($table, $column, $identifier, $excluding) === true) {
+            return true;
+        }
+
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
         $queryBuilder
@@ -171,6 +182,10 @@ final readonly class TranslationSharedSecretResolver
      */
     public function isIdentifierEmbeddedInAnyRow(string $table, string $column, string $identifier): bool
     {
+        if ($this->preparedValues?->holds($table, $column, $identifier) === true) {
+            return true;
+        }
+
         $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
         $queryBuilder
@@ -223,6 +238,10 @@ final readonly class TranslationSharedSecretResolver
         string $identifier,
         int $uid,
     ): bool {
+        if ($this->preparedValues?->holds($table, $column, $identifier, [$uid]) === true) {
+            return true;
+        }
+
         $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
         $pattern      = '%' . $queryBuilder->escapeLikeWildcards($identifier) . '%';
         $queryBuilder->andWhere(

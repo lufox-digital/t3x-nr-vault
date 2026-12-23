@@ -4134,7 +4134,7 @@ final class DataHandlerHookTest extends TestCase
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
             $workspaceVersionLookup,
             $replacedSecretCleanup = $this->cleanupOfReplacedSecrets($this->vaultService, $this->failureLogger),
-            $preparedVersionRows   = new PreparedVersionRows($this->connectionPool, $this->failureLogger),
+            $preparedVersionRows   = new PreparedVersionRows($this->connectionPool, $this->failureLogger, self::createStub(SecretRepositoryInterface::class)),
         );
 
         return new DataHandlerHook(

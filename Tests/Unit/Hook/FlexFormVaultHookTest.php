@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use InvalidArgumentException;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
@@ -126,7 +127,7 @@ final class FlexFormVaultHookTest extends TestCase
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
             $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
-            new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class)),
+            new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
         );
     }
 
