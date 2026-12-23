@@ -9,8 +9,10 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Closure;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\Dto\PendingSecret;
 use Netresearch\NrVault\Service\VaultFieldPermission;
@@ -449,13 +451,18 @@ final class DataHandlerHook
                 $rollbackValue = $draftWrite['restore'];
             }
 
+            $undoDraft = $draftWrite !== null ? $this->prepareDraft($table, $fieldName, $uid, $draftWrite, $pending, $dataHandler) : null;
+            if ($draftWrite !== null && !$undoDraft instanceof Closure) {
+                continue;
+            }
+
             // Filled by the failure-message factory below when persist() catches.
             // Captured here so the flash message and the DataHandler log detail —
             // which core replays to the same user — carry the SAME correlation
             // reference for one failure, and neither carries the cause.
             $userMessage = '';
 
-            $persist = function () use ($pending, $table, $fieldName, $uid, $rollbackValue, &$userMessage): ?Throwable {
+            $persist = function () use ($pending, $table, $fieldName, $uid, $rollbackValue, $dataHandler, &$userMessage): ?Throwable {
                 return $this->pendingSecretPersister->persist(
                     $pending,
                     // Built only for a new secret, inside the persister's failure
@@ -490,6 +497,7 @@ final class DataHandlerHook
                     function () use ($table, $uid, $fieldName, $rollbackValue): void {
                         $this->rollBackField($table, $uid, $fieldName, $rollbackValue);
                     },
+                    fn (MutationNotificationException $e) => $this->failureReporter->reportNotificationFailure($e, $dataHandler, $table, $uid, $fieldName),
                 );
             };
 
@@ -510,12 +518,15 @@ final class DataHandlerHook
                     1,
                     'Vault error for field "' . $fieldName . '": ' . $userMessage,
                 );
+                if ($undoDraft instanceof Closure) {
+                    $this->undoDraft($undoDraft, $table, $fieldName, $uid, $dataHandler);
+                }
 
                 continue;
             }
 
-            if ($draftWrite !== null) {
-                $this->recordDraft($table, $fieldName, $uid, $draftWrite, $pending->value !== '' ? $pending->identifier : '', $dataHandler);
+            if ($draftWrite !== null && $pending->value !== '') {
+                $this->recordDraft($table, $fieldName, $uid, $draftWrite, $pending->identifier, $dataHandler);
             }
 
             if ($pending->replacedIdentifier !== '') {
@@ -1388,46 +1399,99 @@ final class DataHandlerHook
     }
 
     /**
-     * Record what a draft write staged, once its secret is stored. A failing
+     * What a draft write needs before the vault is changed, so that a failure
+     * here leaves the draft and its record as they were:
+     *
+     * - a clear is recorded before the draft it replaces is deleted,
+     * - a secret of the version that becomes the draft takes the access of the
+     *   live secret before it is rotated. The editor must be allowed to rotate
+     *   it as it is; the access of the live secret does not grant that.
+     *
+     * Returns what undoes this step when the change of the vault fails, null
+     * where the write was given up and the error logged.
+     *
+     * @param array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool} $draftWrite
+     *
+     * @return (Closure(): void)|null
+     */
+    private function prepareDraft(string $table, string $fieldName, int $uid, array $draftWrite, PendingSecret $pending, DataHandler $dataHandler): ?Closure
+    {
+        try {
+            if ($pending->value === '') {
+                return $this->workspaceDrafts->recordClear($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $uid, $draftWrite['liveIdentifier'], $draftWrite['liveVersion']);
+            }
+
+            if ($draftWrite['copyAccess'] && !$draftWrite['created']) {
+                $this->workspaceDrafts->assertMayStage($pending->identifier, false);
+
+                return $this->workspaceDrafts->copyAccess($draftWrite['liveIdentifier'], $pending->identifier);
+            }
+        } catch (Throwable $e) {
+            $this->rollBackField($table, $uid, $fieldName, $draftWrite['restore']);
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_prepare', 'The change of field "' . $fieldName . '" was not saved, and what the workspace holds for it is unchanged.');
+
+            return null;
+        }
+
+        return static function (): void {};
+    }
+
+    /**
+     * @param Closure(): void $undoDraft what prepareDraft() returned
+     */
+    private function undoDraft(Closure $undoDraft, string $table, string $fieldName, int $uid, DataHandler $dataHandler): void
+    {
+        try {
+            $undoDraft();
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_undo', 'The change of field "' . $fieldName . '" was not saved, but what the workspace recorded for it, or the access of its staged secret, could not be put back.');
+        }
+    }
+
+    /**
+     * Record the draft of a change, once its secret is stored. A failing
      * record is logged as an error: publishing then keeps the live secret and
      * the staged change is lost.
+     *
+     * A draft this write created first takes the live secret's owner, groups
+     * and frontend flag: another editor of the workspace may change or clear
+     * it. Where that fails, the draft is deleted before anything is recorded,
+     * so what the workspace recorded for the field earlier stays.
      *
      * @param array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool} $draftWrite
      */
     private function recordDraft(string $table, string $fieldName, int $uid, array $draftWrite, string $identifier, DataHandler $dataHandler): void
     {
+        if ($draftWrite['created']) {
+            try {
+                $this->workspaceDrafts->copyAccess($draftWrite['liveIdentifier'], $identifier);
+            } catch (Throwable $e) {
+                $this->rollBackField($table, $uid, $fieldName, $draftWrite['restore']);
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_access', 'The change of field "' . $fieldName . '" was not saved: the access of the live secret could not be copied to it.');
+                $this->discardNewDraft($table, $fieldName, $uid, $identifier, $dataHandler);
+
+                return;
+            }
+        }
+
         try {
             $this->workspaceDrafts->record($table, $draftWrite['live'], $fieldName, $draftWrite['workspace'], $identifier, $uid, $draftWrite['liveIdentifier'], $draftWrite['liveVersion']);
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_record', 'The change of field "' . $fieldName . '" was stored, but could not be recorded for the workspace; publishing the version keeps the live secret.');
-
-            return;
         }
+    }
 
-        if (!$draftWrite['copyAccess'] || $identifier === '') {
-            return;
-        }
-
-        // The draft carries the live secret's owner, groups and frontend flag:
-        // another editor of the workspace may change or clear it. The copy comes
-        // after the record, so a draft is never left unrecorded; where it fails,
-        // the change is undone.
+    /**
+     * Delete a draft this write created, under the right it was created with.
+     */
+    private function discardNewDraft(string $table, string $fieldName, int $uid, string $identifier, DataHandler $dataHandler): void
+    {
         try {
-            $this->workspaceDrafts->copyAccess($draftWrite['liveIdentifier'], $identifier);
+            $this->workspaceDrafts->stageScope($identifier, function () use ($table, $fieldName, $uid, $identifier, $dataHandler): void {
+                $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Workspace draft discarded: the access of the live secret could not be copied'), $dataHandler, $table, $uid, $fieldName);
+            });
         } catch (Throwable $e) {
-            $this->rollBackField($table, $uid, $fieldName, $draftWrite['restore']);
-
-            try {
-                $this->workspaceDrafts->forget($table, $draftWrite['live'], $draftWrite['workspace'], $fieldName, $uid);
-                if ($draftWrite['created']) {
-                    $this->vaultService->delete($identifier, 'Workspace draft discarded: the access of the live secret could not be copied');
-                }
-            } catch (Throwable) {
-                // The failure of the copy is reported below; a row or secret that
-                // stays is applied or deleted only for the version it names.
-            }
-
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_access', 'The change of field "' . $fieldName . '" was not saved: the access of the live secret could not be copied to it.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'workspace_draft_discard', 'The secret stored for the change of field "' . $fieldName . '" could not be deleted; it stays in the vault and no record uses it.');
         }
     }
 
@@ -1534,7 +1598,7 @@ final class DataHandlerHook
 
             $this->connectionPool->getConnectionForTable($table)->update($table, [$fieldName => ''], ['uid' => $versionUid]);
             if (!$this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $draftId, [$versionUid])) {
-                $this->workspaceDrafts->deleteDraft($table, $liveUid, $fieldName, $workspace, $versionUid, $draftId);
+                $this->failureReporter->runChange(fn () => $this->workspaceDrafts->deleteDraft($table, $liveUid, $fieldName, $workspace, $versionUid, $draftId), $dataHandler, $table, $liveUid, $fieldName);
             }
 
             $this->workspaceDrafts->forget($table, $liveUid, $workspace, $fieldName, $versionUid);
@@ -1698,7 +1762,7 @@ final class DataHandlerHook
     private function applyStagedSecret(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $draft, array $plan): void
     {
         try {
-            $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft);
+            $this->failureReporter->runChange(fn () => $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft), $dataHandler, $table, $plan['liveUid'], $fieldName);
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged and the staged copy is deleted; the change has to be entered again.');
 
@@ -1739,7 +1803,7 @@ final class DataHandlerHook
             return;
         }
 
-        $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft);
+        $this->failureReporter->runChange(fn () => $this->workspaceDrafts->deleteDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $draft), $dataHandler, $table, $plan['liveUid'], $fieldName);
     }
 
     /**
@@ -1933,7 +1997,7 @@ final class DataHandlerHook
                 $newIdentifier = IdentifierValidator::generateUuid();
 
                 // Store as new secret
-                $this->vaultService->store($newIdentifier, $sourceValue, [
+                $options = [
                     'metadata' => $this->recordLinkFactory->forField(
                         SecretRecordLink::SOURCE_RECORD_COPY,
                         $table,
@@ -1941,7 +2005,8 @@ final class DataHandlerHook
                         $newId,
                         ['copied_from' => $sourceIdentifier],
                     ),
-                ]);
+                ];
+                $this->failureReporter->runChange(fn () => $this->vaultService->store($newIdentifier, $sourceValue, $options), $dataHandler, $table, $newId, $fieldName);
 
                 // Track update for the copied record
                 $updates[$fieldName] = $newIdentifier;
@@ -2103,7 +2168,7 @@ final class DataHandlerHook
     ): void {
         foreach ($clonedUpdates as $clonedField => $clonedIdentifier) {
             try {
-                $this->vaultService->delete($clonedIdentifier, 'Record copy rolled back');
+                $this->failureReporter->runChange(fn () => $this->vaultService->delete($clonedIdentifier, 'Record copy rolled back'), $dataHandler, $table, $newId, $clonedField);
             } catch (Throwable $compensationError) {
                 // The clone is orphaned rather than dangerous (nothing
                 // references it any more) — record it for the administrator and

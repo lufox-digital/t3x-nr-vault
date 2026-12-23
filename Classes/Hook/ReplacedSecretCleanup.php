@@ -90,7 +90,7 @@ final class ReplacedSecretCleanup
                     ? $this->translationSharedSecretResolver->isIdentifierEmbeddedInAnyRow($table, $fieldName, $identifier)
                     : $this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier);
                 if (!$held) {
-                    $this->vaultService->delete($identifier, 'Replaced by a newly entered value');
+                    $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Replaced by a newly entered value'), $dataHandler, $table, $candidate['uid'], $fieldName);
                 }
             } catch (SecretNotFoundException) {
                 // Already gone, for example with a translation that shared it.

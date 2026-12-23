@@ -9,9 +9,11 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Utility\LocalisationHelper;
 use Psr\Log\LoggerInterface;
 use Throwable;
+use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Localization\LanguageService;
 
 use function is_string;
@@ -53,6 +55,9 @@ final readonly class VaultFailureReporter
      */
     private const LOG_MESSAGE = 'Vault operation failed';
 
+    /** Constant for the same reasons as {@see LOG_MESSAGE}. */
+    private const NOTIFICATION_LOG_MESSAGE = 'Vault change saved, but a listener of its event failed';
+
     private const LABEL_KEY = 'LLL:EXT:nr_vault/Resources/Private/Language/locallang.xlf:hook.vaultFailure.reference';
 
     private const FALLBACK_MESSAGE = 'The vault operation could not be completed. Please ask an administrator to check the vault log for reference %s.';
@@ -77,6 +82,52 @@ final readonly class VaultFailureReporter
      */
     public function report(Throwable $error, array $context = []): string
     {
+        return str_replace('%s', $this->logUnderReference(self::LOG_MESSAGE, $error, $context), $this->getMessageTemplate());
+    }
+
+    /**
+     * Run a change of the vault for a record's field. A listener that throws
+     * after the change was saved is reported to the editor as a warning, and
+     * the caller goes on as for any saved change. A change that failed throws.
+     *
+     * @param callable(): void $change
+     */
+    public function runChange(callable $change, DataHandler $dataHandler, string $table, int $uid, string $fieldName): void
+    {
+        try {
+            $change();
+        } catch (MutationNotificationException $e) {
+            $this->reportNotificationFailure($e, $dataHandler, $table, $uid, $fieldName);
+        }
+    }
+
+    /**
+     * Tell the editor that a change of the vault was saved although a listener
+     * of its event threw. Never throws: the change stands either way.
+     */
+    public function reportNotificationFailure(MutationNotificationException $error, DataHandler $dataHandler, string $table, int $uid, string $fieldName): void
+    {
+        try {
+            $reference = $this->logUnderReference(self::NOTIFICATION_LOG_MESSAGE, $error->getPrevious() ?? $error, [
+                'table' => $table,
+                'field' => $fieldName,
+                'uid'   => $uid,
+            ]);
+
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, $uid, 2, null, 4, 'The change of the secret in field "' . $fieldName . '" was saved, but an extension that is notified of it failed. The change does not have to be repeated. An administrator finds the cause in the vault log under reference ' . $reference . '.');
+        } catch (Throwable) {
+            // The change is saved, whether or not this can be reported.
+        }
+    }
+
+    /**
+     * @param array<string, string|int|null> $context
+     *
+     * @return string the reference the entry carries
+     */
+    private function logUnderReference(string $message, Throwable $error, array $context): string
+    {
         $reference = bin2hex(random_bytes(8));
 
         $logContext = ['reference' => $reference];
@@ -95,13 +146,13 @@ final readonly class VaultFailureReporter
         $logContext['error']          = $this->sanitiseForLog($error->getMessage());
 
         try {
-            $this->logger->error(self::LOG_MESSAGE, $logContext);
+            $this->logger->error($message, $logContext);
         } catch (Throwable) {
             // Secondary diagnostics must not interrupt the caller's refusal/recovery.
             // A correlation reference identifies the attempt, not successful delivery.
         }
 
-        return str_replace('%s', $reference, $this->getMessageTemplate());
+        return $reference;
     }
 
     /**

@@ -9,9 +9,12 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -267,6 +270,94 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         self::assertTrue($draft->isFrontendAccessible(), 'and its frontend flag');
         self::assertSame([3], $draft->getAllowedGroups());
         self::assertSame(1, $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log')->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $draftId, 'action' => 'metadata_update']), 'The change of access is audited');
+    }
+
+    /**
+     * #681: the access of a secret never changes without its audit entry.
+     */
+    #[Test]
+    public function anAccessCopyThatCannotBeAuditedChangesNothing(): void
+    {
+        $draftId    = $this->draftOfAnotherOwner();
+        $before     = $this->get(SecretRepositoryInterface::class)->findByIdentifier($draftId);
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log');
+        $connection->executeStatement('ALTER TABLE tx_nrvault_audit_log RENAME TO audit_away');
+        $failure = null;
+
+        try {
+            $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
+        } catch (AuditWriteException $e) {
+            $failure = $e;
+        } finally {
+            $connection->executeStatement('ALTER TABLE audit_away RENAME TO tx_nrvault_audit_log');
+        }
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame([1, [], [], false], $this->accessOf($draftId));
+        self::assertSame($before?->getRevision(), $this->get(SecretRepositoryInterface::class)->findByIdentifier($draftId)?->getRevision(), 'The write itself is rolled back');
+        self::assertFalse($connection->isTransactionActive());
+    }
+
+    #[Test]
+    public function aCopiedAccessCanBeTakenBack(): void
+    {
+        $draftId = $this->draftOfAnotherOwner();
+
+        $takeBack = $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
+        self::assertSame([5, [3], [4], true], $this->accessOf($draftId));
+        $takeBack();
+
+        self::assertSame([1, [], [], false], $this->accessOf($draftId));
+        self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid());
+    }
+
+    /**
+     * Another request rotated the secret meanwhile: its value must not be
+     * overwritten with the one read before the copy.
+     */
+    #[Test]
+    public function aCopiedAccessIsNotTakenBackOverALaterWrite(): void
+    {
+        $draftId  = $this->draftOfAnotherOwner();
+        $vault    = $this->get(VaultServiceInterface::class);
+        $takeBack = $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
+        $vault->rotate($draftId, 'later-value', 'test');
+
+        try {
+            $takeBack();
+            self::fail('The later write must be kept');
+        } catch (ConcurrentModificationException) {
+            self::assertSame('later-value', $vault->retrieve($draftId));
+        }
+    }
+
+    /**
+     * A draft with the default access and a live secret 'live_secret' with
+     * another owner, one group per tier and the frontend flag.
+     */
+    private function draftOfAnotherOwner(): string
+    {
+        $vault      = $this->get(VaultServiceInterface::class);
+        $repository = $this->get(SecretRepositoryInterface::class);
+        $draftId    = $this->generateUuidV7();
+        $vault->store('live_secret', 'live-value');
+        $vault->store($draftId, 'draft-value');
+        $live = $repository->findByIdentifier('live_secret');
+        self::assertInstanceOf(Secret::class, $live);
+        $repository->save($live->withAccess(5, [3], [4], true));
+
+        return $draftId;
+    }
+
+    /**
+     * @return array{int, int[], int[], bool} owner, read groups, write groups, frontend flag
+     */
+    private function accessOf(string $identifier): array
+    {
+        $secret = $this->get(SecretRepositoryInterface::class)->findByIdentifier($identifier);
+        self::assertInstanceOf(Secret::class, $secret);
+
+        return [$secret->getOwnerUid(), $secret->getAllowedGroups(), $secret->getWriteGroups(), $secret->isFrontendAccessible()];
     }
 
     /**

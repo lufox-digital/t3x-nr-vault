@@ -299,7 +299,7 @@ final class FlexFormVaultHook
                 // core's checks, as it did before #596. A delete may persist
                 // before a post-persistence event observer throws.
                 $deletionsStarted = true;
-                $this->vaultService->delete($identifier, 'Record deleted');
+                $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Record deleted'), $dataHandler, $table, $id, $flexFieldName);
             }
         } catch (Throwable $error) {
             // Core must keep the record even if the reporter or editor log also fails.
@@ -987,19 +987,16 @@ final class FlexFormVaultHook
                     }
 
                     $newIdentifier = IdentifierValidator::generateUuid();
-                    $this->vaultService->store(
-                        $newIdentifier,
-                        $secretValue,
-                        [
-                            'metadata' => $this->recordLinkFactory->forFlexField(
-                                SecretRecordLink::SOURCE_FLEXFORM_RECORD_COPY,
-                                $table,
-                                $flexFieldName,
-                                $newUid,
-                                ['copied_from' => $sourceIdentifier],
-                            ),
-                        ],
-                    );
+                    $options       = [
+                        'metadata' => $this->recordLinkFactory->forFlexField(
+                            SecretRecordLink::SOURCE_FLEXFORM_RECORD_COPY,
+                            $table,
+                            $flexFieldName,
+                            $newUid,
+                            ['copied_from' => $sourceIdentifier],
+                        ),
+                    ];
+                    $this->failureReporter->runChange(fn () => $this->vaultService->store($newIdentifier, $secretValue, $options), $dataHandler, $table, $newUid, $flexFieldName);
                     $clonedIdentifiers[] = $newIdentifier;
                     $this->setValueAtPath(
                         $copyArray,
@@ -2004,7 +2001,7 @@ final class FlexFormVaultHook
                 return;
             }
 
-            $this->vaultService->delete($identifier, $reason);
+            $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, $reason), $dataHandler, $table, $versionUid, $column);
         } catch (SecretNotFoundException) {
             return;
         } catch (Throwable $e) {
@@ -2056,14 +2053,14 @@ final class FlexFormVaultHook
                 // blanks — is the reliable "a secret existed" signal (issue #223).
                 if ($pending->identifier !== '') {
                     try {
-                        $this->vaultService->delete($pending->identifier, 'FlexForm field cleared');
+                        $this->failureReporter->runChange(fn () => $this->vaultService->delete($pending->identifier, 'FlexForm field cleared'), $dataHandler, $table, $uid, $pending->flexField);
                     } catch (SecretNotFoundException) {
                         // A translation shares the default record's secret and core
                         // pushes the same clear to it after the default record deleted it.
                     }
                 }
             } elseif ($pending->isNew) {
-                $this->vaultService->store($pending->identifier, $pending->value, [
+                $options = [
                     'metadata' => $this->recordLinkFactory->forFlexField(
                         SecretRecordLink::SOURCE_FLEXFORM_FIELD,
                         $table,
@@ -2071,12 +2068,13 @@ final class FlexFormVaultHook
                         $uid,
                         ['sheet' => $pending->sheet, 'fieldPath' => $pending->fieldPath],
                     ),
-                ]);
+                ];
+                $this->failureReporter->runChange(fn () => $this->vaultService->store($pending->identifier, $pending->value, $options), $dataHandler, $table, $uid, $pending->flexField);
                 if ($pending->replacedIdentifier !== '') {
                     $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
                 }
             } else {
-                $this->vaultService->rotate($pending->identifier, $pending->value, 'FlexForm field updated');
+                $this->failureReporter->runChange(fn () => $this->vaultService->rotate($pending->identifier, $pending->value, 'FlexForm field updated'), $dataHandler, $table, $uid, $pending->flexField);
             }
         } catch (Throwable $e) {
             // One report for both channels: the flash message AND the

@@ -350,7 +350,7 @@ final class WorkspaceDiscardCleanup
         }
 
         try {
-            $this->vaultService->delete($identifier, $reason);
+            $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, $reason), $dataHandler, $table, $versionUid, $fieldName);
         } catch (SecretNotFoundException) {
             return true;
         } catch (Throwable $e) {
