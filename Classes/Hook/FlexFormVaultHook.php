@@ -1890,6 +1890,7 @@ final class FlexFormVaultHook
 
         /** @var array<string, mixed> $liveData */
         $displaced = [];
+        $replaced  = [];
         $written   = false;
         foreach ($this->collectVaultSecretPositions($liveData, $dataStructure) as $position) {
             $current = $this->valueAtPath($versionData, $position['path']);
@@ -1911,6 +1912,7 @@ final class FlexFormVaultHook
             $written = true;
             if (IdentifierValidator::looksLikeVaultIdentifier($current)) {
                 $displaced[] = $current;
+                $replaced[]  = $current;
             }
         }
 
@@ -1924,7 +1926,7 @@ final class FlexFormVaultHook
 
         $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
         if ($newXml !== $versionXml) {
-            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $newXml);
+            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $replaced, $newXml);
         }
 
         $this->keptLiveFlexSecrets[$dataHandler] ??= [];

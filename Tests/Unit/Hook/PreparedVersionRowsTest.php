@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use ArrayObject;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -56,10 +57,10 @@ final class PreparedVersionRowsTest extends TestCase
             self::stringContains('could not be put back'),
             ['table' => self::TABLE, 'uid' => 8, 'column' => 'api_key', 'exceptionClass' => RuntimeException::class],
         );
-        $subject     = new PreparedVersionRows($pool, $logger);
+        $subject     = new PreparedVersionRows($pool, $logger, self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);
-        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held-1', 'written');
-        $subject->write($dataHandler, self::TABLE, 9, 1, 'api_key', 'held-2', 'written');
+        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held-1', ['held-1'], 'written');
+        $subject->write($dataHandler, self::TABLE, 9, 1, 'api_key', 'held-2', ['held-2'], 'written');
 
         $subject->restoreLeftOver($dataHandler);
         self::assertSame([9], $putBack->getArrayCopy());
@@ -79,9 +80,9 @@ final class PreparedVersionRowsTest extends TestCase
         $connection->expects(self::once())->method('update')->with(self::TABLE, ['api_key' => 'written'], ['uid' => 8]);
         $pool = self::createStub(ConnectionPool::class);
         $pool->method('getConnectionForTable')->willReturn($connection);
-        $subject     = new PreparedVersionRows($pool, self::createStub(LoggerInterface::class));
+        $subject     = new PreparedVersionRows($pool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);
-        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held', 'written');
+        $subject->write($dataHandler, self::TABLE, 8, 1, 'api_key', 'held', ['held'], 'written');
 
         $subject->forget(self::TABLE, 8, 'api_key');
         $subject->restoreLeftOver($dataHandler);
