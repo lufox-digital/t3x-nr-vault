@@ -67,13 +67,11 @@ final readonly class TranslationSharedSecretResolver
             return 0;
         }
 
-        /** @var mixed $submitted */
-        $submitted = $fieldArray[$parentField] ?? null;
-        if (is_numeric($submitted)) {
-            return (int) $submitted;
+        if (isset($fieldArray[$parentField])) {
+            return RecordId::uidOfPointer($fieldArray[$parentField]);
         }
 
-        if (!is_numeric($id)) {
+        if (RecordId::isNew($id)) {
             return 0;
         }
 
