@@ -345,6 +345,58 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * While the secrets lie at the root level, somebody without the right to
+     * the secret deletes the subpage; then the delete of the page throws. Only
+     * the page of that command may take secrets along.
+     */
+    #[Test]
+    public function aSubpageDeletedByAnotherRequestTakesNoSecretAlong(): void
+    {
+        $this->secretOn(self::SUBPAGE, 'on_subpage');
+        CallbackDataHandlerHook::$onDelete = function (): never {
+            $this->connection('pages')->update('pages', ['deleted' => 1], ['uid' => self::SUBPAGE]);
+
+            throw new UnexpectedValueException('The delete failed', 1798052511);
+        };
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+        $failure = 0;
+
+        try {
+            $dataHandler->process_cmdmap();
+        } catch (UnexpectedValueException $e) {
+            $failure = $e->getCode();
+        }
+
+        self::assertSame(1798052511, $failure);
+        $dataHandler->start([], []);
+        $dataHandler->process_cmdmap();
+
+        self::assertTrue($this->vault()->exists('on_subpage'));
+        self::assertSame(self::SUBPAGE, $this->rowOf('on_subpage')['pid'] ?? null);
+        self::assertSame(0, $this->audited('on_subpage', 'delete', 1));
+    }
+
+    /**
+     * The owner deletes the secret while the page is being deleted.
+     */
+    #[Test]
+    public function aSecretDeletedInTheMeantimeIsNoFailure(): void
+    {
+        $uid                               = $this->secretOn(self::PAGE, 'on_page');
+        CallbackDataHandlerHook::$onDelete = function (): void {
+            $this->vault()->delete('on_page');
+        };
+
+        $dataHandler = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame(1, $this->countRows('pages', ['uid' => self::PAGE, 'deleted' => 1]));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+        self::assertSame(1, $this->countRows(self::TABLE, ['uid' => $uid, 'pid' => self::PAGE, 'deleted' => 1]));
+    }
+
+    /**
      * No command follows in the request. A page that core has deleted by then
      * takes its secret along.
      */
@@ -380,7 +432,7 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * A secret stored on a page before that was refused.
+     * A secret that lies on the page; 0 is the root level.
      */
     private function secretOn(int $page, string $identifier): int
     {
