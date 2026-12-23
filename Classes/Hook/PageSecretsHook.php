@@ -307,9 +307,17 @@ final class PageSecretsHook
         return is_numeric($value) ? (int) $value : 0;
     }
 
+    /**
+     * A message that cannot be logged must not keep the other secrets from
+     * being put back.
+     */
     private function logError(?DataHandler $dataHandler, string $table, int $uid, string $message): void
     {
-        /** @phpstan-ignore method.internal */
-        $dataHandler?->log($table, $uid, 3, null, 1, $message);
+        try {
+            /** @phpstan-ignore method.internal */
+            $dataHandler?->log($table, $uid, 3, null, 1, $message);
+        } catch (Throwable) {
+            // The failure itself is in the vault log.
+        }
     }
 }
