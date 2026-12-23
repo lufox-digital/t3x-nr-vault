@@ -13,6 +13,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Utility\PreparedValuesInterface;
 use Psr\Log\LoggerInterface;
+use Psr\Log\LogLevel;
 use Throwable;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -88,7 +89,7 @@ final class PreparedVersionRows implements PreparedValuesInterface
         foreach ($row['secrets'] as $identifier) {
             if (!$this->isStored($identifier)) {
                 unset($this->rows[$key]);
-                $this->logger->warning('The publish of a workspace version failed, and the secret it held was deleted meanwhile; its vault field names the live secret', ['table' => $table, 'uid' => $uid, 'column' => $column]);
+                $this->log(LogLevel::WARNING, 'The publish of a workspace version failed, and the secret it held was deleted meanwhile; its vault field names the live secret', ['table' => $table, 'uid' => $uid, 'column' => $column]);
 
                 return;
             }
@@ -179,7 +180,7 @@ final class PreparedVersionRows implements PreparedValuesInterface
             try {
                 $this->takeBack($row['table'], $row['uid'], $row['column']);
             } catch (Throwable $e) {
-                $this->logger->error('A workspace version could not be put back after its publish failed; its vault field names the live secret', [
+                $this->log(LogLevel::ERROR, 'A workspace version could not be put back after its publish failed; its vault field names the live secret', [
                     'table'          => $row['table'],
                     'uid'            => $row['uid'],
                     'column'         => $row['column'],
@@ -195,6 +196,20 @@ final class PreparedVersionRows implements PreparedValuesInterface
     private function isStored(string $identifier): bool
     {
         return $identifier !== '' && $this->secretRepository->findByIdentifierIncludingDisabled($identifier) instanceof Secret;
+    }
+
+    /**
+     * A logger that throws must not keep the other rows from being put back.
+     *
+     * @param array<string, int|string> $context
+     */
+    private function log(string $level, string $message, array $context): void
+    {
+        try {
+            $this->logger->log($level, $message, $context);
+        } catch (Throwable) {
+            // Nothing else can report it.
+        }
     }
 
     private function key(string $table, int $uid, string $column): string
