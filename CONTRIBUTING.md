@@ -195,9 +195,9 @@ required check.
 
 The mutation ratchet and the invariant tests catch regressions in behaviour we
 already thought of; a second reviewer finds the ones we did not. Where a second
-reviewer is available, name that person on the pull request before merging; no
-person or team is requested automatically. A merge without a second review is
-not a process incident.
+reviewer is available, the author requests a review from that person on the pull
+request before merging; no person or team is requested automatically. A merge
+without a second review is not a process incident.
 
 ### Rule 2 — threat-model delta
 
