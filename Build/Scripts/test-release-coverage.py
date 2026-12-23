@@ -30,6 +30,13 @@ class CoverageTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.unit = self.root / "Tests/Unit"
         self.unit.mkdir(parents=True)
+        self.functional("OneTest.php")
+
+    def functional(self, *names):
+        for name in names:
+            target = self.root / "Tests/Functional" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("<?php", encoding="utf-8")
 
     def shard(self, name):
         target = self.unit / ("RootTest.php" if name == "__root" else name + "/Nested/CaseTest.php")
@@ -46,12 +53,12 @@ class CoverageTest(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_discovery_covers_root_new_and_nested_tests_but_not_helpers(self):
-        for name in ("Audit", "NewDirectory", "__root"):
+        for name in ("Good", "NewDirectory", "__root"):
             self.shard(name)
         (self.unit / "Fixtures").mkdir()
         (self.unit / "Fixtures/Helper.php").write_text("<?php", encoding="utf-8")
         plan = self.plan()
-        self.assertEqual(plan["shards"], ["Audit", "NewDirectory", "__root"])
+        self.assertEqual(plan["shards"], ["Good", "NewDirectory", "__root"])
         assigned = [name for group in plan["workers"] for name in group["shards"]]
         self.assertCountEqual(assigned, plan["shards"])
         self.assertEqual(len(assigned), len(set(assigned)))
@@ -74,6 +81,92 @@ class CoverageTest(unittest.TestCase):
 
     def test_empty_selection_fails(self):
         self.assertNotEqual(self.call("plan").returncode, 0)
+
+    def test_missing_functional_tests_fail_the_plan(self):
+        self.shard("Good")
+        (self.root / "Tests/Functional/OneTest.php").unlink()
+        result = self.call("plan")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Tests/Functional", result.stderr)
+
+    def test_split_directory_runs_every_class_in_exactly_one_part(self):
+        names = ["DataHandlerHookTest.php", "Nested/DeepTest.php"] + ["Case%02dTest.php" % i for i in range(9)]
+        for name in names:
+            target = self.unit / "Hook" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("<?php", encoding="utf-8")
+        shards = MODULE.discover(self.root)
+        self.assertEqual(list(shards), ["Hook-%d" % (i + 1) for i in range(MODULE.UNIT_PARTS["Hook"])])
+        assigned = [target for targets in shards.values() for target in targets]
+        self.assertCountEqual(assigned, ["Tests/Unit/Hook/" + name for name in names])
+        self.assertIn(["Tests/Unit/Hook/DataHandlerHookTest.php"], shards.values(),
+                      "The dominating class must not share a process")
+        (self.unit / "Hook/NewTest.php").write_text("<?php", encoding="utf-8")
+        assigned = [target for targets in MODULE.discover(self.root).values() for target in targets]
+        self.assertEqual(assigned.count("Tests/Unit/Hook/NewTest.php"), 1)
+        self.assertEqual(len(assigned), len(names) + 1)
+
+    def test_fewer_classes_than_parts_never_create_empty_parts(self):
+        self.shard("Hook")
+        self.assertEqual(MODULE.discover(self.root), {"Hook-1": ["Tests/Unit/Hook/Nested/CaseTest.php"]})
+
+    def test_symlinked_class_in_a_split_directory_is_refused(self):
+        self.shard("Hook")
+        self.shard("Other")
+        (self.unit / "Hook/LinkedTest.php").symlink_to(self.unit / "Other/Nested/CaseTest.php")
+        result = self.call("plan")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Symlinked test class", result.stderr)
+
+    def test_split_audit_directory_keeps_per_test_isolation(self):
+        self.shard("Audit")
+        self.shard("Audit-Other")
+        fake = self.root / "phpunit"
+        fake.write_text("#!/usr/bin/env python3\nimport pathlib,sys\n"
+                        "out=next(a.split('=',1)[1] for a in sys.argv if a.startswith('--coverage-php='))\n"
+                        "pathlib.Path(out).write_text(' '.join(sys.argv[1:]))\n", encoding="utf-8")
+        fake.chmod(0o755)
+        with patch.dict(MODULE.UNIT_PARTS, {"Audit": 2}), redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.worker(self.root, ["Audit-1", "Audit-Other"], str(fake)), 0)
+        coverage = self.root / ".Build/coverage"
+        self.assertIn("--process-isolation", (coverage / "unit-Audit-1.cov").read_text())
+        self.assertNotIn("--process-isolation", (coverage / "unit-Audit-Other.cov").read_text())
+
+    def test_directory_named_like_a_part_is_refused(self):
+        self.shard("Hook")
+        self.shard("Hook-1")
+        result = self.call("plan")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Duplicate coverage shard name: Hook-1", result.stderr)
+
+    def test_functional_parts_cover_every_class_once_and_reach_the_manifest(self):
+        self.shard("Good")
+        names = ["OneTest.php"] + ["Area%d/Case%dTest.php" % (i % 3, i) for i in range(11)]
+        self.functional(*names)
+        parts = MODULE.discover(self.root, "functional")
+        self.assertEqual(len(parts), MODULE.FUNCTIONAL_PARTS)
+        self.assertCountEqual([target for targets in parts.values() for target in targets],
+                              ["Tests/Functional/" + name for name in names])
+        plan = self.plan()
+        self.assertEqual(plan["functional"], list(parts))
+        self.assertEqual(plan["parts"], ["unit-Good.cov"] + ["functional-" + name + ".cov" for name in parts])
+
+    def test_functional_worker_uses_its_configuration_and_only_its_classes(self):
+        self.functional(*["Case%dTest.php" % i for i in range(9)])
+        fake = self.root / "phpunit"
+        fake.write_text("#!/usr/bin/env python3\nimport json,pathlib,sys\n"
+                        "pathlib.Path('arguments').write_text(json.dumps(sys.argv[1:]))\n"
+                        "out=next(a.split('=',1)[1] for a in sys.argv if a.startswith('--coverage-php='))\n"
+                        "pathlib.Path(out).write_text('coverage')\n", encoding="utf-8")
+        fake.chmod(0o755)
+        result = self.call("worker", "--suite", "functional", "--shards", '["2"]', "--phpunit", str(fake))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        part = self.root / ".Build/coverage/functional-2.cov"
+        self.assertTrue(part.is_file())
+        self.assertEqual(json.loads((self.root / "arguments").read_text()),
+                         ["-c", "Build/FunctionalTests.coverage.xml", "--path-coverage", "--coverage-php=" + str(part)]
+                         + MODULE.discover(self.root, "functional")["2"])
+        self.assertNotEqual(self.call("worker", "--suite", "functional", "--shards", '["Good"]').returncode, 0)
 
     def test_fixture_directory_with_real_tests_is_not_excluded_by_name(self):
         self.shard("Fixtures")
@@ -196,8 +289,8 @@ class CoverageTest(unittest.TestCase):
                         "out=next(a.split('=',1)[1] for a in sys.argv if a.startswith('--coverage-php='))\n"
                         "pathlib.Path(out).write_text('coverage')\n", encoding="utf-8")
         fake.chmod(0o755)
-        result = self.call("worker", "--shards", '["Audit","Other","__root"]', "--phpunit", str(fake))
-        self.assertEqual(result.returncode, 0, result.stderr)
+        with patch.dict(MODULE.UNIT_PARTS, clear=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.worker(self.root, ["Audit", "Other", "__root"], str(fake)), 0)
         arguments = [json.loads(line) for line in (self.root / "arguments").read_text().splitlines()]
         for index, target in enumerate(("Tests/Unit/Audit", "Tests/Unit/Other", "Tests/Unit/RootTest.php")):
             expected = ["-c", "Build/phpunit.xml", "--path-coverage",

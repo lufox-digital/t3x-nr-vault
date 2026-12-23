@@ -86,6 +86,50 @@ class CoverageStagingTest(unittest.TestCase):
             "MERGE": "${{ steps.merge.outcome }}",
         })
 
+    def check_parts(self, plan, files):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            coverage = directory / ".Build/coverage"
+            coverage.mkdir(parents=True)
+            for file, content in files.items():
+                (coverage / file).write_text(content)
+            bindings, shell = coverage_step("Check every coverage part arrived")
+            self.assertEqual(bindings, {"PARTS": "${{ needs.coverage-plan.outputs.parts }}"})
+            output = directory / "output"
+            output.touch()
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", shell],
+                                    cwd=directory, env=dict(os.environ, PARTS=plan, GITHUB_OUTPUT=str(output)),
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode, output.read_text()
+
+    def test_merge_requires_exactly_the_planned_unit_and_functional_parts(self):
+        plan = '["unit-Hook-1.cov","functional-1.cov","functional-2.cov"]'
+        complete = {"unit-Hook-1.cov": "a", "functional-1.cov": "b", "functional-2.cov": "c"}
+        self.assertEqual(self.check_parts(plan, complete), (0, "complete=true\n"))
+        for missing in complete:
+            with self.subTest(missing=missing):
+                code, output = self.check_parts(plan, {k: v for k, v in complete.items() if k != missing})
+                self.assertEqual(code, 1)
+                self.assertIn("complete=false\nmissing=" + missing, output)
+        self.assertEqual(self.check_parts(plan, dict(complete, **{"functional-2.cov": ""}))[0], 1)
+        self.assertEqual(self.check_parts(plan, dict(complete, **{"unit-Extra.cov": "x"}))[0], 1)
+
+    def test_every_coverage_job_checks_out_the_planned_commit(self):
+        text = WORKFLOW.read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)",
+                               text[text.index("\njobs:\n") + 7:]))
+        for name in ("coverage-unit", "coverage-functional", "coverage-merge"):
+            with self.subTest(job=name):
+                self.assertIn("ref: ${{ needs.coverage-plan.outputs.commit }}", jobs[name])
+                self.assertNotIn("EVIDENCE_REF", jobs[name])
+
+    def test_empty_or_unreadable_part_plan_never_counts_as_complete(self):
+        for plan in ("[]", "", "null"):
+            with self.subTest(plan=plan):
+                code, output = self.check_parts(plan, {})
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("complete=true", output)
+
     def test_complete_success_stages_both_original_reports(self):
         result, staged, reports = self.run_step()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
