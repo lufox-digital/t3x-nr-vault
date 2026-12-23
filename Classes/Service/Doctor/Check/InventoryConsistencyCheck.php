@@ -35,9 +35,9 @@ use function sprintf;
  * non-zero only when rows are genuinely missing:
  *
  * - **Secrets the audit log remembers.** A delete is a soft delete: the row
- *   stays with `deleted = 1`, and nothing in this extension removes a secret row
- *   outright. So an identifier the log records as created, with no row of any
- *   kind behind it, is a row that was lost rather than deleted. Retention
+ *   stays with `deleted = 1`, and only a later deleted secret with the same
+ *   identifier replaces it. So an identifier the log records as created, with no
+ *   row of any kind behind it, is a row that was lost rather than deleted. Retention
  *   pruning cannot produce a false alarm here — it removes the create row too.
  * - **Access rows pointing at nothing.** An `uid_local` in either permission
  *   table with no secret behind it means the two were restored from different
@@ -116,7 +116,7 @@ final readonly class InventoryConsistencyCheck implements ReadinessCheckInterfac
                 '%d secret(s) the audit log records as created have no row in the secret table.',
                 $missing,
             ),
-            risk: 'A delete leaves the row in place with deleted = 1, and nothing else removes one, so '
+            risk: 'A delete leaves a row in place with deleted = 1 for every identifier, so '
                 . 'these rows did not go away through use. The likely cause is a restore that brought '
                 . 'back the audit log without the secret table, or a table dropped between the two. '
                 . 'Every consumer reading one of those identifiers now fails, and the plaintext exists '
