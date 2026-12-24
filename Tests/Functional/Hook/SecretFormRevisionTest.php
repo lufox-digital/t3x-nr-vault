@@ -203,6 +203,7 @@ final class SecretFormRevisionTest extends AbstractVaultFunctionalTestCase
         $errors = $this->save($this->uid, $this->change() + ($withRevision ? ['opened_revision' => (string) $this->revision()] : []));
 
         self::assertStringContainsString($message, $errors);
+        self::assertSame($message === '' ? 0 : 1, substr_count($errors, 'The vault secret was changed'), $errors);
         $state = $this->state();
         self::assertSame($value, $state['value']);
         self::assertSame('changed', $state['row']['description']);
@@ -216,6 +217,40 @@ final class SecretFormRevisionTest extends AbstractVaultFunctionalTestCase
         foreach (['before core checks the values' => 'beforeCheck', 'before core writes the row' => 'beforeWrite'] as $name => $moment) {
             yield $name => [$moment, true, 'other value', self::OVERTAKEN];
             yield $name . ', no revision' => [$moment, false, 'typed value', ''];
+        }
+    }
+
+    /**
+     * The other write read the groups before this save removed one, so it can
+     * bring that group back. The editor learns that his change may not hold.
+     */
+    #[Test]
+    #[DataProvider('momentsWithoutAValue')]
+    public function aWriteDuringASaveWithoutAValueIsReported(string $moment, bool $withRevision): void
+    {
+        $write = function (): void {
+            $this->otherWrite('rotate');
+        };
+        if ($moment === 'beforeCheck') {
+            CallbackDataHandlerHook::$beforeCheck = $write;
+        } else {
+            CallbackDataHandlerHook::$beforeWrite = $write;
+        }
+
+        $errors = $this->save($this->uid, ['allowed_groups' => ''] + ($withRevision ? ['opened_revision' => (string) $this->revision()] : []));
+
+        self::assertSame($withRevision ? 1 : 0, substr_count($errors, self::OVERTAKEN), $errors);
+        self::assertSame('other value', $this->state()['value']);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function momentsWithoutAValue(): iterable
+    {
+        foreach (['before core checks the values' => 'beforeCheck', 'before core writes the row' => 'beforeWrite'] as $name => $moment) {
+            yield $name => [$moment, true];
+            yield $name . ', no revision' => [$moment, false];
         }
     }
 

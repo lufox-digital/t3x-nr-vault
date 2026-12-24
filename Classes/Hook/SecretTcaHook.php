@@ -576,8 +576,14 @@ final class SecretTcaHook
         unset($submittedBeforeWrite[$uid]);
         $this->submittedBeforeWrite[$dataHandler] = $submittedBeforeWrite;
 
-        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
-            $this->advanceRevisionOrLog($uid, $dataHandler);
+        $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
+        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)
+            && !$this->advanceRevisionOrLog($uid, $dataHandler, $claimed)
+            // A typed value is refused below, with a message of its own.
+            && !isset($this->pendingSecrets[$dataHandler][$originalId])
+        ) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(self::TABLE, $uid, 2, null, 1, 'The vault secret was changed by another write during this save, so a part of your change may not hold. Reload the form and check it, above all the groups.');
         }
 
         $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
@@ -1258,9 +1264,9 @@ final class SecretTcaHook
      * inside checkValue(). When another write was faster, no row matches and
      * the save is refused. A save without a revision is not compared.
      *
-     * A save that is refused or fails after this leaves the higher revision
-     * behind. That is harmless: it only makes other writes that read the row
-     * before read it again.
+     * The revision stays higher when core refuses the save after this, and
+     * when the save changes nothing. Another form that is open then is refused
+     * too, and a write that read the row before has to read it again.
      *
      * @param array<string, mixed> $fieldArray
      */
@@ -1298,16 +1304,24 @@ final class SecretTcaHook
      * The advance of a form edit must not stop the save before its audit
      * entry: the edit goes on without the advance, as without the revision
      * check. A store that read the row before the edit is then not refused.
+     *
+     * @param int|null $expected the revision the row has when no other write came in between
+     *
+     * @return bool false when another write did; true also when the advance failed, which has a message of its own
      */
-    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler): bool
+    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler, ?int $expected = null): bool
     {
         try {
-            $this->advanceRevision($uid);
+            $isExpected = $expected === null || $this->advanceRevision($uid, $expected) === 1;
+            if ($expected === null || !$isExpected) {
+                $this->advanceRevision($uid);
+            }
+
             if (isset($this->claimedRevisions[$dataHandler][$uid])) {
                 ++$this->claimedRevisions[$dataHandler][$uid];
             }
 
-            return true;
+            return $isExpected;
         } catch (Throwable) {
             /** @phpstan-ignore method.internal */
             $dataHandler->log(
@@ -1319,7 +1333,7 @@ final class SecretTcaHook
                 'The revision of the vault secret could not be advanced; the edit goes on without it.',
             );
 
-            return false;
+            return true;
         }
     }
 
