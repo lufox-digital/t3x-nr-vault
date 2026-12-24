@@ -36,6 +36,8 @@ final class RepeatedDeleteTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     #[Test]
     public function aSecretCanBeDeletedTwiceUnderOneIdentifier(): void
     {

@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional;
 
+use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\FileMasterKeyProvider;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
@@ -33,6 +34,7 @@ use function sprintf;
  *  - `$backendUserFixture` — CSV fixture path (absolute), or null to skip.
  *  - `$backendUserUid` — UID to log in; null to skip `setUpBackendUser()`.
  *  - `$extensionConfiguration` — merged into the nr_vault config array.
+ *  - `$verifiesAuditChain` — verify the audit hash chain in tearDown.
  *
  * Tests that need a non-standard master-key path or want to opt out of the
  * master-key lifecycle should extend `FunctionalTestCase` directly.
@@ -64,6 +66,12 @@ abstract class AbstractVaultFunctionalTestCase extends FunctionalTestCase
      * @var array<string, mixed>
      */
     protected array $extensionConfiguration = [];
+
+    /**
+     * Verify the hash chain of the audit log after every test. Not for a test
+     * that breaks the chain, drops the audit table or changes the master key.
+     */
+    protected bool $verifiesAuditChain = false;
 
     /**
      * Resolved path of the test-local master key file.
@@ -104,19 +112,14 @@ abstract class AbstractVaultFunctionalTestCase extends FunctionalTestCase
 
     protected function tearDown(): void
     {
-        FileMasterKeyProvider::clearCachedKey();
-
-        if ($this->masterKeyPath !== null && file_exists($this->masterKeyPath)) {
-            $content = file_get_contents($this->masterKeyPath);
-            if ($content !== false) {
-                sodium_memzero($content);
+        try {
+            if ($this->verifiesAuditChain) {
+                self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid(), 'The audit chain must verify after the scenario');
             }
-
-            // nosemgrep: php.lang.security.unlink-use.unlink-use - test-owned path
-            unlink($this->masterKeyPath);
+        } finally {
+            $this->removeMasterKey();
+            parent::tearDown();
         }
-
-        parent::tearDown();
     }
 
     /**
@@ -140,5 +143,20 @@ abstract class AbstractVaultFunctionalTestCase extends FunctionalTestCase
             substr($randomHex, 3, 3),
             substr($randomHex, 6, 12),
         );
+    }
+
+    private function removeMasterKey(): void
+    {
+        FileMasterKeyProvider::clearCachedKey();
+
+        if ($this->masterKeyPath !== null && file_exists($this->masterKeyPath)) {
+            $content = file_get_contents($this->masterKeyPath);
+            if ($content !== false) {
+                sodium_memzero($content);
+            }
+
+            // nosemgrep: php.lang.security.unlink-use.unlink-use - test-owned path
+            unlink($this->masterKeyPath);
+        }
     }
 }

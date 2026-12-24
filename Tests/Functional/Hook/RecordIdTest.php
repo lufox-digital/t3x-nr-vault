@@ -52,6 +52,8 @@ final class RecordIdTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_create_permission.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     protected ?int $backendUserUid = null;
 
     protected function setUp(): void

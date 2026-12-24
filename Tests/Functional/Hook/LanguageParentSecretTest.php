@@ -70,6 +70,8 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = null;
 
+    protected bool $verifiesAuditChain = true;
+
     protected ?int $backendUserUid = null;
 
     protected function setUp(): void

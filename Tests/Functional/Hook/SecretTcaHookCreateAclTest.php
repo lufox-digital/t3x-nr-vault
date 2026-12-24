@@ -65,6 +65,8 @@ final class SecretTcaHookCreateAclTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_create_permission.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     /** Each test logs in the user it needs. */
     protected ?int $backendUserUid = null;
 

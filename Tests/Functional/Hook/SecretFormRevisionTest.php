@@ -50,6 +50,8 @@ final class SecretFormRevisionTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     private int $uid;
 
     protected function setUp(): void

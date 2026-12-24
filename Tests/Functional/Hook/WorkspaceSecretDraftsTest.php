@@ -47,6 +47,8 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_publisher.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     protected ?int $backendUserUid = 1;
 
     /** @var array<string, mixed> */
