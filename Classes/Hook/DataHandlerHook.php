@@ -603,14 +603,18 @@ final class DataHandlerHook
         }
 
         // For both vault hooks: this one runs first. The id is the live record
-        // of a publish, and either one of a discard or a delete.
-        if (!RecordId::isNew($id) && in_array($command, ['version', 'discard', 'delete'], true)) {
+        // of a publish, and either one of a discard or a delete. A command that
+        // leaves the version in place is left out: another hook can run it
+        // inside a publish, before core has read the prepared row.
+        $action = $command === 'version' && is_array($value) ? $value['action'] ?? '' : '';
+        $ends   = in_array($command, ['version', 'discard', 'delete'], true) && !in_array($action, ['setStage', 'new'], true);
+        if ($ends && !RecordId::isNew($id)) {
             $this->preparedVersionRows->restoreVersion($table, (int) $id);
         }
 
         if ($command === 'version') {
             $versionUid = RecordId::uidOfCommandValue(is_array($value) ? ($value['swapWith'] ?? null) : null);
-            if ($versionUid > 0) {
+            if ($ends && $versionUid > 0) {
                 $this->preparedVersionRows->restoreVersion($table, $versionUid);
             }
 

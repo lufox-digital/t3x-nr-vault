@@ -261,6 +261,47 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Another hook runs a command for the version while it is being published.
+     */
+    #[Test]
+    #[DataProvider('nestedCommands')]
+    public function aCommandForTheSameVersionInsideAPublishKeepsItsPreparation(bool $isFlexForm, bool $byLiveUid, string $action): void
+    {
+        $table = $isFlexForm ? self::FLEX_TABLE : self::TABLE;
+        if ($isFlexForm) {
+            [$liveUid, $versionUid] = $this->createFlexVersion();
+        } else {
+            [$liveUid, $versionUid] = $this->createStagedDraft();
+        }
+
+        $column                                 = $isFlexForm ? 'settings' : 'api_key';
+        $liveValue                              = $this->columnOf($table, $liveUid, $column);
+        CallbackDataHandlerHook::$beforeCommand = static function () use ($table, $liveUid, $versionUid, $byLiveUid, $action): void {
+            $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+            $dataHandler->start([], [$table => [$byLiveUid ? $liveUid : $versionUid => ['version' => ['action' => $action, 'stageId' => -10, 'swapWith' => $versionUid]]]]);
+            $dataHandler->process_cmdmap();
+        };
+
+        $this->publish($table, $liveUid, $versionUid);
+
+        self::assertNull(CallbackDataHandlerHook::$beforeCommand, 'The nested command ran');
+        self::assertSame($liveValue, $this->columnOf($table, $liveUid, $column), 'The live record keeps its identifier');
+        preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $liveValue, $match);
+        self::assertSame($isFlexForm ? 'live-value' : 'draft-value', $this->vaultService->retrieve($match[0] ?? ''));
+    }
+
+    /**
+     * @return iterable<string, array{bool, bool, string}>
+     */
+    public static function nestedCommands(): iterable
+    {
+        foreach (['TCA field' => false, 'FlexForm' => true] as $name => $isFlexForm) {
+            yield $name . ', another stage' => [$isFlexForm, false, 'setStage'];
+            yield $name . ', a publish' => [$isFlexForm, true, 'publish'];
+        }
+    }
+
+    /**
      * @return iterable<string, array{bool, string}>
      */
     public static function discardedVersions(): iterable
