@@ -336,11 +336,15 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         $this->refusingSerializationFailure(
             fn () => $this->getConnection()->transactional(function () use ($superseded, $uid, $secret): void {
                 foreach ($superseded as $supersededUid) {
-                    $this->deleteGroupRows($supersededUid);
                     $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $supersededUid, 'deleted' => 1]);
                 }
 
                 $this->softDelete($uid, $secret);
+                // Last: the group tables can lie on another connection, whose
+                // rows a refused delete does not bring back.
+                foreach ($superseded as $supersededUid) {
+                    $this->deleteGroupRows($supersededUid);
+                }
             }),
             $secret->getIdentifier(),
         );
@@ -696,9 +700,8 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     }
 
     /**
-     * Remove both group tiers of a row that is about to be removed. They go
-     * before the row: group rows left behind would grant access to a later
-     * secret that reuses the UID.
+     * Remove both group tiers of a row that is removed with them: group rows
+     * left behind would grant access to a later secret that reuses the UID.
      */
     private function deleteGroupRows(int $uid): void
     {

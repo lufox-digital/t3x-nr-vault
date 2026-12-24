@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Domain\Repository;
 
+use Closure;
 use Doctrine\DBAL\Driver\Exception as DriverExceptionInterface;
 use Doctrine\DBAL\Exception\DeadlockException;
 use Doctrine\DBAL\Exception\DriverException;
@@ -580,6 +581,30 @@ final class SecretRepositoryTest extends TestCase
         $this->expectException(ConcurrentModificationException::class);
 
         $this->subject->delete(new Secret(identifier: 'to-delete', uid: 42));
+    }
+
+    /**
+     * The group tables can lie on another connection, which the rollback of a
+     * refused delete does not reach.
+     */
+    #[Test]
+    public function aRefusedDeleteTouchesNoGroupRowsOfAnEarlierDeletedSecret(): void
+    {
+        $result = self::createStub(Result::class);
+        $result->method('fetchFirstColumn')->willReturn([7]);
+        $this->setupQueryBuilderForSelect($result);
+        $connection = self::createStub(Connection::class);
+        $connection->method('createQueryBuilder')->willReturn($this->queryBuilder);
+        $connection->method('transactional')->willReturnCallback(static fn (Closure $change): mixed => $change($connection));
+        $connection->method('executeStatement')->willReturn(0);
+        $groups = $this->createMock(Connection::class);
+        $groups->expects(self::never())->method('delete');
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturnCallback(static fn (string $table): Connection => $table === 'tx_nrvault_secret' ? $connection : $groups);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        (new SecretRepository($pool))->delete(new Secret(identifier: 'to-delete', uid: 42));
     }
 
     /**
