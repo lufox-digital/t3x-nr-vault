@@ -1,16 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: Lufox Digital GmbH
-# CODEOWNERS - defines code ownership for review requests
-# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
 
-# Default owner for all files
-*                       @lufox-digital/typo3
-
-# Security-sensitive code (explicit for visibility). These paths also require
-# a threat-model delta — see CONTRIBUTING.md.
-/Classes/Crypto/        @lufox-digital/typo3
-/Classes/Security/      @lufox-digital/typo3
-/Classes/Audit/         @lufox-digital/typo3
-/Classes/Http/          @lufox-digital/typo3
-/SECURITY.md            @lufox-digital/typo3
-/.github/workflows/     @lufox-digital/typo3
+# No path has an owner here, so no person or team is requested automatically.
+# To ask for a review, name a person on the pull request.
