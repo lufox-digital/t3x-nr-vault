@@ -187,36 +187,51 @@ final readonly class FlexFormSecretReferenceHook
 
         foreach ($this->tcaSchemaFactory->get($table)->getFields() as $field) {
             $column = $field->getName();
-            if (($field->getConfiguration()['type'] ?? '') !== 'flex' || !isset($fieldArray[$column]) || $fieldArray[$column] === '') {
+            if (($field->getConfiguration()['type'] ?? '') !== 'flex' || !isset($fieldArray[$column]) || $fieldArray[$column] === '' || $this->isConfiguredDefault($table, $id, $column, $dataHandler)) {
                 continue;
             }
-
-            // A default the administrator configured was not submitted.
-            /** @phpstan-ignore property.internal */
-            $submitted = $dataHandler->datamap[$table][$id] ?? null;
-            if (RecordId::isNew($id) && is_array($submitted) && !array_key_exists($column, $submitted)) {
-                continue;
-            }
-
-            $reason = 'it may only name vault secrets that belong to this record. The other changes are saved.';
 
             /** @var array<string, mixed> $fieldArray */
-            try {
-                $foreign = $this->namesForeignSecret($fieldArray, $table, $id, $column, $dataHandler);
-            } catch (Throwable $e) {
-                // A check that fails proves nothing.
-                $foreign = true;
-                $reason  = 'the vault could not check it. The other changes are saved. ' . $this->failureReporter->report($e, ['table' => $table, 'uid' => RecordId::uidOf($id), 'field' => $column, 'operation' => 'flexform_reference']);
-            }
-
-            if ($foreign) {
-                $value = $fieldArray[$column];
+            $refusal = $this->refusalOf($fieldArray, $table, $id, $column, $dataHandler);
+            if ($refusal !== null) {
                 unset($fieldArray[$column]);
                 $this->flexFormVaultHook->forgetPendingSecrets($dataHandler, $table, $id, $column);
                 /** @phpstan-ignore method.internal */
-                $dataHandler->log($table, RecordId::uidOf($id), RecordId::isNew($id) ? 1 : 2, null, 1, sprintf('The field "%s" was not saved: %s', $column, $this->identifiersIn($value) === null ? 'its value is no valid FlexForm. The other changes are saved.' : $reason));
+                $dataHandler->log($table, RecordId::uidOf($id), RecordId::isNew($id) ? 1 : 2, null, 1, sprintf('The field "%s" was not saved: %s', $column, $refusal));
             }
         }
+    }
+
+    /**
+     * A default the administrator configured was not submitted.
+     */
+    private function isConfiguredDefault(string $table, string|int $id, string $column, DataHandler $dataHandler): bool
+    {
+        /** @phpstan-ignore property.internal */
+        $submitted = $dataHandler->datamap[$table][$id] ?? null;
+
+        return RecordId::isNew($id) && is_array($submitted) && !array_key_exists($column, $submitted);
+    }
+
+    /**
+     * Why the column stays out of the write, or null when it can be saved.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function refusalOf(array $fieldArray, string $table, string|int $id, string $column, DataHandler $dataHandler): ?string
+    {
+        try {
+            if (!$this->namesForeignSecret($fieldArray, $table, $id, $column, $dataHandler)) {
+                return null;
+            }
+
+            $reason = 'it may only name vault secrets that belong to this record. The other changes are saved.';
+        } catch (Throwable $e) {
+            // A check that fails proves nothing.
+            $reason = 'the vault could not check it. The other changes are saved. ' . $this->failureReporter->report($e, ['table' => $table, 'uid' => RecordId::uidOf($id), 'field' => $column, 'operation' => 'flexform_reference']);
+        }
+
+        return $this->identifiersIn($fieldArray[$column]) === null ? 'its value is no valid FlexForm. The other changes are saved.' : $reason;
     }
 
     /**

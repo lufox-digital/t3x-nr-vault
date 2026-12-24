@@ -42,6 +42,10 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
 
     private const REFUSED = 'The field "settings" was not saved';
 
+    private const VALUE = 'the value';
+
+    private const NO_FLEXFORM = 'no xml';
+
     /** @var list<string> */
     protected array $testExtensionsToLoad = [
         'netresearch/nr-vault',
@@ -201,7 +205,7 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
         $original = $this->save(self::SYNCHRONISED, 'NEW1', ['pid' => 1, 'title' => 'Original', 'settings' => $this->flex(['note' => 'Live'])]);
         $GLOBALS['BE_USER']->setWorkspace(1);
         $errors = '';
-        $this->save(self::SYNCHRONISED, (string) $original, ['settings' => $this->flex(['apiKey' => 'the value'])], $errors);
+        $this->save(self::SYNCHRONISED, (string) $original, ['settings' => $this->flex(['apiKey' => self::VALUE])], $errors);
         self::assertSame('', $errors);
         $this->save(self::SYNCHRONISED, (string) $original, ['kind' => 'plain']);
         $identifier = array_key_first($this->allSecrets());
@@ -331,7 +335,7 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
     #[Test]
     public function anOrdinaryElementMayNameASharedSecret(): void
     {
-        $this->get(VaultServiceInterface::class)->store('shared_api_key', 'the value');
+        $this->get(VaultServiceInterface::class)->store('shared_api_key', self::VALUE);
         $this->setUpBackendUser(self::EDITOR);
         $errors = '';
 
@@ -367,7 +371,7 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
         $GLOBALS['BE_USER']->setWorkspace(1);
         $this->save(self::SYNCHRONISED, (string) $uid, ['title' => 'Version']);
         $GLOBALS['BE_USER']->setWorkspace(0);
-        $this->save(self::SYNCHRONISED, (string) $uid, ['settings' => $this->flex(['apiKey' => 'the value'])]);
+        $this->save(self::SYNCHRONISED, (string) $uid, ['settings' => $this->flex(['apiKey' => self::VALUE])]);
         $GLOBALS['BE_USER']->setWorkspace(1);
 
         $errors = '';
@@ -385,13 +389,13 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
     {
         [, $identifier] = $this->recordWithSecret(self::EXCLUDED, 0);
 
-        foreach ([$this->flex(['note' => $identifier]), 'no xml'] as $number => $value) {
+        foreach ([$this->flex(['note' => $identifier]), self::NO_FLEXFORM] as $number => $value) {
             $errors = $this->process(['tt_content' => ['NEW1' => ['pid' => 1, 'sys_language_uid' => 0, 'CType' => 'text', 'header' => 'Saved' . $number, 'pi_flexform' => $value]]]);
             self::assertStringNotContainsString('was not saved', $errors);
         }
 
         self::assertSame(2, $this->getConnectionPool()->getConnectionForTable('tt_content')->count('uid', 'tt_content', ['pid' => 1]));
-        self::assertSame('no xml', $this->getConnectionPool()->getConnectionForTable('tt_content')->select(['pi_flexform'], 'tt_content', ['header' => 'Saved1'])->fetchOne());
+        self::assertSame(self::NO_FLEXFORM, $this->getConnectionPool()->getConnectionForTable('tt_content')->select(['pi_flexform'], 'tt_content', ['header' => 'Saved1'])->fetchOne());
     }
 
     #[Test]
@@ -399,7 +403,7 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
     {
         $this->setUpBackendUser(self::EDITOR);
         $errors = '';
-        $this->save(self::SYNCHRONISED, 'NEW1', ['pid' => 1, 'title' => 'Saved', 'settings' => 'no xml'], $errors);
+        $this->save(self::SYNCHRONISED, 'NEW1', ['pid' => 1, 'title' => 'Saved', 'settings' => self::NO_FLEXFORM], $errors);
 
         self::assertStringContainsString('no valid FlexForm', $errors);
         self::assertSame('', $this->settingsOf(self::SYNCHRONISED, 'Saved'));
@@ -512,7 +516,7 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
     private function recordWithSecret(string $table, int $page): array
     {
         $errors = '';
-        $uid    = $this->save($table, 'NEW1', ['pid' => $page, 'title' => 'With a secret', 'settings' => $this->flex(['apiKey' => 'the value'])], $errors);
+        $uid    = $this->save($table, 'NEW1', ['pid' => $page, 'title' => 'With a secret', 'settings' => $this->flex(['apiKey' => self::VALUE])], $errors);
         self::assertSame('', $errors);
         self::assertSame(1, preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $this->valueOf($table, $uid), $match));
 
