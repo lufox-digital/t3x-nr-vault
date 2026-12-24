@@ -16,6 +16,7 @@ use Exception;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
@@ -816,10 +817,16 @@ final readonly class MigrationController
             // rotates that secret, so its value and record link would be
             // replaced by this row's. create() also refuses one created after
             // the check above.
-            $this->vaultService->create($identifier, $value, [
-                // A workspace version is linked through its live uid.
-                'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
-            ]);
+            try {
+                $this->vaultService->create($identifier, $value, [
+                    // A workspace version is linked through its live uid.
+                    'metadata' => $this->recordLinkFactory->forField(SecretRecordLink::SOURCE_MIGRATION, $table, $column, $uid),
+                ]);
+            } catch (MutationNotificationException) {
+                // Stored, so the column has to name the secret: it would keep
+                // the plaintext otherwise. The vault service logged the
+                // listener's exception.
+            }
 
             // The column now holds the vault identifier, not the original value.
             $updateBuilder = $this->connectionPool->getQueryBuilderForTable($table);

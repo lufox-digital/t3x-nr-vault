@@ -57,7 +57,8 @@ final class VaultSecretInputElement extends AbstractFormElement
             $html = $this->renderExistingRecordInput($context['fieldId'], $context['itemName'], $context['config'], $context['width'], $context['identifier'], $context['hasSecret']);
         }
 
-        $resultArray['html'] = $html;
+        $wizard              = $this->renderFieldWizard();
+        $resultArray['html'] = $html . (is_string($wizard['html'] ?? null) ? $wizard['html'] : '');
 
         // Add JavaScript module
         /** @var list<JavaScriptModuleInstruction> $javaScriptModules */

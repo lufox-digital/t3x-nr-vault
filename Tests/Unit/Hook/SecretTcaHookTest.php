@@ -548,10 +548,10 @@ final class SecretTcaHookTest extends TestCase
     #[Test]
     public function nonAdminCreatingNewRecordWithoutOwnerUidStillGetsForcedOwnership(): void
     {
-        // Regression: owner_uid is an excludefield, so a non-admin creator who
-        // lacks that grant submits no owner_uid at all. The hook must STILL
-        // force ownership to the current user — otherwise the column defaults
-        // to 0 (ownerless) and the creator cannot manage their own secret.
+        // owner_uid is an excludefield, so a non-admin creator who lacks that
+        // grant submits no owner_uid, and core drops it between the two hooks.
+        // The creator must own the secret all the same: with the default 0
+        // (ownerless) he cannot manage it.
         $accessControl = $this->createMock(AccessControlServiceInterface::class);
         $accessControl->method('isCurrentActorAdmin')->willReturn(false);
         $accessControl->method('getCurrentActorUid')->willReturn(7);
@@ -579,7 +579,25 @@ final class SecretTcaHookTest extends TestCase
         );
 
         self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        unset($fieldArray['owner_uid']);
+        $hook->processDatamap_postProcessFieldArray('new', 'tx_nrvault_secret', 'NEW123', $fieldArray, $dataHandler);
         self::assertSame(7, $fieldArray['owner_uid']);
+    }
+
+    /**
+     * Records of other tables can have a column of that name.
+     */
+    #[Test]
+    public function theOwnerIsSetInNewSecretsOnly(): void
+    {
+        $hook        = $this->hookForNonAdmin(7);
+        $fieldArray  = ['owner_uid' => 42];
+        $dataHandler = self::createStub(DataHandler::class);
+
+        $hook->processDatamap_postProcessFieldArray('new', 'tx_other', 'NEW123', $fieldArray, $dataHandler);
+        $hook->processDatamap_postProcessFieldArray('update', self::TABLE, 5, $fieldArray, $dataHandler);
+
+        self::assertSame(['owner_uid' => 42], $fieldArray);
     }
 
     #[Test]
@@ -971,8 +989,8 @@ final class SecretTcaHookTest extends TestCase
         ];
         yield 'move' => [
             'move',
-            'A vault secret cannot be moved: it belongs on the root level, where no page '
-            . 'operation can delete it unaudited.',
+            'A vault secret cannot be moved: the page it lies on grants nothing, and the secret '
+            . 'would be deleted together with the new page.',
         ];
     }
 
@@ -2290,6 +2308,31 @@ final class SecretTcaHookTest extends TestCase
         self::assertNotSame([], $messages, 'the editor must be told the record was removed');
         self::assertStringContainsString('no vault secret was created', implode(' | ', $messages));
         self::assertStringContainsString('removed again', implode(' | ', $messages));
+    }
+
+    /**
+     * Core names a record this run has not created. The hook neither stores a
+     * value for it nor removes it.
+     */
+    #[Test]
+    public function aCreationThatNamesAnotherRecordTouchesNothing(): void
+    {
+        $this->stubBackendRecords([
+            ['identifier' => 'somebody_elses', 'owner_uid' => 1, 'allowed_groups' => 0, 'scope_pid' => 0],
+        ]);
+        $this->vaultService->expects(self::never())->method('store');
+        $this->auditService->expects(self::never())->method('log');
+        $hook                         = $this->hookWith($this->recordPool());
+        $messages                     = [];
+        $dataHandler                  = $this->capturingDataHandler($messages);
+        $dataHandler->substNEWwithIDs = ['NEW1' => 42];
+        $fieldArray                   = ['identifier' => 'new_secret', 'secret_input' => 'plaintext'];
+
+        $hook->processDatamap_preProcessFieldArray($fieldArray, self::TABLE, 'NEW1', $dataHandler);
+        self::assertIsArray($fieldArray, self::NOT_ABORTED);
+        $hook->processDatamap_afterDatabaseOperations('new', self::TABLE, 'NEW1', $fieldArray, $dataHandler);
+
+        self::assertStringContainsString('could not be found after it was saved', implode(' | ', $messages));
     }
 
     /**

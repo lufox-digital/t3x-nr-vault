@@ -15,6 +15,7 @@ use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
 use Doctrine\DBAL\Result;
+use LogicException;
 use Netresearch\NrVault\Audit\VaultMutationTransaction;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
@@ -197,6 +198,114 @@ final class VaultMutationTransactionTest extends TestCase
                 );
             },
         );
+    }
+
+    /**
+     * Every action after the commit runs. The first exception is thrown, a
+     * later one is logged.
+     */
+    #[Test]
+    public function anActionThatThrowsAfterTheCommitDoesNotStopTheLaterOnes(): void
+    {
+        $active     = false;
+        $connection = $this->sqliteConnection($active);
+        $connection->expects(self::once())->method('commit');
+        $connection->expects(self::never())->method('rollBack');
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::once())->method('error')->with('A further action after a committed vault change failed.', ['exception' => LogicException::class]);
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+        $subject  = new VaultMutationTransaction($pool, $logger);
+        $first    = new RuntimeException('first', 1798052495);
+        $ran      = [];
+        $failure  = null;
+        $mutation = static function () use ($subject, $first, &$ran): void {
+            foreach (['a' => $first, 'b' => new LogicException('second', 1798052496), 'c' => null] as $name => $throws) {
+                $subject->afterCommit(static function () use ($name, $throws, &$ran): void {
+                    $ran[] = $name;
+                    if ($throws !== null) {
+                        throw $throws;
+                    }
+                });
+            }
+        };
+
+        try {
+            $subject->run($mutation);
+        } catch (RuntimeException $e) {
+            $failure = $e;
+        }
+
+        self::assertSame($first, $failure);
+        self::assertSame(['a', 'b', 'c'], $ran);
+    }
+
+    #[Test]
+    public function theLastStepRunsOnceInsideTheTransactionAfterTheMutation(): void
+    {
+        $active     = false;
+        $connection = $this->sqliteConnection($active);
+        $connection->expects(self::exactly(2))->method('commit');
+        $subject = $this->subject($connection);
+        $order   = [];
+
+        $result = $subject->withLastStep(
+            static function () use ($subject, &$order): void {
+                $order[] = $subject->isActive() ? 'step' : 'step outside the transaction';
+            },
+            static function () use ($subject, &$order): string {
+                $subject->run(static function () use (&$order): void {
+                    $order[] = 'first mutation';
+                });
+                $subject->run(static function () use (&$order): void {
+                    $order[] = 'second mutation';
+                });
+
+                return 'result';
+            },
+        );
+
+        self::assertSame('result', $result);
+        self::assertSame(['first mutation', 'step', 'second mutation'], $order);
+    }
+
+    #[Test]
+    public function aFailingLastStepRollsTheMutationBack(): void
+    {
+        $active     = false;
+        $connection = $this->sqliteConnection($active);
+        $connection->expects(self::never())->method('commit');
+        $connection->expects(self::once())->method('rollBack');
+        $subject = $this->subject($connection);
+
+        $this->expectExceptionMessageToContain('The step failed');
+        $subject->withLastStep(
+            static fn (): never => throw new RuntimeException('The step failed', 1798052403),
+            static function () use ($subject): void {
+                $subject->run(static function (): void {});
+            },
+        );
+    }
+
+    /**
+     * A change that opens no transaction leaves its step to nobody: not to a
+     * later, unrelated mutation.
+     */
+    #[Test]
+    public function aStepThatDidNotRunIsForgotten(): void
+    {
+        $active     = false;
+        $connection = $this->sqliteConnection($active);
+        $connection->expects(self::once())->method('commit');
+        $subject = $this->subject($connection);
+        $ran     = false;
+
+        $subject->withLastStep(static function () use (&$ran): void {
+            $ran = true;
+        }, static function (): void {});
+        $subject->run(static function (): void {});
+
+        self::assertFalse($ran);
     }
 
     #[Test]
@@ -810,6 +919,25 @@ final class VaultMutationTransactionTest extends TestCase
             $actions->getArrayCopy(),
         );
         self::assertFalse($subject->isActive());
+    }
+
+    private function sqliteConnection(bool &$active): Connection&MockObject
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
+        $connection->method('isTransactionActive')->willReturnCallback(static function () use (&$active): bool {
+            return $active;
+        });
+        $connection->method('beginTransaction')->willReturnCallback(static function () use (&$active): void {
+            $active = true;
+        });
+        foreach (['commit', 'rollBack'] as $end) {
+            $connection->method($end)->willReturnCallback(static function () use (&$active): void {
+                $active = false;
+            });
+        }
+
+        return $connection;
     }
 
     private function subject(Connection $connection, ?LoggerInterface $logger = null): VaultMutationTransaction

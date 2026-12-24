@@ -29,8 +29,9 @@ return [
         'versioningWS'  => true,
         'rootLevel'     => -1,
         'enablecolumns' => [
-            'disabled' => 'hidden',
-            'endtime'  => 'endtime',
+            'disabled'  => 'hidden',
+            'starttime' => 'starttime',
+            'endtime'   => 'endtime',
         ],
     ],
     'columns' => [

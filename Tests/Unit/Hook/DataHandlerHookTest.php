@@ -9,17 +9,21 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Hook;
 
+use ArrayObject;
 use Doctrine\DBAL\Result;
 use Error;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Audit\VaultMutationTransaction;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PendingSecretExtractor;
 use Netresearch\NrVault\Hook\PendingSecretPersister;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
@@ -42,6 +46,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use RuntimeException;
@@ -127,6 +132,8 @@ final class DataHandlerHookTest extends TestCase
     private bool $mayRotateLiveSecret = true;
 
     private bool $accessCopyFails = false;
+
+    private ?SecretRepositoryInterface $secretRepository = null;
 
     protected function setUp(): void
     {
@@ -1462,8 +1469,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockDiscard(holders: 1);
         $connection = $this->createMock(Connection::class);
-        $connection->method('count')->willReturn(0);
-        $deletes = new class {
+        $deletes    = new class {
             public int $count = 0;
         };
         $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', ['tablename' => 'tx_test', 'record_uid' => 5, 'workspace' => 1, 'version_uid' => 7])->willReturnCallback(static function () use ($deletes): int {
@@ -1632,8 +1638,10 @@ final class DataHandlerHookTest extends TestCase
     public function aPublishThatThrewLeavesNothingForANewDataHandlerWithTheSameObjectId(array $version, array $recorded): void
     {
         $this->mockVersionedTable();
+        // A settle looks up the version row first. No row is left for that
+        // lookup, so it would fail and be reported.
         $connection = $this->mockRows(['api_key' => self::EXISTING_UUID], $version, $recorded);
-        $connection->expects(self::never())->method('count');
+        $this->failureLogger->expects(self::never())->method('error');
         $connection->expects(self::never())->method('delete');
         $this->vaultService->expects(self::never())->method('rotate');
         $this->vaultService->expects(self::never())->method('delete');
@@ -2530,7 +2538,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2595,7 +2603,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(false);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2631,7 +2639,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2718,7 +2726,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => 12345]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2757,7 +2765,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => '']);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2903,7 +2911,7 @@ final class DataHandlerHookTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $result     = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturn(['api_key' => $sourceUuid]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -2957,7 +2965,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3009,7 +3017,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3080,7 +3088,7 @@ final class DataHandlerHookTest extends TestCase
             'api_key'    => self::EXISTING_UUID,
             'api_secret' => self::SECOND_UUID,
         ]);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
 
         $this->connectionPool
@@ -3577,8 +3585,8 @@ final class DataHandlerHookTest extends TestCase
 
     /**
      * A draft whose access cannot be copied from the live secret is undone:
-     * the version gets back what it held, the record is dropped and the
-     * secret is deleted. Nothing stays unrecorded.
+     * the version gets back what it held and the secret is deleted. What the
+     * workspace recorded for the field is not touched.
      */
     #[Test]
     public function aDraftWhoseAccessCannotBeCopiedIsUndone(): void
@@ -3590,14 +3598,67 @@ final class DataHandlerHookTest extends TestCase
         $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => self::EXISTING_UUID];
         $connection                 = $this->mockRows($version, ['api_key' => self::EXISTING_UUID], ['t3ver_wsid' => 1, 'api_key' => self::EXISTING_UUID], $version, $version);
         $connection->method('count')->willReturn(0);
-        $connection->expects(self::once())->method('insert')->with('tx_nrvault_workspace_draft');
+        $connection->expects(self::never())->method('insert');
         $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 7]);
-        $connection->expects(self::once())->method('delete')->with('tx_nrvault_workspace_draft', self::callback(static fn (array $key): bool => ($key['version_uid'] ?? null) === 7));
+        $connection->expects(self::never())->method('delete');
         $this->vaultService->expects(self::once())->method('delete');
 
         $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => 'checksum']];
         $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
         $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+    }
+
+    /**
+     * The version's own secret is rotated under its own access. The access of
+     * the live secret comes with or after the new value, never before it, so
+     * the old value is not readable with it.
+     */
+    #[Test]
+    #[DataProvider('rotationOutcomeProvider')]
+    public function aReusedDraftTakesTheAccessOnlyWithItsNewValue(bool $rotationFails): void
+    {
+        $ownId  = '01937b6e-4b6c-7abc-8def-0123456789ff';
+        $own    = new Secret(identifier: $ownId, ownerUid: 7, metadata: ['table' => 'tx_test', 'field' => 'api_key', 'uid' => 5]);
+        $live   = new Secret(identifier: self::EXISTING_UUID, ownerUid: 1);
+        $owners = [];
+
+        $repository = self::createStub(SecretRepositoryInterface::class);
+        $repository->method('findByIdentifierIncludingDisabled')->willReturnCallback(static fn (string $identifier): Secret => $identifier === $ownId ? $own : $live);
+        $repository->method('save')->willReturnCallback(static function (Secret $secret) use (&$owners): Secret {
+            $owners[] = $secret->getOwnerUid();
+
+            return $secret;
+        });
+        $this->secretRepository = $repository;
+        $this->subject          = $this->hookWith(new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory));
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(1);
+        $version                    = ['t3ver_wsid' => 1, 't3ver_oid' => 5, 'api_key' => $ownId];
+        $result                     = $this->createMock(Result::class);
+        $result->method('fetchAssociative')->willReturnOnConsecutiveCalls($version, ['api_key' => self::EXISTING_UUID], $version, false, $version, $version, $version);
+        $result->method('fetchOne')->willReturn(0);
+        $this->stubRowQueryBuilder($result);
+        $this->vaultService->expects(self::once())->method('rotate')->with($ownId)->willReturnCallback(static function () use (&$owners, $rotationFails): void {
+            self::assertSame([], $owners, 'The access is unchanged when the value is rotated');
+            if ($rotationFails) {
+                throw new VaultException('rotate failed', 1798052404);
+            }
+        });
+
+        $fieldArray = ['api_key' => ['value' => 'rotated', '_vault_identifier' => $ownId, '_vault_checksum' => 'checksum']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 7, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 7, $fieldArray, $this->dataHandler);
+
+        self::assertSame($rotationFails ? [] : [1], $owners);
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function rotationOutcomeProvider(): iterable
+    {
+        yield 'the value is rotated' => [false];
+        yield 'the rotation fails' => [true];
     }
 
     /**
@@ -3687,7 +3748,7 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $this->connectionPool->method('getConnectionForTable')->willThrowException(new RuntimeException('db down', 1795200002));
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('db down', 1795200002));
         $this->dataHandler->expects(self::once())->method('log')->with('tx_test', 7, 2, null, 1, self::stringContains('could not be compared with the live record before publishing'));
 
         $command = ['action' => 'publish', 'swapWith' => 8];
@@ -3705,9 +3766,8 @@ final class DataHandlerHookTest extends TestCase
     {
         $this->mockVersionedTable();
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
-        $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]);
-        $connection->method('count')->willReturn(1);
-        $updates = [];
+        $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID], ['uid' => 8]);
+        $updates                    = [];
         $connection->expects(self::exactly(2))->method('update')->willReturnCallback(
             static function (string $table, array $data, array $criteria) use (&$updates): int {
                 $updates[] = [$table, $data, $criteria];
@@ -3724,7 +3784,7 @@ final class DataHandlerHookTest extends TestCase
 
         self::assertSame([
             ['tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 8]],
-            ['tx_test', ['api_key' => self::SECOND_UUID], ['uid' => 8]],
+            ['tx_test', ['api_key' => self::SECOND_UUID], ['uid' => 8, 't3ver_wsid' => 0, 'api_key' => self::EXISTING_UUID]],
         ], $updates, 'The version gets the live identifier, then back what it held');
     }
 
@@ -3735,10 +3795,9 @@ final class DataHandlerHookTest extends TestCase
     #[Test]
     public function aSecretThePublishDidNotHandOverIsDeleted(): void
     {
-        $this->mockDiscard(holders: 0, rows: [['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]]);
+        $this->mockDiscard(holders: 0, rows: [['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID], false]);
         $this->dataHandler->BE_USER = $this->backendUserIn(1);
         $connection                 = $this->mockRows(['api_key' => self::EXISTING_UUID], ['t3ver_oid' => 7, 'api_key' => self::SECOND_UUID]);
-        $connection->method('count')->willReturn(0);
         $connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 8]);
         $this->vaultService->expects(self::once())->method('delete')->with(self::SECOND_UUID, 'Workspace version published over a live secret');
 
@@ -3762,6 +3821,90 @@ final class DataHandlerHookTest extends TestCase
         $command = ['action' => 'publish', 'swapWith' => 8];
         $this->subject->processCmdmap_preProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
         $this->subject->processCmdmap_postProcess('version', 'tx_test', 7, $command, $this->dataHandler, false);
+    }
+
+    /**
+     * A retype whose new secret is stored: the replaced one goes only when the
+     * run is over, because translations are written after their default record.
+     */
+    #[Test]
+    public function aReplacedSecretIsDeletedAfterTheWholeRun(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $deleted = new ArrayObject();
+        $this->vaultService->method('delete')->willReturnCallback(static function (string $identifier) use ($deleted): void {
+            $deleted[] = $identifier;
+        });
+
+        $this->retypeAndPersist();
+        self::assertCount(0, $deleted, 'Nothing is deleted while records are still written');
+
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+        self::assertSame([self::EXISTING_UUID], $deleted->getArrayCopy());
+    }
+
+    /**
+     * The new secret could not be stored: the field names the old one again,
+     * which is not deleted.
+     */
+    #[Test]
+    public function aRetypeThatFailsToStoreKeepsTheReplacedSecret(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->method('store')->willThrowException(new VaultException(self::STORAGE_FAILED));
+        $this->vaultService->expects(self::never())->method('delete');
+        $this->connection->expects(self::once())->method('update')->with('tx_test', ['api_key' => self::EXISTING_UUID], ['uid' => 42]);
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * Core calls no hook for a record it refuses to write.
+     */
+    #[Test]
+    public function aRetypeCoreDidNotWriteDeletesNothing(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $fieldArray = ['api_key' => ['value' => 'retyped', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * A run that threw leaves its replaced secrets behind; the next run of the
+     * same DataHandler does not delete them.
+     */
+    #[Test]
+    public function aReplacedSecretOfARunThatThrewIsKept(): void
+    {
+        $this->stubLiveRecordWithASecret();
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_beforeStart($this->dataHandler);
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
+    }
+
+    /**
+     * A failing lookup of what the record stores proves nothing: the new value
+     * is saved, the submitted identifier selects nothing.
+     */
+    #[Test]
+    public function aRetypeWhoseStoredIdentifierCannotBeReadDeletesNothing(): void
+    {
+        $this->mockTcaSchemaForTable('tx_test', [
+            'api_key' => ['type' => 'input', 'renderType' => 'vaultSecret'],
+        ]);
+        $this->connectionPool->method('getQueryBuilderForTable')->willThrowException(new RuntimeException('db down', 1798047601));
+        $this->failureLogger->expects(self::once())->method('error');
+        $this->vaultService->expects(self::once())->method('store');
+        $this->vaultService->expects(self::never())->method('delete');
+
+        $this->retypeAndPersist();
+        $this->subject->processDatamap_afterAllOperations($this->dataHandler);
     }
 
     /**
@@ -3810,7 +3953,7 @@ final class DataHandlerHookTest extends TestCase
         $result = self::createStub(Result::class);
         $result->method('fetchAssociative')->willReturn($sourceFields);
         $connection = self::createStub(Connection::class);
-        $connection->method('select')->willReturn($result);
+        $this->stubRowQueryBuilder($result);
         $connection->method('createQueryBuilder')->willReturn($this->deleteReadQuery($result));
         $connection
             ->method('update')
@@ -3902,11 +4045,28 @@ final class DataHandlerHookTest extends TestCase
         $this->connectionPool->method('getConnectionForTable')->willReturn($this->connection);
     }
 
+    private function stubLiveRecordWithASecret(): void
+    {
+        $this->mockVersionedTable();
+        $this->dataHandler->BE_USER = $this->backendUserIn(0);
+        $this->stubConnection();
+    }
+
+    /**
+     * Clear tx_test:42, type a new value and run the hook's two passes.
+     */
+    private function retypeAndPersist(): void
+    {
+        $fieldArray = ['api_key' => ['value' => 'retyped', '_vault_identifier' => self::EXISTING_UUID, '_vault_checksum' => '']];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tx_test', 42, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tx_test', 42, $fieldArray, $this->dataHandler);
+    }
+
     /**
      * The query builder the hook reads rows through, without restrictions,
      * answering with $result. It has no translations.
      */
-    private function stubRowQueryBuilder(Result&MockObject $result): void
+    private function stubRowQueryBuilder(Result&Stub $result): void
     {
         $result->method('fetchFirstColumn')->willReturn([]);
         $queryBuilder = $this->createMock(QueryBuilder::class);
@@ -3933,11 +4093,12 @@ final class DataHandlerHookTest extends TestCase
     }
 
     /**
-     * A connection whose selects return the given rows in turn.
+     * A connection whose selects return the given rows in turn, false for a
+     * row that does not exist.
      *
-     * @param array<string, mixed> ...$rows
+     * @param array<string, mixed>|false ...$rows
      */
-    private function mockRows(array ...$rows): Connection&MockObject
+    private function mockRows(array|false ...$rows): Connection&MockObject
     {
         $result = $this->createMock(Result::class);
         $result->method('fetchAssociative')->willReturnOnConsecutiveCalls(...array_values($rows));
@@ -3973,6 +4134,8 @@ final class DataHandlerHookTest extends TestCase
             $recordLinkFactory,
             $recordDeleteCleanup = $this->cleanupAfterCoreDeleted($this->vaultService, $this->failureLogger),
             $workspaceVersionLookup,
+            $replacedSecretCleanup = $this->cleanupOfReplacedSecrets($this->vaultService, $this->failureLogger),
+            $preparedVersionRows   = new PreparedVersionRows($this->connectionPool, $this->failureLogger, self::createStub(SecretRepositoryInterface::class)),
         );
 
         return new DataHandlerHook(
@@ -3999,10 +4162,14 @@ final class DataHandlerHookTest extends TestCase
                 $this->connectionPool,
                 $this->vaultService,
                 new WorkspacePublishScope(),
-                $this->secretRepositoryOfLiveSecret(),
+                $this->secretRepository ?? $this->secretRepositoryOfLiveSecret(),
                 $this->accessControlGranting(),
                 self::createStub(AuditLogServiceInterface::class),
+                new VaultMutationTransaction($this->connectionPool),
             ),
+            $replacedSecretCleanup,
+            $preparedVersionRows,
+            new LanguageParentHook($this->tcaSchemaFactory, $this->createMock(FlexFormTools::class), new VaultFailureReporter($this->failureLogger)),
         );
     }
 
@@ -4011,8 +4178,8 @@ final class DataHandlerHookTest extends TestCase
      * of the identifier returns, and the workspace version a live-uid lookup
      * returns.
      *
-     * @param array<string, mixed>|null  $version
-     * @param list<array<string, mixed>> $rows    rows the hook reads in turn instead of $version
+     * @param array<string, mixed>|null        $version
+     * @param list<array<string, mixed>|false> $rows    rows the hook reads in turn instead of $version
      */
     private function mockDiscard(int|false $holders, ?array $version = null, array $rows = []): void
     {

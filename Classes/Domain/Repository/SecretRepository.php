@@ -266,11 +266,8 @@ final readonly class SecretRepository implements SecretRepositoryInterface
 
     /**
      * Remove a secret that {@see saveNew()} inserted and nobody has read, with
-     * both group tiers. A soft delete would collide with an earlier deleted
-     * row of the same identifier on the unique key over identifier and
-     * deleted. The group rows go first: a row left behind is named by the
-     * caller, group rows left behind would grant access to a later secret
-     * that reuses the UID.
+     * both group tiers. A soft delete would replace the row of an earlier
+     * deleted secret with the same identifier.
      *
      * @internal
      */
@@ -281,10 +278,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             return;
         }
 
-        foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
-            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
-        }
-
+        $this->deleteGroupRows($uid);
         $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $uid]);
     }
 
@@ -329,12 +323,31 @@ final readonly class SecretRepository implements SecretRepositoryInterface
             return;
         }
 
-        // Soft delete. It advances the revision, so a write that read the
-        // secret before this delete is refused instead of undoing it, and a
-        // delete of a secret that changed since it was read is refused too.
-        if ($this->advance($uid, ['deleted' => 1], $secret->getRevision()) === 0) {
-            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        $superseded = $this->findDeletedUids($secret->getIdentifier());
+        if ($superseded === []) {
+            $this->softDelete($uid, $secret);
+
+            return;
         }
+
+        // The unique key over identifier and deleted holds one deleted row per
+        // identifier, so this delete replaces the row of the earlier one. One
+        // transaction: a refused delete leaves the earlier row in place.
+        $this->refusingSerializationFailure(
+            fn () => $this->getConnection()->transactional(function () use ($superseded, $uid, $secret): void {
+                foreach ($superseded as $supersededUid) {
+                    $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $supersededUid, 'deleted' => 1]);
+                }
+
+                $this->softDelete($uid, $secret);
+                // Last: the group tables can lie on another connection, whose
+                // rows a refused delete does not bring back.
+                foreach ($superseded as $supersededUid) {
+                    $this->deleteGroupRows($supersededUid);
+                }
+            }),
+            $secret->getIdentifier(),
+        );
     }
 
     /**
@@ -651,6 +664,50 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     public function sharesConnection(Connection $connection): bool
     {
         return $this->getConnection() === $connection && $this->getMmConnection(self::MM_TABLE_NAME) === $connection && $this->getMmConnection(self::MM_WRITE_TABLE_NAME) === $connection;
+    }
+
+    /**
+     * Mark the row as deleted. It advances the revision, so a write that read
+     * the secret before this delete is refused instead of undoing it, and a
+     * delete of a secret that changed since it was read is refused too.
+     */
+    private function softDelete(int $uid, Secret $secret): void
+    {
+        if ($this->advance($uid, ['deleted' => 1], $secret->getRevision()) === 0) {
+            throw ConcurrentModificationException::forIdentifier($secret->getIdentifier());
+        }
+    }
+
+    /**
+     * @return list<int> UIDs of the soft-deleted rows of an identifier
+     */
+    private function findDeletedUids(string $identifier): array
+    {
+        $queryBuilder = $this->getConnection()->createQueryBuilder();
+        $queryBuilder->getRestrictions()->removeAll();
+
+        $uids = $queryBuilder
+            ->select('uid')
+            ->from(self::TABLE_NAME)
+            ->where(
+                $queryBuilder->expr()->eq('identifier', $queryBuilder->createNamedParameter($identifier)),
+                $queryBuilder->expr()->eq('deleted', 1),
+            )
+            ->executeQuery()
+            ->fetchFirstColumn();
+
+        return array_map(intval(...), array_values(array_filter($uids, is_numeric(...))));
+    }
+
+    /**
+     * Remove both group tiers of a row that is removed with them: group rows
+     * left behind would grant access to a later secret that reuses the UID.
+     */
+    private function deleteGroupRows(int $uid): void
+    {
+        foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
+            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
+        }
     }
 
     /**

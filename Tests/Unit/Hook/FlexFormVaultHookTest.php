@@ -11,9 +11,11 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 
 use Doctrine\DBAL\Result;
 use InvalidArgumentException;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
@@ -124,6 +126,8 @@ final class FlexFormVaultHookTest extends TestCase
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
+            $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
+            new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
         );
     }
 
@@ -312,11 +316,15 @@ final class FlexFormVaultHookTest extends TestCase
     {
         $this->mockFlexFieldSchema('tt_content', ['pi_flexform']);
 
-        $connection = $this->createMock(Connection::class);
-        $result     = $this->createMock(Result::class);
-        $result->method('fetchAssociative')->willReturn(['uid' => 42, 'CType' => 'my_plugin']);
-        $connection->method('select')->willReturn($result);
-        $this->connectionPool->method('getConnectionForTable')->willReturn($connection);
+        $result = $this->createMock(Result::class);
+        $result->method('fetchAllAssociative')->willReturn([['uid' => 42, 'CType' => 'my_plugin']]);
+        $queryBuilder = $this->createMock(QueryBuilder::class);
+        foreach (['select', 'from', 'where'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('executeQuery')->willReturn($result);
+        $this->connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
 
         $this->flexFormTools
             ->expects(self::once())
@@ -1798,12 +1806,12 @@ final class FlexFormVaultHookTest extends TestCase
     /**
      * Kill CastInt + Coalesce mutations on the substNEWwithIDs lookup.
      *
-     * @return iterable<string, array{string, string|int, array<string, int>, int}>
+     * @return iterable<string, array{string, string|int, array<string, int>, int|null}>
      */
     public static function newRecordUidResolutionProvider(): iterable
     {
         yield 'status=new, subst found → uses substituted uid' => ['new', 'NEW123', ['NEW123' => 456], 456];
-        yield 'status=new, subst missing → keeps raw id 0 (string NEW123 non-numeric)' => ['new', 'NEW123', [], 0];
+        yield 'status=new, subst missing → no record was created, nothing is stored' => ['new', 'NEW123', [], null];
         yield 'status=new, subst returns numeric string' => ['new', 'NEW777', ['NEW777' => 99], 99];
         yield 'status=update, ignores substMap' => ['update', 5, ['NEW123' => 456], 5];
         yield 'status=update, id is string numeric' => ['update', '42', [], 42];
@@ -1818,7 +1826,7 @@ final class FlexFormVaultHookTest extends TestCase
         string $status,
         string|int $id,
         array $substMap,
-        int $expectedUid,
+        ?int $expectedUid,
     ): void {
         $this->dataHandler->substNEWwithIDs = $substMap;
 

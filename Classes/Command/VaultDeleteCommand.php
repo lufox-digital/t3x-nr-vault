@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Command;
 
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -109,7 +110,12 @@ final class VaultDeleteCommand extends Command
         }
 
         try {
-            $this->vaultService->delete($identifier, $reason);
+            try {
+                $this->vaultService->delete($identifier, $reason);
+            } catch (MutationNotificationException $e) {
+                $io->warning($e->getMessage());
+            }
+
             $io->success(sprintf('Secret "%s" deleted successfully', $identifier));
 
             return Command::SUCCESS;

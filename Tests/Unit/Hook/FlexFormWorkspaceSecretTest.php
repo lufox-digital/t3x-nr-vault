@@ -15,8 +15,10 @@ use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
@@ -95,7 +97,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     /** @var array<string, array<string, mixed>> */
     private array $links = [];
 
-    private int $versionRowCount = 1;
+    private bool $versionRowExists = true;
 
     private int $embeddedCount = 0;
 
@@ -128,7 +130,6 @@ final class FlexFormWorkspaceSecretTest extends TestCase
 
             return 0;
         });
-        $this->connection->method('count')->willReturnCallback(fn (): int => $this->versionRowCount);
         $this->connection->method('update')->willReturnCallback(/** @param array<string, mixed> $changes */
             function (string $table, array $changes): int {
                 $written         = $changes['flex_a'] ?? '';
@@ -170,7 +171,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->links[self::VERSION_IDENTIFIER] = $this->link(self::LIVE_UID);
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'publish', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([self::VERSION_IDENTIFIER], $this->deleted);
@@ -183,7 +184,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->links[self::VERSION_IDENTIFIER] = $this->link(999);
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([], $this->deleted);
@@ -199,7 +200,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->embeddedCount                   = 1;
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([], $this->deleted);
@@ -215,7 +216,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $subject = $this->createSubject($vault);
 
         $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([], $this->logged);
@@ -233,7 +234,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $subject = $this->createSubject($vault);
 
         $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertCount(1, $this->logged);
@@ -245,7 +246,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     {
         $this->seedPublish();
         $connection = $this->createMock(Connection::class);
-        $connection->method('count')->willThrowException(new RuntimeException('synthetic failure'));
+        $connection->method('update')->willThrowException(new RuntimeException('synthetic failure'));
         $pool = $this->createMock(ConnectionPool::class);
         $pool->method('getQueryBuilderForTable')->willReturnCallback(fn (): QueryBuilder => $this->queryReturningRows());
         $pool->method('getConnectionForTable')->willReturnOnConsecutiveCalls($this->connection, $connection);
@@ -319,7 +320,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $this->rows[self::VERSION_UID]['flex_a'] = '';
 
         $this->subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $this->subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame(['xml:' . self::LIVE_IDENTIFIER], $this->updates->getArrayCopy());
@@ -542,7 +543,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $subject                            = $this->createSubject(flexFormTools: $this->sectionFlexTools());
 
         $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([], $this->updates->getArrayCopy(), 'The removed item must not be written back into the version');
@@ -581,7 +582,7 @@ final class FlexFormWorkspaceSecretTest extends TestCase
         $subject = $this->createSubject(flexFormTools: $tools);
 
         $subject->processCmdmap_preProcess('version', self::TABLE, self::LIVE_UID, ['action' => 'swap', 'swapWith' => self::VERSION_UID], $this->dataHandler);
-        $this->versionRowCount = 0;
+        $this->versionRowExists = false;
         $subject->processCmdmap_postProcess('version', self::TABLE, self::LIVE_UID, [], $this->dataHandler, false);
 
         self::assertSame([], $this->updates->getArrayCopy());
@@ -714,12 +715,25 @@ final class FlexFormWorkspaceSecretTest extends TestCase
     {
         $result = $this->createMock(Result::class);
         $result->method('fetchAllAssociative')->willReturnCallback(fn (): array => array_values($this->rows));
-        $result->method('fetchAssociative')->willReturnCallback(fn (): array|false => $this->versionRow ?? false);
+        /** @var ArrayObject<int, string> $selected */
+        $selected = new ArrayObject();
+        // A lookup of the uid alone asks whether core left the version row.
+        $result->method('fetchAssociative')->willReturnCallback(
+            fn (): array|false => $selected->getArrayCopy() === ['uid']
+                ? ($this->versionRowExists ? ['uid' => self::VERSION_UID] : false)
+                : $this->versionRow ?? false,
+        );
         $result->method('fetchOne')->willReturnCallback(fn (): int => $this->embeddedCount);
         $query = $this->createMock(QueryBuilder::class);
-        foreach (['select', 'from', 'where', 'andWhere', 'count'] as $method) {
+        foreach (['from', 'where', 'andWhere', 'count'] as $method) {
             $query->method($method)->willReturnSelf();
         }
+
+        $query->method('select')->willReturnCallback(static function (string ...$columns) use ($query, $selected): QueryBuilder {
+            $selected->exchangeArray(array_values($columns));
+
+            return $query;
+        });
 
         $query->method('executeQuery')->willReturn($result);
 
@@ -762,6 +776,8 @@ final class FlexFormWorkspaceSecretTest extends TestCase
             new RecordLinkFactory($pool, $this->tcaSchemaFactory),
             $cleanup,
             new WorkspaceVersionLookup($pool),
+            $this->cleanupOfReplacedSecrets($vault, self::createStub(LoggerInterface::class)),
+            new PreparedVersionRows($pool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
         );
     }
 }

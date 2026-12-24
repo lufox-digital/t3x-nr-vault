@@ -36,7 +36,9 @@ use Netresearch\NrVault\Event\SecretRotatedEvent;
 use Netresearch\NrVault\Event\SecretUpdatedEvent;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -158,11 +160,14 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         return $this->adapter->exists($identifier);
     }
 
-    public function delete(string $identifier, string $reason = ''): void
+    /**
+     * @param int|null $expectedUid delete only the secret with this uid, not another one that has the identifier by now
+     */
+    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null): void
     {
         $this->mutate(
-            function () use ($identifier, $reason): void {
-                $this->doDelete($identifier, $reason);
+            function () use ($identifier, $reason, $expectedUid): void {
+                $this->doDelete($identifier, $reason, $expectedUid);
             },
         );
     }
@@ -180,16 +185,20 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         $this->assertDeletePermitted($identifier, $secret);
     }
 
+    /**
+     * @param int|null $expectedRevision rotate only a secret that has this revision
+     */
     public function rotate(
         string $identifier,
         #[SensitiveParameter]
         string $newSecret,
         string $reason = '',
+        ?int $expectedRevision = null,
     ): void {
         try {
             $this->mutate(
-                function () use ($identifier, $newSecret, $reason): void {
-                    $this->doRotate($identifier, $newSecret, $reason);
+                function () use ($identifier, $newSecret, $reason, $expectedRevision): void {
+                    $this->doRotate($identifier, $newSecret, $reason, $expectedRevision);
                 },
             );
         } finally {
@@ -1148,11 +1157,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
     }
 
-    private function doDelete(string $identifier, string $reason = ''): void
+    private function doDelete(string $identifier, string $reason, ?int $expectedUid): void
     {
         // Administrative lookup — a disabled secret must still be removable.
         $secret = $this->adapter->retrieveIncludingDisabled($identifier);
-        if (!$secret instanceof Secret) {
+        if (!$secret instanceof Secret || ($expectedUid !== null && $secret->getUid() !== $expectedUid)) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
 
@@ -1207,7 +1216,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         string $identifier,
         #[SensitiveParameter]
         string $newSecret,
-        string $reason = '',
+        string $reason,
+        ?int $expectedRevision,
     ): void {
         // Administrative lookup — a disabled secret must still be rotatable,
         // and a credential taken out of service is a likely rotation target.
@@ -1240,6 +1250,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
         if ($newSecret === '') {
             throw ValidationException::emptySecret();
+        }
+
+        if ($expectedRevision !== null && $this->revisionOf($secret) !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
         }
 
         try {
@@ -1439,7 +1453,25 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     private function dispatchMutationEvent(object $event): void
     {
         $dispatch = function () use ($event): void {
-            $this->eventDispatcher?->dispatch($event);
+            try {
+                $this->eventDispatcher?->dispatch($event);
+            } catch (Throwable $e) {
+                // The change is committed: the caller must be able to tell
+                // this from a change that failed. The message of a foreign
+                // listener is left out, it can hold anything.
+                try {
+                    $this->logger?->error('Vault change saved, but a listener of its event failed', [
+                        'event'          => $event::class,
+                        'exceptionClass' => $e::class,
+                        'code'           => $e->getCode(),
+                        'thrownIn'       => $e->getFile() . ':' . $e->getLine(),
+                    ]);
+                } catch (Throwable) {
+                    // The caller must learn that the change is saved, logged or not.
+                }
+
+                throw MutationNotificationException::forListenerFailure($e);
+            }
         };
         if ($this->mutationTransaction?->isActive() === true) {
             $this->mutationTransaction->afterCommit($dispatch);

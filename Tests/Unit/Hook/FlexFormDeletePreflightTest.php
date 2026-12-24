@@ -13,10 +13,12 @@ use Doctrine\DBAL\Result;
 use Error;
 use Netresearch\NrVault\Domain\Dto\SecretDetails;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
@@ -1025,6 +1027,8 @@ final class FlexFormDeletePreflightTest extends TestCase
             new RecordLinkFactory($this->connectionPool, $this->tcaSchemaFactory),
             $this->recordDeleteCleanup,
             new WorkspaceVersionLookup($this->connectionPool),
+            $this->cleanupOfReplacedSecrets($this->vault, $logger),
+            new PreparedVersionRows($this->connectionPool, $logger, self::createStub(SecretRepositoryInterface::class)),
         );
     }
 }

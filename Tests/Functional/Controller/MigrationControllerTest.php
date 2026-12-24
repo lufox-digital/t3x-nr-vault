@@ -17,12 +17,15 @@ use Netresearch\NrVault\Audit\AuditLogFilter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Controller\MigrationController;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
+use Netresearch\NrVault\Event\SecretCreatedEvent;
+use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use Netresearch\NrVault\Service\SecretDetectionServiceInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -50,6 +53,8 @@ use function is_array;
 #[CoversClass(SecretDetectionService::class)]
 final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
 {
+    use EventListenerTrait;
+
     private const FIXTURE_TABLE = 'tx_nrvault_test_migration';
 
     private const FIXTURE_COLUMN = 'secret_value';
@@ -324,6 +329,28 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         );
 
         $vaultService->delete($expectedIdentifier, self::CLEANUP_REASON);
+    }
+
+    /**
+     * The secret is stored when a listener of its event throws, so the column
+     * must name it: it would keep the plaintext otherwise.
+     */
+    #[Test]
+    public function aRowWhoseListenerThrowsIsMigrated(): void
+    {
+        $this->createMigrationFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'plaintext-api-key']);
+        $this->listen(SecretCreatedEvent::class, static function (): never {
+            throw new VaultException('Internal detail of a listener', 1798052493);
+        });
+
+        $result = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__{uid}');
+
+        self::assertSame([1, 0], [$result->migrated, $result->failed]);
+        $identifier = $connection->select([self::FIXTURE_COLUMN], self::FIXTURE_TABLE, [])->fetchOne();
+        self::assertIsString($identifier);
+        self::assertSame('plaintext-api-key', $this->get(VaultServiceInterface::class)->retrieve($identifier));
     }
 
     /**

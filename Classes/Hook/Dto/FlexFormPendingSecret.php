@@ -30,6 +30,8 @@ readonly class FlexFormPendingSecret
         public string $identifier,
         public string $originalChecksum,
         public bool $isNew,
+        /** For a new secret: the identifier this position stored before, '' for none. */
+        public string $replacedIdentifier = '',
     ) {}
 
     /**
@@ -42,6 +44,7 @@ readonly class FlexFormPendingSecret
         #[SensitiveParameter]
         string $value,
         string $identifier,
+        string $replacedIdentifier = '',
     ): self {
         return new self(
             flexField: $flexField,
@@ -51,6 +54,7 @@ readonly class FlexFormPendingSecret
             identifier: $identifier,
             originalChecksum: '',
             isNew: true,
+            replacedIdentifier: $replacedIdentifier,
         );
     }
 

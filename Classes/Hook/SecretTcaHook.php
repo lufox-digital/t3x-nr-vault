@@ -15,10 +15,15 @@ use Netresearch\NrVault\Configuration\SiteSecretNamespaceValidator;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
+use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
+use Netresearch\NrVault\Utility\RecordId;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Database\Connection;
@@ -173,13 +178,10 @@ final class SecretTcaHook
      *    SecretRepository::findByIdentifier() has no ORDER BY: the empty
      *    clone can win the lookup and make retrieve() fail for every
      *    consumer of a secret that is still perfectly intact.
-     *  - `move` is the only command that can take a secret off the root level
-     *    and into the page tree. A record on a page is deleted by
-     *    DataHandler::deleteSpecificPage(), which calls deleteRecord()
-     *    directly — that path never reaches this hook, so the per-secret ACL
-     *    and the audit entry are both skipped. `pid` carries no vault meaning
-     *    (the ACL scope is the separate `scope_pid` column), so the move buys
-     *    nothing and costs the record its protection.
+     *  - `move` would tie an existing secret to another page: it is deleted
+     *    with the page it lies on (see {@see PageSecretsHook}). `pid` carries no
+     *    other vault meaning (the ACL scope is the separate `scope_pid`
+     *    column), so the move buys nothing.
      *
      * @var array<string, string>
      */
@@ -188,8 +190,8 @@ final class SecretTcaHook
             . 'and its delete is documented as not reversible.',
         'copy' => 'A vault secret cannot be copied: the copy would carry no encrypted value and would '
             . 'claim the original identifier, shadowing it.',
-        'move' => 'A vault secret cannot be moved: it belongs on the root level, where no page '
-            . 'operation can delete it unaudited.',
+        'move' => 'A vault secret cannot be moved: the page it lies on grants nothing, and the secret '
+            . 'would be deleted together with the new page.',
     ];
 
     /**
@@ -275,6 +277,14 @@ final class SecretTcaHook
      */
     private WeakMap $submittedBeforeWrite;
 
+    /**
+     * The revision the row has after each save of a form, as long as only this
+     * hook advances it.
+     *
+     * @var WeakMap<DataHandler, array<int, int>>
+     */
+    private WeakMap $claimedRevisions;
+
     public function __construct(
         private readonly VaultServiceInterface $vaultService,
         private readonly AuditLogServiceInterface $auditService,
@@ -288,6 +298,7 @@ final class SecretTcaHook
          */
         private readonly ?ConnectionPool $connectionPool = null,
         private readonly ?SiteSecretNamespaceValidator $siteNamespaceValidator = null,
+        private readonly ?VaultFailureReporter $failureReporter = null,
     ) {
         $this->pendingSecrets       = new WeakMap();
         $this->handledCommands      = new WeakMap();
@@ -295,6 +306,7 @@ final class SecretTcaHook
         $this->originalMmRelations  = new WeakMap();
         $this->revertedCreations    = new WeakMap();
         $this->submittedBeforeWrite = new WeakMap();
+        $this->claimedRevisions     = new WeakMap();
     }
 
     /**
@@ -360,7 +372,7 @@ final class SecretTcaHook
         // stored under an identifier this rule rejects stay readable and
         // deletable: reads never pass through here, and an update cannot change
         // the identifier at all (the guard further down restores the original).
-        if (str_starts_with((string) $id, 'NEW') && !$this->isIdentifierAcceptable($fieldArray, $dataHandler)) {
+        if (RecordId::isNew($id) && !$this->isIdentifierAcceptable($fieldArray, $dataHandler)) {
             $fieldArray = null;
 
             return;
@@ -372,8 +384,7 @@ final class SecretTcaHook
         // secret_input never calls store() — secret_input is optional, so
         // that is a plain FormEngine save, not an edge case. Without this
         // gate such a create bypassed secret.create entirely: the row landed,
-        // owner_uid was forced to its unauthorized creator by
-        // enforcePrivilegedColumnPolicy(), and a SUCCESS `create` entry went
+        // owner_uid was set to its unauthorized creator, and a SUCCESS `create` entry went
         // into the tamper-evident chain for an operation nobody was allowed
         // to perform. The identifier stayed squatted, so the next legitimate
         // non-admin creator failed canWrite() against the row.
@@ -381,7 +392,7 @@ final class SecretTcaHook
         // Refusing here rather than compensating afterwards is the point: the
         // unauthorized row never exists, so there is nothing to squat, no MM
         // rows to purge and no audit entry to retract.
-        if (str_starts_with((string) $id, 'NEW') && !$this->isCreationGranted($fieldArray, $dataHandler)) {
+        if (RecordId::isNew($id) && !$this->isCreationGranted($fieldArray, $dataHandler)) {
             // Invalidating the by-ref array is how a preProcessFieldArray
             // hook aborts one record: immediately after each hook call
             // DataHandler re-checks the argument it just passed by reference,
@@ -419,8 +430,14 @@ final class SecretTcaHook
             return;
         }
 
+        if (!$this->claimRevision($fieldArray, $id, $dataHandler)) {
+            $fieldArray = null;
+
+            return;
+        }
+
         // For existing records, prevent identifier changes
-        if (!str_starts_with((string) $id, 'NEW') && isset($fieldArray['identifier'])) {
+        if (!RecordId::isNew($id) && isset($fieldArray['identifier'])) {
             // Get the original identifier
             $originalRecord     = $this->readRecord((int) $id, ['identifier']);
             $originalIdentifier = is_string($originalRecord['identifier'] ?? null) ? $originalRecord['identifier'] : '';
@@ -468,7 +485,7 @@ final class SecretTcaHook
         // (whose column value is only a count). Both snapshots are taken here
         // because DataHandler has overwritten neither yet — checkValue() and
         // updateDB() both run after this hook.
-        if (!str_starts_with((string) $id, 'NEW') && $fieldArray !== []) {
+        if (!RecordId::isNew($id) && $fieldArray !== []) {
             $columns = $this->submittedColumns($fieldArray);
             if ($columns !== []) {
                 $original = $this->readRecord((int) $id, $columns);
@@ -489,6 +506,8 @@ final class SecretTcaHook
     }
 
     /**
+     * A new record gets its owner here, see below.
+     *
      * A form edit of an existing row moves the revision before DataHandler
      * writes it, so a store that read the row before the edit and writes while
      * the edit is running is refused (#576). It runs here and not in
@@ -504,10 +523,17 @@ final class SecretTcaHook
         string $status,
         string $table,
         string|int $id,
-        array &$fieldArray, // NOSONAR: part of the fixed DataHandler hook signature, unused here
+        array &$fieldArray,
         DataHandler $dataHandler,
     ): void {
-        if ($status !== 'update' || $table !== self::TABLE || !is_numeric($id)) {
+        // Who is no administrator owns what he creates, whatever he submits or
+        // a TCAdefaults setting says. Core has filtered the exclude fields and
+        // filled in the defaults by now, so the value reaches the row.
+        if ($status === 'new' && $table === self::TABLE && !$this->accessControlService->isCurrentActorAdmin()) {
+            $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
+        }
+
+        if ($status !== 'update' || $table !== self::TABLE || RecordId::isNew($id)) {
             return;
         }
 
@@ -542,23 +568,25 @@ final class SecretTcaHook
             return;
         }
 
-        // Get actual UID for new records
-        $uidRaw     = $id;
         $originalId = (string) $id;
-        if ($status === 'new') {
-            $uidRaw = $dataHandler->substNEWwithIDs[$id] ?? $id;
-        }
-
-        $uid = is_numeric($uidRaw) ? (int) $uidRaw : 0;
+        $uid        = RecordId::writtenUid($status, $table, $id, $dataHandler);
 
         $submittedBeforeWrite = $this->submittedBeforeWrite[$dataHandler] ?? [];
         $advancedBefore       = isset($submittedBeforeWrite[$uid]);
         unset($submittedBeforeWrite[$uid]);
         $this->submittedBeforeWrite[$dataHandler] = $submittedBeforeWrite;
 
-        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)) {
-            $this->advanceRevisionOrLog($uid, $dataHandler);
+        $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
+        if ($status === 'update' && ($fieldArray !== [] || $advancedBefore)
+            && !$this->advanceRevisionOrLog($uid, $dataHandler, $claimed)
+            // A typed value is refused below, with a message of its own.
+            && !isset($this->pendingSecrets[$dataHandler][$originalId])
+        ) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(self::TABLE, $uid, 2, null, 1, 'The vault secret was changed by another write during this save, so a part of your change may not hold. Reload the form and check it, above all the groups.');
         }
+
+        $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
 
         // Get the secret identifier for operations
         $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
@@ -567,6 +595,14 @@ final class SecretTcaHook
         }
 
         $identifier = is_string($record['identifier'] ?? null) ? $record['identifier'] : '';
+        // Below, a failed creation removes this row again. So it has to be the
+        // one core has just written, not another one core names by mistake.
+        if ($status === 'new' && $identifier !== ($fieldArray['identifier'] ?? null)) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log(self::TABLE, 0, 1, null, 1, 'The new vault secret could not be found after it was saved. Its value was not stored. Nothing else was changed.');
+
+            return;
+        }
 
         // Both flags are needed to tell the three creation outcomes apart:
         // "no value was stored" alone cannot distinguish a deliberately
@@ -607,10 +643,20 @@ final class SecretTcaHook
                         $this->vaultService->store($identifier, $secretValue);
                         $secretStored = true;
                     } else {
-                        // Existing record - rotate the secret
-                        $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit');
+                        // Existing record - rotate the secret, for a form only
+                        // while the row has the revision this save left it at
+                        if ($claimed !== null && $this->vaultService instanceof VaultService) {
+                            $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit', $claimed);
+                        } else {
+                            $this->vaultService->rotate($identifier, $secretValue, 'FormEngine edit');
+                        }
+
                         $secretStored = true;
                     }
+                } catch (MutationNotificationException $e) {
+                    // The value is stored; only a listener of the event failed.
+                    $secretStored = true;
+                    $this->reportNotificationFailure($e, $uid, 'secret_input', $dataHandler);
                 } catch (Throwable $e) {
                     /** @phpstan-ignore method.internal */
                     $dataHandler->log(
@@ -619,7 +665,9 @@ final class SecretTcaHook
                         2,
                         null,
                         1,
-                        'Failed to store secret: ' . $e->getMessage(),
+                        $claimed !== null && $e instanceof ConcurrentModificationException
+                            ? 'The vault secret was changed by another write during this save. The new value was not stored; the other changes were saved. Reload the form and check them.'
+                            : 'Failed to store secret: ' . $e->getMessage(),
                     );
                 } finally {
                     // Scrub the local plaintext copy (success or failure).
@@ -740,7 +788,7 @@ final class SecretTcaHook
             return;
         }
 
-        $this->forgetHandled($command . ':' . (is_numeric($id) ? (int) $id : 0), $dataHandler);
+        $this->forgetHandled($command . ':' . RecordId::uidOf($id), $dataHandler);
 
         if (array_key_exists($command, self::REFUSED_COMMANDS)) {
             $this->refuseCommand($command, $id, $dataHandler);
@@ -752,7 +800,7 @@ final class SecretTcaHook
             return;
         }
 
-        $uid    = is_numeric($id) ? (int) $id : 0;
+        $uid    = RecordId::uidOf($id);
         $secret = $this->secretRepository->findByUidIncludingDisabled($uid);
         if (!$secret instanceof Secret) {
             return;
@@ -780,6 +828,8 @@ final class SecretTcaHook
                 1,
                 'Vault secret deletion requires being its owner or an administrator AND holding the secret.delete permission',
             );
+        } catch (MutationNotificationException $e) {
+            $this->reportNotificationFailure($e, $uid, 'identifier', $dataHandler);
         } catch (Throwable $e) {
             // Audit-write failure (the service reverted the delete) or any
             // other vault error: the record is preserved.
@@ -815,10 +865,17 @@ final class SecretTcaHook
             return;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
         $key = $command . ':' . $uid;
         if (isset($this->handledCommands[$dataHandler][$key]) || isset($this->handledCommands[$this][$key])) {
             $commandIsProcessed = true;
+        }
+    }
+
+    private function reportNotificationFailure(MutationNotificationException $error, int $uid, string $fieldName, ?DataHandler $dataHandler): void
+    {
+        if ($dataHandler instanceof DataHandler) {
+            $this->failureReporter?->reportNotificationFailure($error, $dataHandler, self::TABLE, $uid, $fieldName);
         }
     }
 
@@ -830,6 +887,7 @@ final class SecretTcaHook
             $this->originalMmRelations[$dataHandler],
             $this->revertedCreations[$dataHandler],
             $this->submittedBeforeWrite[$dataHandler],
+            $this->claimedRevisions[$dataHandler],
         );
     }
 
@@ -880,7 +938,7 @@ final class SecretTcaHook
      */
     private function refuseCommand(string $command, string|int $id, ?DataHandler $dataHandler): void
     {
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
 
         // Flagged before anything can fail, and for uid 0 as well: the
         // cancellation is what makes the refusal real, so it must not depend
@@ -949,7 +1007,7 @@ final class SecretTcaHook
      * Remove an empty placeholder only. A failed compensation can leave
      * a published external secret that still needs its row. An empty row
      * squats the identifier under an owner_uid that
-     * enforcePrivilegedColumnPolicy() has just forced to the refused
+     * processDatamap_postProcessFieldArray() has just set to the refused
      * creator, so every later legitimate non-admin create of that identifier
      * fails canWrite() against it. Its ACL relation rows are purged in
      * processDatamap_afterAllOperations(), which core calls after the
@@ -1201,16 +1259,69 @@ final class SecretTcaHook
     }
 
     /**
+     * A form submits the revision it was opened with. One UPDATE compares and
+     * advances it, before core writes anything: the group relations come first,
+     * inside checkValue(). When another write was faster, no row matches and
+     * the save is refused. A save without a revision is not compared.
+     *
+     * The revision stays higher when core refuses the save after this, and
+     * when the save changes nothing. Another form that is open then is refused
+     * too, and a write that read the row before has to read it again.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function claimRevision(array &$fieldArray, string|int $id, DataHandler $dataHandler): bool
+    {
+        $opened = $fieldArray[VaultSecretRevision::FIELD] ?? null;
+        unset($fieldArray[VaultSecretRevision::FIELD]);
+        if ($opened === null || RecordId::isNew($id)) {
+            return true;
+        }
+
+        $uid = RecordId::uidOf($id);
+
+        try {
+            $revision = is_scalar($opened) ? (int) $opened : -1;
+            if (is_scalar($opened) && (string) $revision === (string) $opened && $this->advanceRevision($uid, $revision) === 1) {
+                $this->claimedRevisions[$dataHandler] ??= [];
+                $this->claimedRevisions[$dataHandler][$uid] = $revision + 1;
+
+                return true;
+            }
+
+            $message = 'The vault secret was changed since the form was opened. Nothing was saved. Reload the form and enter your change again.';
+        } catch (Throwable) {
+            $message = 'The vault could not check whether the secret was changed since the form was opened. Nothing was saved.';
+        }
+
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(self::TABLE, $uid, 2, null, 1, $message);
+
+        return false;
+    }
+
+    /**
      * The advance of a form edit must not stop the save before its audit
      * entry: the edit goes on without the advance, as without the revision
      * check. A store that read the row before the edit is then not refused.
+     *
+     * @param int|null $expected the revision the row has when no other write came in between
+     *
+     * @return bool false when another write did; true also when the advance failed, which has a message of its own
      */
-    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler): bool
+    private function advanceRevisionOrLog(int $uid, DataHandler $dataHandler, ?int $expected = null): bool
     {
         try {
-            $this->advanceRevision($uid);
+            $isExpected = $expected === null || $this->advanceRevision($uid, $expected) === 1;
+            if ($expected === null || !$isExpected) {
+                $this->advanceRevision($uid);
+            }
 
-            return true;
+            if (isset($this->claimedRevisions[$dataHandler][$uid])) {
+                ++$this->claimedRevisions[$dataHandler][$uid];
+            }
+
+            return $isExpected;
         } catch (Throwable) {
             /** @phpstan-ignore method.internal */
             $dataHandler->log(
@@ -1222,7 +1333,7 @@ final class SecretTcaHook
                 'The revision of the vault secret could not be advanced; the edit goes on without it.',
             );
 
-            return false;
+            return true;
         }
     }
 
@@ -1247,17 +1358,21 @@ final class SecretTcaHook
      * before this edit is then refused instead of overwriting the edit (#576).
      * Done before the value of the same save is rotated, so that rotation reads
      * the row as the edit left it.
+     *
+     * @param int|null $expected advance only a row that has this revision
+     *
+     * @return int the number of rows advanced
      */
-    private function advanceRevision(int $uid): void
+    private function advanceRevision(int $uid, ?int $expected = null): int
     {
         if ($uid <= 0 || !$this->connectionPool instanceof ConnectionPool) {
-            return;
+            return 0;
         }
 
-        $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
-            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?',
-            [$uid],
-            [Connection::PARAM_INT],
+        return (int) $this->connectionPool->getConnectionForTable(self::TABLE)->executeStatement(
+            'UPDATE ' . self::TABLE . ' SET revision = revision + 1 WHERE uid = ?' . ($expected === null ? '' : ' AND revision = ?'),
+            $expected === null ? [$uid] : [$uid, $expected],
+            $expected === null ? [Connection::PARAM_INT] : [Connection::PARAM_INT, Connection::PARAM_INT],
         );
     }
 
@@ -1456,11 +1571,11 @@ final class SecretTcaHook
      */
     private function isUpdateAuthorized(string|int $id, DataHandler $dataHandler): bool
     {
-        if (str_starts_with((string) $id, 'NEW')) {
+        if (RecordId::isNew($id)) {
             return true;
         }
 
-        $uid    = is_numeric($id) ? (int) $id : 0;
+        $uid    = RecordId::uidOf($id);
         $secret = $this->secretRepository->findByUidIncludingDisabled($uid);
         if (!$secret instanceof Secret) {
             $this->refuseUnresolvableTarget($uid, 'Update', $dataHandler);
@@ -1765,10 +1880,10 @@ final class SecretTcaHook
      *
      * Policy (default-DENY for the ambiguous delegation case):
      *  - Admin / system maintainer: unrestricted (no coercion).
-     *  - NEW record by a non-admin: owner_uid is forced to the current backend
-     *    user (the submitted value is not trusted); the other privileged
-     *    columns are left as submitted (a creator legitimately scopes the
-     *    secret they own).
+     *  - NEW record by a non-admin: owner_uid is set to the current backend user
+     *    here and in processDatamap_postProcessFieldArray() (the submitted value
+     *    is not trusted); the other privileged columns are left as submitted (a
+     *    creator legitimately scopes the secret they own).
      *  - EXISTING record edited by the owner holding secret.manage_policy:
      *    unrestricted.
      *  - Anyone else: every privileged column is dropped and, when it
@@ -1800,20 +1915,21 @@ final class SecretTcaHook
             return true;
         }
 
-        $isNew = str_starts_with((string) $id, 'NEW');
+        $isNew = RecordId::isNew($id);
 
         if ($isNew) {
-            // A non-admin creator owns what they create: force owner_uid to the
-            // current backend user. Set it unconditionally — owner_uid is an
-            // excludefield, so a creator lacking that grant submits no value at
-            // all, and a conditional set would leave the column 0 (ownerless),
-            // locking the creator out of managing their own new secret.
+            // Who is no administrator owns what he creates. The submitted
+            // value must not reach core: it writes a relation that names a
+            // record of the same run ("NEW…") after the last hook that could
+            // correct it. processDatamap_postProcessFieldArray() sets the
+            // owner again, because core still drops the exclude fields the
+            // user has no grant for.
             $fieldArray['owner_uid'] = $this->accessControlService->getCurrentActorUid();
 
             return true;
         }
 
-        $uid = is_numeric($id) ? (int) $id : 0;
+        $uid = RecordId::uidOf($id);
         // `identifier` is read alongside the privileged columns — the denial
         // audit entry needs it — but it is NOT one of them: its immutability
         // is enforced separately, further down the calling method.

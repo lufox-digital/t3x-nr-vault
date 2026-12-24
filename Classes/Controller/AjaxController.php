@@ -14,6 +14,7 @@ use JsonException;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\ValidationException;
@@ -154,7 +155,11 @@ final readonly class AjaxController
 
         try {
             // Rotate the secret (will throw SecretNotFoundException if it doesn't exist)
-            $this->vaultService->rotate($identifier, $newSecret);
+            try {
+                $this->vaultService->rotate($identifier, $newSecret);
+            } catch (MutationNotificationException) {
+                // Rotated; the vault service logged the listener's exception.
+            }
 
             // Get updated metadata
             $updatedMetadata = $this->vaultService->getMetadata($identifier);

@@ -9,8 +9,12 @@ declare(strict_types=1);
 
 use Netresearch\NrVault\Form\Element\VaultSecretElement;
 use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
+use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
+use Netresearch\NrVault\Hook\NewRecordUidHook;
+use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\VaultPermission;
 
@@ -53,7 +57,18 @@ defined('TYPO3') || exit;
         'class'    => VaultSecretInputElement::class,
     ];
 
+    // The revision a form of tx_nrvault_secret was opened with
+    $GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['nodeRegistry'][1735400002] = [
+        'nodeName' => 'vaultSecretRevision',
+        'priority' => 40,
+        'class'    => VaultSecretRevision::class,
+    ];
+
     // DataHandler hooks for TCA vaultSecret field operations
+    // First: the hooks below store and clean up for the uid of a new record
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = NewRecordUidHook::class;
+
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
         = DataHandlerHook::class;
 
@@ -67,10 +82,21 @@ defined('TYPO3') || exit;
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = FlexFormVaultHook::class;
 
+    // A new language parent needs the right to edit it where it shares vault fields
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = LanguageParentHook::class;
+
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
+        = LanguageParentHook::class;
+
     // Hook for tx_nrvault_secret TCA operations (identifier immutability, audit logging)
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
         = SecretTcaHook::class;
 
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = SecretTcaHook::class;
+
+    // Secrets that lie on a page are deleted with it through the vault
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
+        = PageSecretsHook::class;
 })();

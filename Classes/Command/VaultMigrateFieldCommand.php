@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Command;
 use Doctrine\DBAL\Exception as DbalException;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
@@ -199,7 +200,7 @@ final class VaultMigrateFieldCommand extends Command
         $progressBar = $io->createProgressBar($totalRecords);
         $progressBar->start();
 
-        ['migrated' => $migrated, 'failed' => $failed, 'errors' => $errors, 'unwritten' => $unwritten] = $this->migrateRecords(
+        ['migrated' => $migrated, 'failed' => $failed, 'errors' => $errors, 'unwritten' => $unwritten, 'unnotified' => $unnotified] = $this->migrateRecords(
             $records,
             $batchSize,
             $table,
@@ -224,6 +225,9 @@ final class VaultMigrateFieldCommand extends Command
 
         $this->reportErrors($io, $errors);
         $this->reportUnwritten($io, $unwritten);
+        if ($unnotified > 0) {
+            $io->warning(sprintf('The secrets are stored. For %d of them a listener failed after the secret was stored; the log names the exception.', $unnotified));
+        }
 
         if ($failed > 0 || $notWritten > 0) {
             $io->warning(sprintf('Migration completed with %d errors', $failed + $notWritten));
@@ -251,7 +255,7 @@ final class VaultMigrateFieldCommand extends Command
      * @param array<int, array<string, mixed>> $records
      * @param int<1, max>                      $batchSize
      *
-     * @return array{migrated: int, failed: int, errors: list<string>, unwritten: list<string>}
+     * @return array{migrated: int, failed: int, errors: list<string>, unwritten: list<string>, unnotified: int}
      */
     private function migrateRecords(
         #[SensitiveParameter]
@@ -263,18 +267,23 @@ final class VaultMigrateFieldCommand extends Command
         bool $force,
         ProgressBar $progressBar,
     ): array {
-        $migrated  = 0;
-        $failed    = 0;
-        $errors    = [];
-        $unwritten = [];
+        $migrated   = 0;
+        $failed     = 0;
+        $errors     = [];
+        $unwritten  = [];
+        $unnotified = 0;
 
         foreach (array_chunk($records, $batchSize) as $batch) {
             foreach ($batch as $record) {
-                ['stored' => $stored, 'error' => $error] = $this->migrateRecord($record, $table, $field, $uidField, $force);
+                ['stored' => $stored, 'error' => $error, 'notified' => $notified] = $this->migrateRecord($record, $table, $field, $uidField, $force);
                 if ($stored) {
                     ++$migrated;
                 } else {
                     ++$failed;
+                }
+
+                if (!$notified) {
+                    ++$unnotified;
                 }
 
                 if ($error !== null && $stored) {
@@ -287,17 +296,19 @@ final class VaultMigrateFieldCommand extends Command
             }
         }
 
-        return ['migrated' => $migrated, 'failed' => $failed, 'errors' => $errors, 'unwritten' => $unwritten];
+        return ['migrated' => $migrated, 'failed' => $failed, 'errors' => $errors, 'unwritten' => $unwritten, 'unnotified' => $unnotified];
     }
 
     /**
      * Migrate one record. `stored` says whether the vault holds the value
      * now; `error` is the line to report, also for a stored value whose
-     * identifier could not be written into the field.
+     * identifier could not be written into the field. `notified` is false
+     * where a listener threw after the value was stored: the field still gets
+     * the identifier, or it would keep the plaintext beside its secret.
      *
      * @param array<string, mixed> $record
      *
-     * @return array{stored: bool, error: ?string}
+     * @return array{stored: bool, error: ?string, notified: bool}
      */
     private function migrateRecord(
         #[SensitiveParameter]
@@ -317,13 +328,14 @@ final class VaultMigrateFieldCommand extends Command
         $valueStr = (string) $value;
 
         $identifier = IdentifierValidator::generateUuid();
+        $notified   = true;
 
         try {
             // --force re-migrates values that only look like identifiers.
             // One that names a secret is a working reference: storing it
             // would replace the reference with a secret holding it.
             if ($force && IdentifierValidator::looksLikeVaultIdentifier($valueStr) && $this->namesExistingSecret($valueStr)) {
-                return ['stored' => false, 'error' => sprintf('UID %s: the field holds the identifier of existing secret %s, left unchanged', $uid, $valueStr)];
+                return ['stored' => false, 'error' => sprintf('UID %s: the field holds the identifier of existing secret %s, left unchanged', $uid, $valueStr), 'notified' => true];
             }
 
             // The record link names the `uid` column, which orphan cleanup
@@ -335,15 +347,17 @@ final class VaultMigrateFieldCommand extends Command
                 : ['migrated_at' => time()];
 
             $this->vaultService->create($identifier, $valueStr, ['metadata' => $metadata]);
+        } catch (MutationNotificationException) {
+            $notified = false;
         } catch (VaultException|DbalException $e) {
-            return ['stored' => false, 'error' => sprintf('UID %s: %s', $uid, $e->getMessage())];
+            return ['stored' => false, 'error' => sprintf('UID %s: %s', $uid, $e->getMessage()), 'notified' => true];
         } finally {
             if (is_string($value)) {
                 sodium_memzero($value);
             }
         }
 
-        return ['stored' => true, 'error' => $this->writeIdentifierAfterStore($table, $field, $uidField, $uid, $valueStr, $identifier)];
+        return ['stored' => true, 'error' => $this->writeIdentifierAfterStore($table, $field, $uidField, $uid, $valueStr, $identifier), 'notified' => $notified];
     }
 
     /**

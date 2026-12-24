@@ -25,18 +25,21 @@ readonly class PendingSecret
         public string $identifier,
         public string $originalChecksum,
         public bool $isNew,
+        /** For a new secret: the identifier the field named before, '' for none. */
+        public string $replacedIdentifier = '',
     ) {}
 
     /**
      * Create a new pending secret (not yet stored).
      */
-    public static function createNew(#[SensitiveParameter] string $value, string $identifier): self
+    public static function createNew(#[SensitiveParameter] string $value, string $identifier, string $replacedIdentifier = ''): self
     {
         return new self(
             value: $value,
             identifier: $identifier,
             originalChecksum: '',
             isNew: true,
+            replacedIdentifier: $replacedIdentifier,
         );
     }
 

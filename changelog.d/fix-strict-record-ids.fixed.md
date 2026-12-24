@@ -1,0 +1,1 @@
+- On PostgreSQL, a new secret whose submitted data contains a `uid` keeps its value and gets its audit entry. TYPO3 reports that uid for the new record, although it does not use it unless an administrator forces it, as an import does (#704).

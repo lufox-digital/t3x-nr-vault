@@ -173,7 +173,7 @@ final class RecordDeleteCleanup
                 return;
             }
 
-            $this->vaultService->delete($identifier, 'Record deleted');
+            $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Record deleted'), $dataHandler, $table, $uid, $fieldName);
         } catch (SecretNotFoundException) {
             return;
         } catch (Throwable $e) {

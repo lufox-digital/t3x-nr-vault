@@ -12,10 +12,12 @@ namespace Netresearch\NrVault\Tests\Functional\Hook;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 
 /**
@@ -44,6 +46,8 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
     ];
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_publisher.csv';
+
+    protected bool $verifiesAuditChain = true;
 
     protected ?int $backendUserUid = 1;
 
@@ -245,6 +249,36 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         self::assertNull($drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE), 'The row of the version goes');
     }
 
+    /**
+     * Two requests clear the same field. The delete of one succeeds, the other
+     * one fails on the changed secret and undoes its clear: the record must not
+     * name the deleted draft.
+     */
+    #[Test]
+    #[DataProvider('draftsAtTheUndoOfAClear')]
+    public function aClearIsUndoneOnlyWhileItsDraftExists(bool $deletedByAnother): void
+    {
+        $drafts                       = $this->get(WorkspaceSecretDrafts::class);
+        [$liveUid, $liveId, $draftId] = $this->stagedChange();
+        $undo                         = $drafts->recordClear(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE, self::VERSION, $liveId, 1);
+        if ($deletedByAnother) {
+            $this->get(VaultServiceInterface::class)->delete($draftId);
+        }
+
+        $undo();
+
+        self::assertSame($deletedByAnother ? '' : $draftId, $drafts->recorded(self::TABLE, $liveUid, self::FIELD, self::WORKSPACE));
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function draftsAtTheUndoOfAClear(): iterable
+    {
+        yield 'the draft is still there' => [false];
+        yield 'another request deleted it' => [true];
+    }
+
     #[Test]
     public function aDraftTakesOwnerGroupsAndFrontendFlagOfTheLiveSecret(): void
     {
@@ -267,6 +301,61 @@ final class WorkspaceSecretDraftsTest extends AbstractVaultFunctionalTestCase
         self::assertTrue($draft->isFrontendAccessible(), 'and its frontend flag');
         self::assertSame([3], $draft->getAllowedGroups());
         self::assertSame(1, $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log')->count('*', 'tx_nrvault_audit_log', ['secret_identifier' => $draftId, 'action' => 'metadata_update']), 'The change of access is audited');
+    }
+
+    /**
+     * #681: the access of a secret never changes without its audit entry.
+     */
+    #[Test]
+    public function anAccessCopyThatCannotBeAuditedChangesNothing(): void
+    {
+        $draftId    = $this->draftOfAnotherOwner();
+        $before     = $this->get(SecretRepositoryInterface::class)->findByIdentifier($draftId);
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_audit_log');
+        $connection->executeStatement('ALTER TABLE tx_nrvault_audit_log RENAME TO audit_away');
+        $failure = null;
+
+        try {
+            $this->get(WorkspaceSecretDrafts::class)->copyAccess('live_secret', $draftId);
+        } catch (AuditWriteException $e) {
+            $failure = $e;
+        } finally {
+            $connection->executeStatement('ALTER TABLE audit_away RENAME TO tx_nrvault_audit_log');
+        }
+
+        self::assertInstanceOf(AuditWriteException::class, $failure);
+        self::assertSame([1, [], [], false], $this->accessOf($draftId));
+        self::assertSame($before?->getRevision(), $this->get(SecretRepositoryInterface::class)->findByIdentifier($draftId)?->getRevision(), 'The write itself is rolled back');
+        self::assertFalse($connection->isTransactionActive());
+    }
+
+    /**
+     * A draft with the default access and a live secret 'live_secret' with
+     * another owner, one group per tier and the frontend flag.
+     */
+    private function draftOfAnotherOwner(): string
+    {
+        $vault      = $this->get(VaultServiceInterface::class);
+        $repository = $this->get(SecretRepositoryInterface::class);
+        $draftId    = $this->generateUuidV7();
+        $vault->store('live_secret', 'live-value');
+        $vault->store($draftId, 'draft-value');
+        $live = $repository->findByIdentifier('live_secret');
+        self::assertInstanceOf(Secret::class, $live);
+        $repository->save($live->withAccess(5, [3], [4], true));
+
+        return $draftId;
+    }
+
+    /**
+     * @return array{int, int[], int[], bool} owner, read groups, write groups, frontend flag
+     */
+    private function accessOf(string $identifier): array
+    {
+        $secret = $this->get(SecretRepositoryInterface::class)->findByIdentifier($identifier);
+        self::assertInstanceOf(Secret::class, $secret);
+
+        return [$secret->getOwnerUid(), $secret->getAllowedGroups(), $secret->getWriteGroups(), $secret->isFrontendAccessible()];
     }
 
     /**

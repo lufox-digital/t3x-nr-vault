@@ -26,8 +26,10 @@ Secret disposal
     is true of ``vault:cleanup-orphans``, which routes through the same
     :php:`VaultService::delete()`.
 
-    There is no hard-delete path in the extension. Do not read "deleted" as
-    "gone".
+    The table holds one deleted row per identifier: deleting a secret whose
+    identifier an earlier deleted secret used removes the row of the earlier
+    one. There is no other hard delete of a stored secret in the extension. Do
+    not read "deleted" as "gone".
 
 That is the right default for a live system: it keeps the operation auditable,
 and the row is unreadable to anyone without the master key anyway. It does

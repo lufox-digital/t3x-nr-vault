@@ -13,7 +13,7 @@ declare(strict_types=1);
  * Provides FormEngine support for vault secrets with native TYPO3
  * group fields for owner, groups, and page selection.
  */
-return [
+$tca = [
     'ctrl' => [
         'title'          => 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_tca.xlf:tx_nrvault_secret',
         'label'          => 'identifier',
@@ -321,3 +321,13 @@ return [
         ],
     ],
 ];
+
+// The form submits the revision it was opened with, also when it shows a
+// single field.
+foreach ($tca['columns'] as $field => $column) {
+    if (!($column['config']['readOnly'] ?? false)) {
+        $tca['columns'][$field]['config']['fieldWizard']['nrVaultRevision'] = ['renderType' => 'vaultSecretRevision'];
+    }
+}
+
+return $tca;

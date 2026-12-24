@@ -13,6 +13,7 @@ use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
@@ -63,6 +64,8 @@ final class SecretTcaHookCreateAclTest extends AbstractVaultFunctionalTestCase
     private const EDITOR_WITH_CREATE = 4;
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_create_permission.csv';
+
+    protected bool $verifiesAuditChain = true;
 
     /** Each test logs in the user it needs. */
     protected ?int $backendUserUid = null;
@@ -227,6 +230,124 @@ final class SecretTcaHookCreateAclTest extends AbstractVaultFunctionalTestCase
             0,
             $this->countAuditEntries($identifier, AuditAction::AccessDenied->value, false),
         );
+    }
+
+    /**
+     * The owner does not depend on the right to the field "owner", and nobody
+     * but an administrator chooses another one.
+     */
+    #[Test]
+    #[DataProvider('ownersOfANewSecret')]
+    public function theCreatorOwnsTheNewSecret(bool $mayEditTheOwner, ?string $submittedOwner, string $userTsConfig, string $value): void
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('be_groups');
+        if (!$mayEditTheOwner) {
+            $connection->update('be_groups', ['non_exclude_fields' => ''], ['uid' => 31]);
+        }
+
+        $connection->update('be_users', ['TSconfig' => $userTsConfig], ['uid' => self::EDITOR_WITH_CREATE]);
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+        $identifier = 'owned_' . bin2hex(random_bytes(4));
+
+        $dataHandler = $this->processCreate(
+            ['pid' => self::STORAGE_PID, 'identifier' => $identifier, 'secret_input' => $value]
+            + ($submittedOwner === null ? [] : ['owner_uid' => $submittedOwner]),
+        );
+
+        $record = $this->findRecord($identifier);
+        self::assertIsArray($record, $this->errorLogText($dataHandler));
+        self::assertSame('', $this->errorLogText($dataHandler));
+        self::assertSame(self::EDITOR_WITH_CREATE, (int) $record['owner_uid']);
+        self::assertSame($value !== '', $record['encrypted_value'] !== null && $record['encrypted_value'] !== '');
+    }
+
+    /**
+     * @return iterable<string, array{bool, string|null, string, string}>
+     */
+    public static function ownersOfANewSecret(): iterable
+    {
+        $default = 'TCAdefaults.tx_nrvault_secret.owner_uid = 1';
+
+        yield 'without the field' => [false, null, '', 'a value'];
+        yield 'without the field and without a value' => [false, null, '', ''];
+        yield 'without the field, another owner submitted' => [false, 'be_users_1', '', 'a value'];
+        yield 'without the field, another owner as default' => [false, null, $default, 'a value'];
+        yield 'with the field' => [true, null, '', 'a value'];
+        yield 'with the field, another owner submitted' => [true, 'be_users_1', '', 'a value'];
+        yield 'with the field, no owner submitted' => [true, '0', '', 'a value'];
+        yield 'with the field, another owner as default' => [true, null, $default, 'a value'];
+    }
+
+    /**
+     * Core writes a relation that names a record of the same run after the
+     * record itself, behind every hook that could correct the owner.
+     *
+     * @param string|list<string> $submittedOwner
+     */
+    #[Test]
+    #[DataProvider('ownersWithAPlaceholder')]
+    public function anOwnerWithAPlaceholderIsNotWrittenLater(string|array $submittedOwner): void
+    {
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+
+        foreach (['' => 'without_a_value', 'a value' => 'with_a_value'] as $value => $identifier) {
+            $dataHandler = $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => $identifier, 'secret_input' => $value, 'owner_uid' => $submittedOwner]);
+
+            $record = $this->findRecord($identifier);
+            self::assertIsArray($record, $this->errorLogText($dataHandler));
+            self::assertSame(self::EDITOR_WITH_CREATE, (int) $record['owner_uid']);
+        }
+    }
+
+    /**
+     * An existing secret of somebody else: the owner is dropped before core
+     * sees it, in every form.
+     *
+     * @param string|list<string> $submittedOwner
+     */
+    #[Test]
+    #[DataProvider('ownersWithAPlaceholder')]
+    public function anExistingOwnerWithAPlaceholderIsNotWrittenLater(string|array $submittedOwner): void
+    {
+        $this->setUpBackendUser(1);
+        $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => 'of_the_admin', 'secret_input' => 'a value', 'owner_uid' => '1', 'write_groups' => '31', 'scope_pid' => '1']);
+        $uid = $this->findRecord('of_the_admin')['uid'] ?? 0;
+        self::assertIsNumeric($uid);
+        $this->setUpBackendUser(self::EDITOR_WITH_CREATE);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::SECRET_TABLE => [(int) $uid => ['description' => 'Changed', 'owner_uid' => $submittedOwner, 'allowed_groups' => ['30', 'NEWx'], 'write_groups' => ['30', 'NEWx'], 'scope_pid' => ['0', 'NEWx']]]], []);
+        $dataHandler->process_datamap();
+
+        $row = $this->getConnectionPool()->getConnectionForTable(self::SECRET_TABLE)->select(['description', 'owner_uid', 'scope_pid'], self::SECRET_TABLE, ['uid' => (int) $uid])->fetchAssociative();
+        self::assertSame(['description' => 'Changed', 'owner_uid' => 1, 'scope_pid' => 1], $row, $this->errorLogText($dataHandler));
+        self::assertSame(0, $this->countRows(self::READ_MM_TABLE));
+        self::assertSame(1, $this->countRows(self::WRITE_MM_TABLE));
+    }
+
+    /**
+     * @return iterable<string, array{string|list<string>}>
+     */
+    public static function ownersWithAPlaceholder(): iterable
+    {
+        yield 'a list' => [['1', 'NEWx']];
+        yield 'a list with the name of the table' => [['be_users_1', 'NEWx']];
+        yield 'a string' => ['1,NEWx'];
+        yield 'a list that names this record' => [['1', 'NEW1']];
+        yield 'a string that names this record' => ['be_users_1,NEW1'];
+    }
+
+    /**
+     * An administrator may create a secret for somebody else.
+     */
+    #[Test]
+    public function anAdministratorChoosesTheOwner(): void
+    {
+        $this->setUpBackendUser(1);
+
+        $this->processCreate(['pid' => self::STORAGE_PID, 'identifier' => 'for_somebody', 'secret_input' => 'a value', 'owner_uid' => (string) self::EDITOR_WITH_CREATE]);
+
+        self::assertSame(self::EDITOR_WITH_CREATE, (int) ($this->findRecord('for_somebody')['owner_uid'] ?? 0));
     }
 
     /**

@@ -57,7 +57,8 @@ The finite TLA+ model and database/process tests check this defined boundary.
 They do not prove all PHP executions or the whole extension correct. External
 logs and success events are published after commit; loss of that process can
 prevent publication, and an event listener can throw after the database change
-has already committed. An exception after commit is not evidence of rollback.
+has already committed. The service then throws
+:php:`MutationNotificationException`, which is not evidence of rollback.
 
 .. _security-known-limitations-process:
 

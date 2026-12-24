@@ -9,11 +9,16 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Closure;
 use Netresearch\NrVault\Audit\AuditAction;
+use Netresearch\NrVault\Audit\AuditLogService;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Audit\VaultMutationTransaction;
 use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
+use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
@@ -56,6 +61,7 @@ final readonly class WorkspaceSecretDrafts
         private SecretRepositoryInterface $secretRepository,
         private AccessControlServiceInterface $accessControlService,
         private AuditLogServiceInterface $auditLogService,
+        private VaultMutationTransaction $mutationTransaction,
     ) {}
 
     /**
@@ -120,6 +126,37 @@ final readonly class WorkspaceSecretDrafts
         }
 
         $connection->insert(self::TABLE, $key + ['draft_identifier' => $identifier, 'version_uid' => $versionUid, 'live_identifier' => $liveIdentifier, 'live_version' => $liveVersion, 'crdate' => time(), 'tstamp' => time()]);
+    }
+
+    /**
+     * Record that the workspace cleared the field, before the draft it held is
+     * deleted. Returns what puts the earlier record back when that delete
+     * fails: it changes the row only while it still holds a clear of this
+     * version, and names the earlier draft only while that exists. Another
+     * request that clears the field too may have deleted it.
+     *
+     * @return Closure(): void
+     */
+    public function recordClear(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, int $liveVersion): Closure
+    {
+        $earlier = $this->rowOf($table, $liveUid, $fieldName, $workspace);
+        $this->record($table, $liveUid, $fieldName, $workspace, '', $versionUid, $liveIdentifier, $liveVersion);
+
+        return function () use ($earlier, $table, $liveUid, $fieldName, $workspace, $versionUid): void {
+            $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
+            $clear      = ['tablename' => $table, 'record_uid' => $liveUid, 'fieldname' => $fieldName, 'workspace' => $workspace, 'draft_identifier' => '', 'version_uid' => $versionUid];
+            if ($earlier === null) {
+                $connection->delete(self::TABLE, $clear);
+
+                return;
+            }
+
+            if ($earlier['identifier'] !== '' && !$this->secretRepository->findByIdentifierIncludingDisabled($earlier['identifier']) instanceof Secret) {
+                return;
+            }
+
+            $connection->update(self::TABLE, ['draft_identifier' => $earlier['identifier'], 'version_uid' => $earlier['version'], 'live_identifier' => $earlier['live'], 'live_version' => $earlier['liveVersion'], 'tstamp' => time()], $clear);
+        };
     }
 
     /**
@@ -205,19 +242,47 @@ final readonly class WorkspaceSecretDrafts
      * read and write groups and the frontend flag. A second editor of the
      * workspace who may change the live secret may then change or clear the
      * draft, and a frontend-accessible secret resolves in the workspace
-     * preview. A failure throws and leaves the draft as it was stored.
+     * preview. The access and its audit entry are saved together: a failure
+     * throws and leaves the draft as it was.
      */
     public function copyAccess(string $liveIdentifier, string $draftIdentifier): void
     {
         try {
             $this->saveAccess($liveIdentifier, $draftIdentifier);
         } catch (Throwable $e) {
-            $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, false, 'The access of the live secret could not be copied to the workspace draft', 'Workspace draft');
+            try {
+                $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, false, 'The access of the live secret could not be copied to the workspace draft', 'Workspace draft');
+            } catch (AuditWriteException) {
+                // The copy failed and changed nothing; its cause is what counts.
+            }
 
             throw $e;
         }
+    }
 
-        $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, true, null, 'Workspace draft takes the access of the live secret');
+    /**
+     * Run $rotate, which rotates the draft under the draft's own access, and
+     * give the draft the access of the live secret in the same transaction:
+     * its earlier value is never readable with that access, and a failure of
+     * either part leaves both as they were. $accessCopied stays false where
+     * there is no shared transaction (a custom adapter or audit service); the
+     * caller copies the access afterwards.
+     *
+     * @template T
+     *
+     * @param callable(): T $rotate
+     *
+     * @return T
+     */
+    public function rotateTakingAccess(string $liveIdentifier, string $draftIdentifier, callable $rotate, bool &$accessCopied): mixed
+    {
+        return $this->mutationTransaction->withLastStep(
+            function () use ($liveIdentifier, $draftIdentifier, &$accessCopied): void {
+                $this->saveAccess($liveIdentifier, $draftIdentifier);
+                $accessCopied = true;
+            },
+            $rotate,
+        );
     }
 
     /**
@@ -322,6 +387,10 @@ final readonly class WorkspaceSecretDrafts
             && (int) $link['uid'] === $liveUid;
     }
 
+    /**
+     * Save the draft with the access of the live secret, together with the
+     * audit entry.
+     */
     private function saveAccess(string $liveIdentifier, string $draftIdentifier): void
     {
         $live  = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
@@ -330,7 +399,52 @@ final readonly class WorkspaceSecretDrafts
             throw SecretNotFoundException::forIdentifier($live instanceof Secret ? $draftIdentifier : $liveIdentifier);
         }
 
-        $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+        $saved = $draft;
+        $save  = function () use (&$saved, $draft, $live, $draftIdentifier): void {
+            $saved = $this->secretRepository->save($draft->withAccess($live->getOwnerUid(), $live->getAllowedGroups(), $live->getWriteGroups(), $live->isFrontendAccessible()));
+            $this->auditLogService->log($draftIdentifier, AuditAction::MetadataUpdate->value, true, null, 'Workspace draft takes the access of the live secret');
+        };
+
+        if ($this->mutationTransaction->isActive()) {
+            $save();
+
+            return;
+        }
+
+        if ($this->sharesOneTransaction()) {
+            $this->mutationTransaction->run($save);
+
+            return;
+        }
+
+        try {
+            $save();
+        } catch (AuditWriteException $e) {
+            // Without a shared transaction the saved access is taken back.
+            $this->secretRepository->save($saved->withAccess($draft->getOwnerUid(), $draft->getAllowedGroups(), $draft->getWriteGroups(), $draft->isFrontendAccessible()));
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Do the secret, its group tiers and the audit log share one connection and
+     * the coordinator of {@see VaultMutationTransaction}? Not with a
+     * replaced repository or audit service, or with split tables.
+     */
+    private function sharesOneTransaction(): bool
+    {
+        if (!$this->secretRepository instanceof SecretRepository || !$this->auditLogService instanceof AuditLogService || !$this->auditLogService->usesMutationTransaction($this->mutationTransaction)) {
+            return false;
+        }
+
+        try {
+            $connection = $this->mutationTransaction->sharedConnection();
+        } catch (AuditWriteException) {
+            return false;
+        }
+
+        return $this->secretRepository->sharesConnection($connection) && $this->auditLogService->sharesConnection($connection);
     }
 
     /**

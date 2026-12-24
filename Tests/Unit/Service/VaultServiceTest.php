@@ -25,6 +25,7 @@ use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\EncryptionException;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
@@ -40,6 +41,9 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Log\LoggerInterface;
+use RuntimeException;
 
 #[CoversClass(VaultService::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -120,6 +124,33 @@ final class VaultServiceTest extends TestCase
             $this->configuration,
             $this->httpClientFactory,
         );
+    }
+
+    /**
+     * The secret is deleted. A logger that fails too must not turn that into an
+     * exception that callers read as a failed change.
+     */
+    #[Test]
+    public function aFailedListenerIsReportedAsSuchWhenItCannotBeLogged(): void
+    {
+        $cause      = new RuntimeException('listener failed', 1798052522);
+        $dispatcher = self::createStub(EventDispatcherInterface::class);
+        $dispatcher->method('dispatch')->willThrowException($cause);
+        $logger = self::createStub(LoggerInterface::class);
+        $logger->method('error')->willThrowException(new RuntimeException('disk full', 1798052523));
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('gone_secret'));
+        $this->accessControlService->method('canDelete')->willReturn(true);
+        $subject = new VaultService($this->adapter, $this->encryptionService, $this->accessControlService, $this->auditLogService, $this->configuration, $this->httpClientFactory, $dispatcher, $logger);
+        $failure = null;
+
+        try {
+            $subject->delete('gone_secret');
+        } catch (RuntimeException $e) {
+            $failure = $e;
+        }
+
+        self::assertInstanceOf(MutationNotificationException::class, $failure);
+        self::assertSame($cause, $failure->getPrevious());
     }
 
     #[Test]

@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Hook;
 
 use Closure;
 use Exception;
+use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Hook\Dto\PendingSecret;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -44,13 +45,16 @@ final readonly class PendingSecretPersister
      * On success returns null. On failure runs $onFailure (if given), emits an
      * error flash message built by $failureMessage from the caught throwable,
      * and returns that throwable so the caller can perform hook-specific logging.
+     * A listener that throws after the change was saved is no failure of the
+     * change: it goes to $onNotificationFailure, and null is returned.
      *
-     * @param array<string, mixed>|Closure():array<string, mixed> $storeOptions   Options passed to store() for new secrets (the record link goes under `metadata`),
-     *                                                                            or a closure that builds them; it runs only for a new secret, inside the failure handling
-     * @param string                                              $deleteReason   Audit reason for the delete branch
-     * @param string                                              $rotateReason   Audit reason for the rotate branch
-     * @param callable(Throwable):string                          $failureMessage Builds the flash message body from the error
-     * @param (callable():void)|null                              $onFailure      Optional rollback hook run before the flash message
+     * @param array<string, mixed>|Closure():array<string, mixed> $storeOptions          Options passed to store() for new secrets (the record link goes under `metadata`),
+     *                                                                                   or a closure that builds them; it runs only for a new secret, inside the failure handling
+     * @param string                                              $deleteReason          Audit reason for the delete branch
+     * @param string                                              $rotateReason          Audit reason for the rotate branch
+     * @param callable(Throwable):string                          $failureMessage        Builds the flash message body from the error
+     * @param (callable():void)|null                              $onFailure             Optional rollback hook run before the flash message
+     * @param (callable(MutationNotificationException):void)|null $onNotificationFailure Reports a listener that threw after the change was saved
      */
     public function persist(
         PendingSecret $pending,
@@ -59,6 +63,7 @@ final readonly class PendingSecretPersister
         string $rotateReason,
         callable $failureMessage,
         ?callable $onFailure = null,
+        ?callable $onNotificationFailure = null,
     ): ?Throwable {
         try {
             if ($pending->value === '') {
@@ -84,6 +89,12 @@ final readonly class PendingSecretPersister
             } else {
                 // Update existing - use rotate to maintain audit trail.
                 $this->vaultService->rotate($pending->identifier, $pending->value, $rotateReason);
+            }
+
+            return null;
+        } catch (MutationNotificationException $e) {
+            if ($onNotificationFailure !== null) {
+                $onNotificationFailure($e);
             }
 
             return null;

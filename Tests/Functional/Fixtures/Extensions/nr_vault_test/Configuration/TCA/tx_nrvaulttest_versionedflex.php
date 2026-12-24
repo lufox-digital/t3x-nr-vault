@@ -34,13 +34,18 @@ $dataStructure = '<T3DataStructure>
 
 return [
     'ctrl' => [
-        'title'        => 'Vault test versioned FlexForm record',
-        'label'        => 'title',
-        'crdate'       => 'crdate',
-        'tstamp'       => 'tstamp',
-        'delete'       => 'deleted',
-        'versioningWS' => true,
-        'rootLevel'    => -1,
+        'title'         => 'Vault test versioned FlexForm record',
+        'label'         => 'title',
+        'crdate'        => 'crdate',
+        'tstamp'        => 'tstamp',
+        'delete'        => 'deleted',
+        'versioningWS'  => true,
+        'rootLevel'     => -1,
+        'enablecolumns' => [
+            'disabled'  => 'hidden',
+            'starttime' => 'starttime',
+            'endtime'   => 'endtime',
+        ],
     ],
     'columns' => [
         'title' => [

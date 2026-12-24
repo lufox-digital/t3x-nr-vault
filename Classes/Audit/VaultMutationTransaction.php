@@ -31,6 +31,9 @@ final class VaultMutationTransaction
 
     private bool $active = false;
 
+    /** @var (callable():void)|null */
+    private $lastStep;
+
     /** @var list<callable():void> */
     private array $committedActions = [];
 
@@ -72,6 +75,30 @@ final class VaultMutationTransaction
     }
 
     /**
+     * Run $change with $step as the last part of the transaction that its first
+     * mutation opens: the step sees what the mutation wrote, and a step that
+     * throws rolls the mutation back. A change that never opens one (a custom
+     * adapter) does not run the step.
+     *
+     * @template T
+     *
+     * @param callable():void $step
+     * @param callable():T    $change
+     *
+     * @return T
+     */
+    public function withLastStep(callable $step, callable $change): mixed
+    {
+        $this->lastStep = $step;
+
+        try {
+            return $change();
+        } finally {
+            $this->lastStep = null;
+        }
+    }
+
+    /**
      * @param callable():void $mutation
      */
     public function run(callable $mutation): void
@@ -104,11 +131,17 @@ final class VaultMutationTransaction
         // On MySQL/PostgreSQL the session lock remains held through the
         // OUTERMOST commit.
         $this->acquireAuditLock($connection, $isSQLite, true);
-        $this->active = true;
-        $failure      = null;
+        $this->active   = true;
+        $failure        = null;
+        $lastStep       = $this->lastStep;
+        $this->lastStep = null;
 
         try {
             $mutation();
+            if ($lastStep !== null) {
+                $lastStep();
+            }
+
             $this->commitAuditLock($connection, $isSQLite);
         } catch (Throwable $e) {
             $failure = $e;
@@ -136,11 +169,7 @@ final class VaultMutationTransaction
             throw $failure;
         }
 
-        // Effects cannot roll back a committed transaction. Listener failures
-        // may propagate, but no longer enter the rollback path above.
-        foreach ($committedActions as $action) {
-            $action();
-        }
+        $this->runAfterCommit($committedActions);
     }
 
     public function sharedConnection(): Connection
@@ -163,6 +192,35 @@ final class VaultMutationTransaction
         }
 
         return $connection;
+    }
+
+    /**
+     * Run every effect of the committed mutation, in order. One that throws, for
+     * example a listener, does not keep the later ones from running: an audit
+     * sink must hear of every entry the audit table has. The first exception is
+     * thrown at the end, later ones are logged; none can roll back the
+     * committed transaction.
+     *
+     * @param list<callable():void> $actions
+     */
+    private function runAfterCommit(array $actions): void
+    {
+        $failure = null;
+        foreach ($actions as $action) {
+            try {
+                $action();
+            } catch (Throwable $e) {
+                if ($failure instanceof Throwable) {
+                    $this->reportCleanupFailure($e, 'A further action after a committed vault change failed.');
+                }
+
+                $failure ??= $e;
+            }
+        }
+
+        if ($failure instanceof Throwable) {
+            throw $failure;
+        }
     }
 
     /**
@@ -195,11 +253,11 @@ final class VaultMutationTransaction
         }
     }
 
-    private function reportCleanupFailure(Throwable $failure): void
+    private function reportCleanupFailure(Throwable $failure, string $message = 'Local vault transaction cleanup or denied-audit replay failed.'): void
     {
         try {
             $this->logger?->error(
-                'Local vault transaction cleanup or denied-audit replay failed.',
+                $message,
                 ['exception' => $failure::class],
             );
         } catch (Throwable) {
