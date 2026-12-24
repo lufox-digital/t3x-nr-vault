@@ -84,7 +84,8 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
 
     protected function tearDown(): void
     {
-        CallbackDataHandlerHook::$onDelete = null;
+        CallbackDataHandlerHook::$onDelete     = null;
+        CallbackDataHandlerHook::$afterCommand = null;
 
         try {
             self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid(), 'The audit chain must verify after the scenario');
@@ -397,6 +398,107 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Its owner deletes the secret meanwhile and creates another one with the
+     * same identifier, which does not lie on the page.
+     */
+    #[Test]
+    public function aSecretCreatedAgainInTheMeantimeIsKept(): void
+    {
+        $this->secretOn(self::PAGE, 'on_page');
+        CallbackDataHandlerHook::$onDelete = function (): void {
+            $this->vault()->delete('on_page');
+            $this->vault()->create('on_page', 'new value');
+        };
+
+        $dataHandler = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame('new value', $this->vault()->retrieve('on_page'));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+    }
+
+    /**
+     * Somebody moves the secret to another page meanwhile.
+     */
+    #[Test]
+    public function aSecretMovedInTheMeantimeIsKept(): void
+    {
+        $uid                               = $this->secretOn(self::PAGE, 'on_page');
+        CallbackDataHandlerHook::$onDelete = function () use ($uid): void {
+            $this->connection(self::TABLE)->update(self::TABLE, ['pid' => self::OTHER_PAGE], ['uid' => $uid]);
+        };
+
+        $dataHandler = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame('value of on_page', $this->vault()->retrieve('on_page'));
+        self::assertSame(self::OTHER_PAGE, $this->rowOf('on_page')['pid'] ?? null);
+    }
+
+    /**
+     * The secret cannot be put back when the command ends. The next command map
+     * of the DataHandler tries again, and the page takes it along then.
+     */
+    #[Test]
+    public function aSecretThatCouldNotBePutBackIsSettledLater(): void
+    {
+        $this->secretOn(self::PAGE, 'on_page');
+        $rename = fn (string $from, string $to): int|string => $this->connection(self::TABLE)->executeStatement('ALTER TABLE ' . $from . ' RENAME TO ' . $to);
+
+        // Before the hooks of the vault, so that they find no table.
+        $this->callBackFirst();
+        CallbackDataHandlerHook::$afterCommand = static function () use ($rename): void {
+            $rename(self::TABLE, 'secret_away');
+        };
+
+        try {
+            $dataHandler = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+        } finally {
+            $rename('secret_away', self::TABLE);
+        }
+
+        self::assertStringContainsString('could not be put back', $this->errorsOf($dataHandler));
+        self::assertSame(0, $this->rowOf('on_page')['pid'] ?? null);
+
+        $dataHandler->start([], []);
+        $dataHandler->process_cmdmap();
+
+        self::assertFalse($this->vault()->exists('on_page'));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+    }
+
+    /**
+     * The secret lies on its page again before the command ends. The page takes
+     * it along, also when it is disabled.
+     */
+    #[Test]
+    #[DataProvider('enabledStates')]
+    public function aSecretThatIsBackOnThePageIsDeletedWithIt(bool $isEnabled): void
+    {
+        $uid = $this->secretOn(self::PAGE, 'on_page');
+        $this->vault()->setEnabled('on_page', $isEnabled);
+        $this->callBackFirst();
+        CallbackDataHandlerHook::$afterCommand = function () use ($uid): void {
+            $this->connection(self::TABLE)->update(self::TABLE, ['pid' => self::PAGE], ['uid' => $uid]);
+        };
+
+        $dataHandler = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+
+        self::assertSame('', $this->errorsOf($dataHandler));
+        self::assertSame(1, $this->countRows(self::TABLE, ['uid' => $uid, 'deleted' => 1]));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function enabledStates(): iterable
+    {
+        yield 'enabled' => [true];
+        yield 'disabled' => [false];
+    }
+
+    /**
      * No command follows in the request. A page that core has deleted by then
      * takes its secret along.
      */
@@ -424,6 +526,18 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     {
         yield 'a page that is still there' => [false];
         yield 'a deleted page' => [true];
+    }
+
+    /**
+     * Run the callbacks before the hooks of the vault instead of after them.
+     */
+    private function callBackFirst(): void
+    {
+        $configuration = $GLOBALS['TYPO3_CONF_VARS'];
+        self::assertIsArray($configuration);
+        $hooks = ArrayUtility::getValueByPath($configuration, 'SC_OPTIONS|t3lib/class.t3lib_tcemain.php|processCmdmapClass', '|');
+        self::assertIsArray($hooks);
+        $GLOBALS['TYPO3_CONF_VARS'] = ArrayUtility::setValueByPath($configuration, 'SC_OPTIONS|t3lib/class.t3lib_tcemain.php|processCmdmapClass', ['nr_vault_test_callback' => CallbackDataHandlerHook::class] + $hooks, '|');
     }
 
     private function vault(): VaultServiceInterface

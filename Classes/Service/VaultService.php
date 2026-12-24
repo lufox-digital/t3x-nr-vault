@@ -160,11 +160,14 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         return $this->adapter->exists($identifier);
     }
 
-    public function delete(string $identifier, string $reason = ''): void
+    /**
+     * @param int|null $expectedUid delete only the secret with this uid, not another one that has the identifier by now
+     */
+    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null): void
     {
         $this->mutate(
-            function () use ($identifier, $reason): void {
-                $this->doDelete($identifier, $reason);
+            function () use ($identifier, $reason, $expectedUid): void {
+                $this->doDelete($identifier, $reason, $expectedUid);
             },
         );
     }
@@ -1154,11 +1157,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
     }
 
-    private function doDelete(string $identifier, string $reason = ''): void
+    private function doDelete(string $identifier, string $reason, ?int $expectedUid): void
     {
         // Administrative lookup — a disabled secret must still be removable.
         $secret = $this->adapter->retrieveIncludingDisabled($identifier);
-        if (!$secret instanceof Secret) {
+        if (!$secret instanceof Secret || ($expectedUid !== null && $secret->getUid() !== $expectedUid)) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
 

@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Hook;
 
 use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -215,7 +216,8 @@ final class PageSecretsHook
     /**
      * Put back what the ended commands of these DataHandlers took (null: of one
      * that PHP has freed), and delete the secrets of the pages that are gone.
-     * All are put back first, because a delete takes much longer.
+     * All are put back first, because a delete takes much longer. One that
+     * cannot be put back stays noted for the next time this runs.
      *
      * @param list<DataHandler|null>|null $owners null for all of them
      */
@@ -228,10 +230,17 @@ final class PageSecretsHook
             }
 
             try {
-                $this->connectionPool->getConnectionForTable(self::TABLE)->update(self::TABLE, ['pid' => $secret['page']], ['uid' => $uid, 'pid' => 0]);
+                $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
+                if ($connection->update(self::TABLE, ['pid' => $secret['page']], ['uid' => $uid, 'pid' => 0]) === 0
+                    && $this->intOf($this->rowOf(self::TABLE, $uid) ?? [], 'pid') !== $secret['page']
+                ) {
+                    // Somebody moved it to another page meanwhile.
+                    unset($this->taken[$uid]);
+                    continue;
+                }
+
                 $putBack[$uid] = $secret;
             } catch (Throwable $e) {
-                unset($this->taken[$uid]);
                 $this->reportUnsettled($e, $uid, $secret['identifier'], $dataHandler);
             }
         }
@@ -278,7 +287,13 @@ final class PageSecretsHook
 
     private function deleteWithItsPage(int $uid, string $identifier, ?DataHandler $dataHandler): void
     {
-        $delete = fn () => $this->vaultService->delete($identifier, 'Page deleted');
+        $delete = function () use ($identifier, $uid): void {
+            if ($this->vaultService instanceof VaultService) {
+                $this->vaultService->delete($identifier, 'Page deleted', $uid);
+            } else {
+                $this->vaultService->delete($identifier, 'Page deleted');
+            }
+        };
         if ($dataHandler instanceof DataHandler) {
             $this->failureReporter->runChange($delete, $dataHandler, self::TABLE, $uid, 'identifier');
 
@@ -315,11 +330,21 @@ final class PageSecretsHook
      */
     private function pageRow(int $uid): ?array
     {
-        $queryBuilder = $this->connectionPool->getQueryBuilderForTable('pages');
+        return $this->rowOf('pages', $uid);
+    }
+
+    /**
+     * Also a row that is deleted, hidden or outside its start and end time.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function rowOf(string $table, int $uid): ?array
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
         $queryBuilder->getRestrictions()->removeAll();
         $row = $queryBuilder
             ->select('uid', 'pid', 'deleted')
-            ->from('pages')
+            ->from($table)
             ->where($queryBuilder->expr()->eq('uid', $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)))
             ->executeQuery()
             ->fetchAssociative();
