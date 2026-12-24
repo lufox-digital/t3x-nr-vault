@@ -672,7 +672,7 @@ final class DataHandlerHook
         // Core discards the inline children of a discarded version with it and
         // asks nobody about their secrets, so their delete gates are asserted
         // here, before it discards anything (#615).
-        if (!$this->preflightSecretDeletions($table, (int) $id, $this->workspaceDiscardCleanup->secretsOfDiscardedChildren($table, $record, $dataHandler), $dataHandler)) {
+        if (!$this->preflightDiscardedChildren($table, (int) $id, $record, $dataHandler)) {
             return;
         }
 
@@ -683,12 +683,7 @@ final class DataHandlerHook
         // record whose version is already a placeholder has that version
         // discarded instead; its own secrets are checked before core does it.
         if ($this->workspaceVersionLookup->deleteMakesAPlaceholder($table, $record, $dataHandler)) {
-            $this->preflightSecretDeletions(
-                $table,
-                (int) $id,
-                $this->workspaceDiscardCleanup->secretsOfDiscardedPlaceholder($table, $record, $vaultFields, $dataHandler),
-                $dataHandler,
-            );
+            $this->preflightDiscardedPlaceholder($table, (int) $id, $record, $vaultFields, $dataHandler);
 
             return;
         }
@@ -2095,6 +2090,37 @@ final class DataHandlerHook
                 );
             }
         }
+    }
+
+    /**
+     * Assert the delete gates of the inline children core discards with a
+     * version. A method of its own, like {@see preflightDiscardedPlaceholder()}:
+     * the callee is a generator with parameters, and Xdebug 3.5.3 looks up the
+     * caller's current branch in the generator's smaller branch table. From a
+     * long caller that read is out of bounds and can crash the path coverage of
+     * the release evidence. https://bugs.xdebug.org/view.php?id=2252 reports a
+     * crash at the same place, without this cause.
+     *
+     * @param array<string, mixed> $record
+     *
+     * @return bool False when the record delete was cancelled
+     */
+    private function preflightDiscardedChildren(string $table, int $uid, array $record, DataHandler $dataHandler): bool
+    {
+        return $this->preflightSecretDeletions($table, $uid, $this->workspaceDiscardCleanup->secretsOfDiscardedChildren($table, $record, $dataHandler), $dataHandler);
+    }
+
+    /**
+     * Assert the delete gates of the secrets of a discarded placeholder.
+     *
+     * @param array<string, mixed> $record
+     * @param list<string>         $vaultFields
+     *
+     * @return bool False when the record delete was cancelled
+     */
+    private function preflightDiscardedPlaceholder(string $table, int $uid, array $record, array $vaultFields, DataHandler $dataHandler): bool
+    {
+        return $this->preflightSecretDeletions($table, $uid, $this->workspaceDiscardCleanup->secretsOfDiscardedPlaceholder($table, $record, $vaultFields, $dataHandler), $dataHandler);
     }
 
     /**

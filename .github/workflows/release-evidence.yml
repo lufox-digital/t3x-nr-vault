@@ -699,12 +699,22 @@ jobs:
   # The full run and the security-scoped run are separate jobs with their own
   # budgets. Together in one 45-minute job they took 29 to 45 minutes, and the
   # slowest run hit the limit and blocked the v1.3.0 release (#502).
-  mutation:
-    name: Mutation testing
+  #
+  # The full run covers every class and grows with the code: 15,000 mutants take
+  # 36 to 45 minutes on one runner. Each part mutates its own source files, with
+  # the same coverage, tests and mutators. The parts apply no floor; the
+  # `mutation` job adds up their counts and applies the floors of
+  # infection.json5 to the whole. When a part passes 30 minutes, leave the limit
+  # and raise PARTS in Build/Scripts/release-mutation.py.
+  mutation-plan:
+    name: Mutation parts
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      parts: ${{ steps.plan.outputs.parts }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -715,6 +725,68 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.EVIDENCE_REF }}
+          persist-credentials: false
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Plan the parts
+        id: plan
+        run: |
+          set -euo pipefail
+          parts=$(python3 .workflow-tools/Build/Scripts/release-mutation.py plan)
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "parts=$parts"
+          } >> "$GITHUB_OUTPUT"
+
+  mutation-part:
+    name: Mutation testing (part ${{ matrix.part }})
+    needs: mutation-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.mutation-plan.outputs.parts) }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EVIDENCE_REF }}
+          persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.mutation-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the mutation plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Setup PHP
@@ -750,37 +822,43 @@ jobs:
         id: mutation
         if: steps.coverage.outcome == 'success'
         continue-on-error: true
+        env:
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
+          files=$(python3 .workflow-tools/Build/Scripts/release-mutation.py files "$PART")
           .Build/bin/infection \
             --configuration=infection.json5 \
+            --filter="$files" \
+            --min-msi=0 \
+            --min-covered-msi=0 \
             --threads=max \
             --skip-initial-tests \
             --coverage=.Build/logs-evidence \
             --no-progress
 
-      # Flattened into the `--parts` drop-zone layout (see the `checks` job).
-      - name: Stage mutation artifacts
+      - name: Stage mutation report
         if: always()
+        env:
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           mkdir -p stage
           # See the `checks` job: only non-empty artifacts are staged.
-          stage_if_present() { local src="$1" dest="$2"; [ -s "$src" ] && cp "$src" "stage/$dest" || true; }
-          stage_if_present .Build/infection/infection.json          infection.json
-          stage_if_present .Build/infection/summary.log             infection-summary.log
-          find stage -type f | sort
+          if [ -s .Build/infection/infection.json ]; then
+            cp .Build/infection/infection.json "stage/infection-$PART.json"
+          fi
 
-      - name: Upload mutation artifacts
+      - name: Upload mutation report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: evidence-inputs-mutation
+          name: mutation-part-${{ matrix.part }}
           overwrite: true
           path: stage/
+          # A re-run of failed jobs keeps the reports of the parts that passed.
           retention-days: 7
-          # A crashed Infection run leaves no report. The bundle records that as
-          # a missing measurement, so an empty upload must not fail this job.
+          # A crashed Infection run leaves no report; the merge names the gap.
           if-no-files-found: warn
 
       - name: Report mutation outcome
@@ -796,9 +874,89 @@ jobs:
             exit 1
           fi
           if [ "$MUTATION" != 'success' ]; then
-            echo "::error::Mutation testing failed or dropped below the ratchet in infection.json5."
+            echo "::error::Infection did not complete for this part."
             exit 1
           fi
+
+  mutation:
+    name: Mutation testing
+    needs: [mutation-plan, mutation-part]
+    # always(): a part that failed must be visible as a missing measurement, not
+    # as a job that never ran.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      # A score over fewer files looks like a complete one, so nothing is merged
+      # and the bundle records the check as absent unless every part succeeded.
+      - name: Check every part succeeded
+        env:
+          PLAN: ${{ needs.mutation-plan.result }}
+          PARTS: ${{ needs.mutation-part.result }}
+        run: |
+          set -euo pipefail
+          echo "plan=$PLAN parts=$PARTS"
+          if [ "$PLAN" != 'success' ] || [ "$PARTS" != 'success' ]; then
+            echo "::error::A mutation part is missing — the mutation score was never measured."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EVIDENCE_REF }}
+          persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.mutation-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the mutation plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download the reports of the parts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-part-*
+          merge-multiple: true
+          path: mutation-parts
+
+      # Exits non-zero below a floor of infection.json5, after writing the
+      # report: the bundle then shows the score that failed.
+      - name: Merge the reports and apply the floors
+        run: python3 .workflow-tools/Build/Scripts/release-mutation.py merge mutation-parts stage
+
+      - name: Upload mutation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-inputs-mutation
+          overwrite: true
+          path: stage/
+          retention-days: 7
+          # Without a complete set of parts there is no report. The bundle
+          # records that as a missing measurement.
+          if-no-files-found: warn
 
   mutation-security:
     name: Mutation testing (security-critical scope)

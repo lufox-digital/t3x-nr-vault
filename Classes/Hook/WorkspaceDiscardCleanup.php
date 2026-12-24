@@ -253,7 +253,7 @@ final class WorkspaceDiscardCleanup
 
         // The rows this discard removes do not hold a secret for the others: a
         // secret only they hold ends up without a row.
-        $children = [...$this->workspaceVersionLookup->discardedInlineChildren($table, $version, $workspace)];
+        $children = $this->discardedInlineChildren($table, $version, $workspace);
         /** @var array<string, list<int>> $reached table => uids */
         $reached = [];
         foreach ([['table' => $table, 'row' => $version], ...$children] as ['table' => $reachedTable, 'row' => $reachedRow]) {
@@ -414,6 +414,20 @@ final class WorkspaceDiscardCleanup
         }
 
         return null;
+    }
+
+    /**
+     * The rows core discards with a version. A method of its own, because the
+     * lookup is a generator with parameters: see
+     * {@see DataHandlerHook::preflightDiscardedChildren()}.
+     *
+     * @param array<string, mixed> $version
+     *
+     * @return array<array{table: string, row: array<string, mixed>}>
+     */
+    private function discardedInlineChildren(string $table, array $version, int $workspace): array
+    {
+        return [...$this->workspaceVersionLookup->discardedInlineChildren($table, $version, $workspace)];
     }
 
     /**
