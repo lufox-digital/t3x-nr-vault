@@ -2095,10 +2095,11 @@ final class DataHandlerHook
     /**
      * Assert the delete gates of the inline children core discards with a
      * version. A method of its own, like {@see preflightDiscardedPlaceholder()}:
-     * the callee is a generator with parameters, and Xdebug 3.5 looks up the
+     * the callee is a generator with parameters, and Xdebug 3.5.3 looks up the
      * caller's current branch in the generator's smaller branch table. From a
      * long caller that read is out of bounds and can crash the path coverage of
-     * the release evidence (https://bugs.xdebug.org/view.php?id=2252).
+     * the release evidence. https://bugs.xdebug.org/view.php?id=2252 reports a
+     * crash at the same place, without this cause.
      *
      * @param array<string, mixed> $record
      *
