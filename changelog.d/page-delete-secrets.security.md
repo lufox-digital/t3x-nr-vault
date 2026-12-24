@@ -1,1 +1,0 @@
-- Deleting a page deletes the vault secrets on it and on its subpages only if the user may delete each of them; otherwise the page is not deleted. The deletes are written to the audit log, and the value in an external store is removed as well. Before, no vault right was checked and nothing was audited (#696).

@@ -1,1 +1,0 @@
-- When a listener of `SecretCreatedEvent`, `SecretUpdatedEvent`, `SecretRotatedEvent` or `SecretDeletedEvent` throws, `VaultServiceInterface` methods throw the new `MutationNotificationException` with the listener's exception as the previous one. They passed the listener's exception on before. The change is saved in both cases (#681).
