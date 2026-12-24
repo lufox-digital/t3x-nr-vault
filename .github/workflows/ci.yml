@@ -32,6 +32,9 @@ jobs:
     with:
       php-versions: '["8.2","8.3","8.4","8.5","8.6"]'
       typo3-versions: '["^13.4","^14.3"]'
+      # A pull request runs PHPStan and the SQLite tests on the lowest and the
+      # highest cell; the merge queue runs all ten on the tree that lands.
+      pull-request-matrix: bounds
       run-functional-tests: true
       # The audit-chain lock and the explicit audit UID have a PostgreSQL
       # branch (ADR-051) that SQLite never reaches. One cell per TYPO3 major
