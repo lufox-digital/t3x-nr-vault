@@ -49,6 +49,8 @@ final class SynchronisedTranslationTest extends AbstractVaultFunctionalTestCase
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_create_permission.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     /**
      * The list module hides a record this way, for example.
      */
@@ -265,6 +267,57 @@ final class SynchronisedTranslationTest extends AbstractVaultFunctionalTestCase
 
         self::assertSame('the value', $this->get(VaultServiceInterface::class)->retrieve($identifier));
         self::assertSame('own', $this->get(VaultServiceInterface::class)->retrieve($this->valueOf(self::SYNCHRONISED, $translation)));
+    }
+
+    /**
+     * The parent is cleared in the same save, and its secret is deleted.
+     */
+    #[Test]
+    public function aValueOfItsOwnBesideAClearOfTheParentIsStored(): void
+    {
+        [$parent, $identifier] = $this->parentWithSecret(self::SYNCHRONISED);
+        $translation           = $this->translationOf(self::SYNCHRONISED, $parent, $identifier);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::SYNCHRONISED => [
+            $parent      => ['api_token' => ['value' => '', '_vault_identifier' => $identifier, '_vault_checksum' => '']],
+            $translation => ['l10n_state' => ['api_token' => 'custom'], 'api_token' => ['value' => 'own', '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum']],
+        ]], []);
+        $dataHandler->process_datamap();
+
+        /** @phpstan-ignore property.internal */
+        self::assertSame([], $dataHandler->errorLog);
+        self::assertSame('', $this->valueOf(self::SYNCHRONISED, $parent));
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($identifier));
+        self::assertSame('own', $this->get(VaultServiceInterface::class)->retrieve($this->valueOf(self::SYNCHRONISED, $translation)));
+    }
+
+    /**
+     * The editor submits the parent's field too. Core refuses his save of the
+     * parent, so its value does not reach the translation either.
+     */
+    #[Test]
+    public function aValueForAParentTheEditorMayNotEditReachesNoTranslation(): void
+    {
+        $this->allowEditor();
+        [$parent, $identifier] = $this->parentWithSecret(self::SYNCHRONISED);
+        $translation           = $this->translationOf(self::SYNCHRONISED, $parent, '', '{"api_token":"custom"}');
+        $this->save(self::SYNCHRONISED, $translation, ['api_token' => 'own value']);
+        $this->getConnectionPool()->getConnectionForTable(self::SYNCHRONISED)->update(self::SYNCHRONISED, ['pid' => 1, 'l10n_state' => '{"api_token":"parent"}'], ['uid' => $translation]);
+        $held   = $this->valueOf(self::SYNCHRONISED, $translation);
+        $before = $this->allValues();
+        $this->setUpBackendUser(4);
+
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([self::SYNCHRONISED => [
+            $parent      => ['api_token' => ['value' => 'changed', '_vault_identifier' => $identifier, '_vault_checksum' => 'checksum']],
+            $translation => ['title' => 'Changed'],
+        ]], []);
+        $dataHandler->process_datamap();
+
+        self::assertSame($held, $this->valueOf(self::SYNCHRONISED, $translation));
+        $this->setUpBackendUser(1);
+        self::assertSame($before, $this->allValues());
     }
 
     /**

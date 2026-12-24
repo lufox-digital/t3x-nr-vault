@@ -1090,7 +1090,9 @@ final class DataHandlerHook
 
             $parentUid = $this->translationSharedSecretResolver->resolveParentUid($table, $uid, []);
 
-            if ($parentUid <= 0) {
+            // Core may refuse the save of the default record after this.
+            /** @phpstan-ignore property.internal */
+            if ($parentUid <= 0 || !$this->languageParentHook->mayEditRecord($table, $parentUid, $dataHandler->BE_USER)) {
                 return false;
             }
 
@@ -2392,7 +2394,10 @@ final class DataHandlerHook
                     return $pending;
                 }
 
-                $isShared = $isShared || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followed, 0), $this->storedValueOf($table, $fieldName, $followed, $workspace)], true);
+                // A clear of the other record in this run has emptied its field by now.
+                $isShared = $isShared
+                    || ($this->submittedIdentifiers[$dataHandler][$table][$followed][$fieldName] ?? null) === $identifier
+                    || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followed, 0), $this->storedValueOf($table, $fieldName, $followed, $workspace)], true);
             }
 
             if (!$isShared || !$this->isStoredIdentifier($table, $fieldName, $identifier, $id, $dataHandler)) {
