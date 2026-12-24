@@ -325,6 +325,22 @@ final class FlexFormSecretReferenceTest extends AbstractVaultFunctionalTestCase
         self::assertStringContainsString('01900000-0000-7000-8000-000000000000', $this->settingsOf(self::EXCLUDED, 'Saved'));
     }
 
+    /**
+     * A shared secret has a name, not the UUID of a vault field.
+     */
+    #[Test]
+    public function anOrdinaryElementMayNameASharedSecret(): void
+    {
+        $this->get(VaultServiceInterface::class)->store('shared_api_key', 'the value');
+        $this->setUpBackendUser(self::EDITOR);
+        $errors = '';
+
+        $this->save(self::EXCLUDED, 'NEW1', ['pid' => 1, 'title' => 'Saved', 'settings' => $this->flex(['apiKey' => 'own value', 'note' => 'shared_api_key'])], $errors);
+
+        self::assertSame('', $errors);
+        self::assertStringContainsString('shared_api_key', $this->settingsOf(self::EXCLUDED, 'Saved'));
+    }
+
     #[Test]
     public function aConfiguredDefaultIsKept(): void
     {

@@ -210,6 +210,13 @@ Vault secrets also work in FlexForm fields:
        </sheets>
    </T3DataStructure>
 
+A column with a vault field names only secrets of its own record. An ordinary
+element of it cannot refer to a secret with a UUID that belongs to another
+record; a save with such an identifier is refused. Put the reference into a
+column of its own. An identifier that is a name, such as ``my_api_key``, is not
+checked; read such a secret with :php:`VaultServiceInterface::retrieve()`,
+because the resolver below reads UUIDs only.
+
 Resolve FlexForm secrets using :php:`FlexFormVaultResolver`:
 
 .. code-block:: php
@@ -442,7 +449,10 @@ not make every record copy atomic (see
 A FlexForm copy clones only the values at elements the data structure
 configures with renderType ``vaultSecret``, including elements inside section
 containers. A UUID in any other element is ordinary content and is copied
-verbatim, even when a secret with that identifier exists. When the data
+verbatim, even when a secret with that identifier exists. The exception is a
+column whose data structure depends on the kind of the record: there the copy
+keeps no identifier of a secret, apart from those of the record it follows as a
+translation. When the data
 structure of the source record cannot be resolved, the column is neither
 cloned nor cleared, and the editor is told that the duplicate may still
 reference the source record's secrets.
