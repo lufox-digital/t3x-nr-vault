@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("release-mutation.py")
 SPEC = importlib.util.spec_from_file_location("release_mutation", SCRIPT)
@@ -21,6 +22,10 @@ class MutationTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        # The reports below are written for two parts, whatever the release uses.
+        parts = patch.object(MODULE, "PARTS", 2)
+        parts.start()
+        self.addCleanup(parts.stop)
         self.root = Path(tmp.name)
         self.reports = self.root / "reports"
         self.reports.mkdir()

@@ -856,7 +856,8 @@ jobs:
           name: mutation-part-${{ matrix.part }}
           overwrite: true
           path: stage/
-          retention-days: 1
+          # A re-run of failed jobs keeps the reports of the parts that passed.
+          retention-days: 7
           # A crashed Infection run leaves no report; the merge names the gap.
           if-no-files-found: warn
 
