@@ -80,6 +80,11 @@ content, so it neither clones nor clears that column; the editor is told that
 the duplicate may still reference the source record's secrets and needs manual
 review.
 
+Where the kind of the record selects the data structure of a column with a vault
+field, :php:`FlexFormSecretReferenceHook` checks the copy afterwards. It empties
+the UUIDs of secrets the original names, apart from those of the record the copy
+follows as a translation, and the whole column when it cannot check it.
+
 This ensures vault secrets follow the same lifecycle as the records that
 own them.
 

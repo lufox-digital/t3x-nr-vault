@@ -69,3 +69,12 @@ CREATE TABLE tx_nrvaulttest_syncedplain (
     api_token varchar(255) DEFAULT '' NOT NULL,
     l10n_state text
 );
+
+CREATE TABLE tx_nrvaulttest_syncedflex (
+    title varchar(255) DEFAULT '' NOT NULL,
+    kind varchar(20) DEFAULT 'vault' NOT NULL,
+    settings mediumtext,
+    parent int(11) unsigned DEFAULT 0 NOT NULL,
+    children int(11) unsigned DEFAULT 0 NOT NULL,
+    l10n_state text
+);

@@ -81,6 +81,28 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
+     * The uids of the parent and the source of a record: of the submitted
+     * pointers where there are any, else of the stored ones.
+     *
+     * @param array<string, mixed> $fieldArray
+     *
+     * @return list<int>
+     */
+    public function parentAndSource(string $table, string|int $id, array $fieldArray): array
+    {
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
+        $tca  = $GLOBALS['TCA'] ?? [];
+        $uids = [];
+        foreach ([$tca[$table]['ctrl']['transOrigPointerField'] ?? '', $tca[$table]['ctrl']['translationSource'] ?? ''] as $pointer) {
+            if ($pointer !== '') {
+                $uids[] = RecordId::uidOfPointer($fieldArray[$pointer] ?? $this->readColumn($table, RecordId::uidOf($id), $pointer));
+            }
+        }
+
+        return array_values(array_filter($uids, static fn (int $uid): bool => $uid > 0));
+    }
+
+    /**
      * Whether the persisted record is a translation of another one.
      */
     public function isTranslation(string $table, int $uid): bool

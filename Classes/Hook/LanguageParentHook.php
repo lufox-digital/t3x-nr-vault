@@ -43,8 +43,8 @@ use function sprintf;
  * the submitted data, so an existing record keeps the parent it has, a new one
  * gets none, and the other values are saved.
  *
- * Imports of the import tool are left alone: it writes the pointers of records
- * it has created itself.
+ * An import needs the same rights. A pointer to a record of the same run is
+ * accepted.
  *
  * When core copies or localises a record, it sets the pointer, not the user. On
  * the page of the original nothing more is asked for: core has asked for the
@@ -102,8 +102,8 @@ final class LanguageParentHook
 
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        /** @phpstan-ignore property.internal, property.internal */
-        if ($dataHandler->isImporting || $dataHandler->bypassAccessCheckForRecords || $dataHandler->BE_USER->isAdmin()) {
+        /** @phpstan-ignore property.internal */
+        if ($dataHandler->bypassAccessCheckForRecords || $dataHandler->BE_USER->isAdmin()) {
             return;
         }
 
@@ -148,11 +148,27 @@ final class LanguageParentHook
     }
 
     /**
+     * Whether a FlexForm column can have a vault field: in a data structure the
+     * TCA names, because the type of the record can change, or in the one core
+     * builds for the row. A structure of the row that cannot be read fails.
+     *
+     * @param array<string, mixed> $row
+     */
+    public function canHoldVaultFields(string $table, string $column, array $row): bool
+    {
+        /** @var array<string, array{columns?: array<string, array{config?: array{default?: mixed}}>}> $tca */
+        $tca = $GLOBALS['TCA'] ?? [];
+
+        // A new record need not submit the field that selects the structure.
+        return $this->haveVaultElements($table, [$column], $row + array_map(static fn (array $field): mixed => $field['config']['default'] ?? '', $tca[$table]['columns'] ?? []));
+    }
+
+    /**
      * Core's own copy instance runs inside another DataHandler and changes no
      * texts. Nothing a user submits sets either, and a user's data map runs
      * before the commands of the same request.
      */
-    private function isDuplicationPass(DataHandler $dataHandler): bool
+    public function isDuplicationPass(DataHandler $dataHandler): bool
     {
         return count($this->duplicationCommands) > 0
             && $dataHandler->dontProcessTransformations

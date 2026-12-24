@@ -561,6 +561,52 @@ final class FlexFormVaultHook
     }
 
     /**
+     * Store no secret for a column that is left out of the write.
+     */
+    public function forgetPendingSecrets(DataHandler $dataHandler, string $table, string|int $id, string $column): void
+    {
+        $pending = $this->pendingFlexSecrets[$dataHandler] ?? [];
+        // Queued under the live uid when core has created the version since.
+        $live = $this->workspaceVersionLookup->isWorkspaceAware($table) ? (int) $this->translationSharedSecretResolver->readColumn($table, RecordId::uidOf($id), 't3ver_oid') : 0;
+        foreach ([$id, $live] as $key) {
+            $queued = $pending[$table][$key] ?? [];
+            if ($queued !== []) {
+                $pending[$table][$key] = array_values(array_filter($queued, static fn (FlexFormPendingSecret $secret): bool => $secret->flexField !== $column));
+            }
+        }
+
+        $this->pendingFlexSecrets[$dataHandler] = $pending;
+    }
+
+    /**
+     * Resolve the record row the FlexForm data structure lookup needs.
+     *
+     * The data structure of a FlexForm field is selected by the record type,
+     * which is not necessarily part of the submitted field array on an update,
+     * so the persisted row is loaded and the submitted values are layered on
+     * top of it.
+     *
+     * @param array<string, mixed> $fieldArray
+     *
+     * @return array<string, mixed>
+     */
+    public function resolveRecordRow(string $table, string|int $id, array $fieldArray): array
+    {
+        $persistedRow = [];
+
+        if (RecordId::uidOf($id) > 0) {
+            try {
+                $persistedRow = $this->readRows($table, [(int) $id])[(int) $id] ?? [];
+            } catch (Throwable) {
+                // Without the persisted row the data structure lookup may fail;
+                // the fail-closed handling then discards the plaintext.
+            }
+        }
+
+        return array_merge($persistedRow, $fieldArray);
+    }
+
+    /**
      * Forget every command of the DataHandler, and the ones whose DataHandler
      * is gone.
      */
@@ -2190,34 +2236,6 @@ final class FlexFormVaultHook
     private function dataStructureSchemaArguments(TcaSchema $schema): array
     {
         return (new Typo3Version())->getMajorVersion() >= 14 ? [$schema] : [];
-    }
-
-    /**
-     * Resolve the record row the FlexForm data structure lookup needs.
-     *
-     * The data structure of a FlexForm field is selected by the record type,
-     * which is not necessarily part of the submitted field array on an update,
-     * so the persisted row is loaded and the submitted values are layered on
-     * top of it.
-     *
-     * @param array<string, mixed> $fieldArray
-     *
-     * @return array<string, mixed>
-     */
-    private function resolveRecordRow(string $table, string|int $id, array $fieldArray): array
-    {
-        $persistedRow = [];
-
-        if (RecordId::uidOf($id) > 0) {
-            try {
-                $persistedRow = $this->readRows($table, [(int) $id])[(int) $id] ?? [];
-            } catch (Throwable) {
-                // Without the persisted row the data structure lookup may fail;
-                // the fail-closed handling then discards the plaintext.
-            }
-        }
-
-        return array_merge($persistedRow, $fieldArray);
     }
 
     /**
