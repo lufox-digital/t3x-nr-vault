@@ -829,16 +829,35 @@ final class LanguageParentSecretTest extends AbstractVaultFunctionalTestCase
         self::assertSame($newParent, $this->intOf(self::FLEX, $translation, 'l10n_parent'));
     }
 
+    /**
+     * An import needs the same rights.
+     */
     #[Test]
-    public function theImportToolMayRelink(): void
+    #[DataProvider('importsOfAnyUser')]
+    public function anImportRelinksWithTheRightToTheParent(string $table, int $user, int $page, bool $relinks): void
     {
-        $newParent   = $this->record(self::EXCLUDED, self::FOREIGN_PAGE, 'foreign-value');
-        $translation = $this->translationOf(self::EXCLUDED, $this->record(self::EXCLUDED, self::EDITOR_PAGE, 'own-value'));
-        $this->setUpBackendUser(self::EDITOR);
+        $parent      = $this->record($table, self::EDITOR_PAGE, 'own-value');
+        $newParent   = $this->record($table, $page, 'foreign-value');
+        $translation = $this->translationOf($table, $parent);
+        $this->setUpBackendUser($user);
 
-        $this->save(self::EXCLUDED, $translation, ['l10n_parent' => $newParent], importing: true);
+        $errors = $this->save($table, $translation, ['l10n_parent' => $newParent], importing: true);
 
-        self::assertSame($newParent, $this->intOf(self::EXCLUDED, $translation, 'l10n_parent'));
+        self::assertSame($relinks, $errors === '', $errors);
+        self::assertSame($relinks ? $newParent : $parent, $this->intOf($table, $translation, 'l10n_parent'));
+        self::assertSame($relinks, $this->identifierIn($table, $translation) === $this->identifierIn($table, $newParent));
+    }
+
+    /**
+     * @return iterable<string, array{string, int, int, bool}>
+     */
+    public static function importsOfAnyUser(): iterable
+    {
+        foreach ([self::EXCLUDED, self::FLEX] as $table) {
+            yield $table . ', an administrator' => [$table, self::ADMIN, self::FOREIGN_PAGE, true];
+            yield $table . ', an editor with the right' => [$table, self::EDITOR, self::EDITOR_PAGE, true];
+            yield $table . ', an editor without it' => [$table, self::EDITOR, self::FOREIGN_PAGE, false];
+        }
     }
 
     private function record(string $table, int $page, ?string $secret): int

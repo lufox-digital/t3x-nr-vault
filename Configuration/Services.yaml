@@ -333,6 +333,9 @@ services:
   Netresearch\NrVault\Hook\SecretTcaHook:
     public: true
 
+  Netresearch\NrVault\Hook\FlexFormSecretReferenceHook:
+    public: true
+
   Netresearch\NrVault\Hook\PageSecretsHook:
     public: true
 

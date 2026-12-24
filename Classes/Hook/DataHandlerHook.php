@@ -2331,7 +2331,7 @@ final class DataHandlerHook
         try {
             $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
             $holders   = array_filter(
-                [...$this->parentAndSource($table, $id, $fieldArray), ...$this->parentAndSource($table, $id, [])],
+                [...$this->translationSharedSecretResolver->parentAndSource($table, $id, $fieldArray), ...$this->translationSharedSecretResolver->parentAndSource($table, $id, [])],
                 fn (int $followed): bool => $this->storedValueOf($table, $fieldName, $followed, $workspace) === $value,
             );
             if ($holders === []) {
@@ -2388,7 +2388,7 @@ final class DataHandlerHook
             /** @phpstan-ignore property.internal */
             $records  = $dataHandler->datamap[$table] ?? null;
             $isShared = false;
-            foreach ($this->parentAndSource($table, $id, []) as $followed) {
+            foreach ($this->translationSharedSecretResolver->parentAndSource($table, $id, []) as $followed) {
                 $record = is_array($records) ? $records[$followed] ?? null : null;
                 if (is_array($record) && ($record[$fieldName] ?? null) === $submitted) {
                     return $pending;
@@ -2415,28 +2415,6 @@ final class DataHandlerHook
         }
 
         return null;
-    }
-
-    /**
-     * The uids of the parent and the source of a record: of the submitted
-     * pointers where there are any, else of the stored ones.
-     *
-     * @param array<string, mixed> $fieldArray
-     *
-     * @return list<int>
-     */
-    private function parentAndSource(string $table, string|int $id, array $fieldArray): array
-    {
-        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
-        $tca  = $GLOBALS['TCA'] ?? [];
-        $uids = [];
-        foreach ([$tca[$table]['ctrl']['transOrigPointerField'] ?? '', $tca[$table]['ctrl']['translationSource'] ?? ''] as $pointer) {
-            if ($pointer !== '') {
-                $uids[] = RecordId::uidOfPointer($fieldArray[$pointer] ?? $this->translationSharedSecretResolver->readColumn($table, RecordId::uidOf($id), $pointer));
-            }
-        }
-
-        return array_values(array_filter($uids, static fn (int $uid): bool => $uid > 0));
     }
 
     /**

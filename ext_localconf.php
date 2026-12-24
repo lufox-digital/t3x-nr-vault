@@ -11,6 +11,7 @@ use Netresearch\NrVault\Form\Element\VaultSecretElement;
 use Netresearch\NrVault\Form\Element\VaultSecretInputElement;
 use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Hook\DataHandlerHook;
+use Netresearch\NrVault\Hook\FlexFormSecretReferenceHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\NewRecordUidHook;
@@ -81,6 +82,13 @@ defined('TYPO3') || exit;
 
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
         = FlexFormVaultHook::class;
+
+    // After FlexFormVaultHook, which replaces what a form submits for a vault field
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
+        = FlexFormSecretReferenceHook::class;
+
+    $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass'][]
+        = FlexFormSecretReferenceHook::class;
 
     // A new language parent needs the right to edit it where it shares vault fields
     $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass'][]
