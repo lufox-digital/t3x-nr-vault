@@ -1,1 +1,0 @@
-- Deleting a secret works when an earlier secret with the same identifier was already deleted; it failed with a unique-key violation. The later delete removes the row of the earlier one, with its ciphertext and access rows, because the table holds one deleted row per identifier. The audit entries of both deletes stay (#663).
