@@ -12,7 +12,8 @@ GitHub Actions workflows for nr-vault. CI, releases, auto-merge, and community a
 | File | Purpose |
 |------|---------|
 | `ci.yml` | Full eight-environment compact matrix via `typo3-ci-workflows/ci.yml`; unit/functional processes and reports remain separate; CI owns the automatic docs preview |
-| `checks.yml` | Security + quality jobs (security, betterleaks, zizmor, codeql, scorecard, fuzz, license-check, dependency-review, pr-quality). **Byte-identical and drift-enforced across every netresearch typo3-extension — never add a repo-specific job here** |
+| `checks.yml` | Security + quality jobs (security, betterleaks, zizmor, codeql, scorecard, php-checks, dependency-review). **Byte-identical and drift-enforced across every netresearch typo3-extension — never add a repo-specific job here** |
+| `pr-quality.yml` | PR size check and auto-approval; also runs when a draft is marked ready for review |
 | `security-gates.yml` | Mutation ratchet over `Classes/Crypto`, `Classes/Security`, `Classes/Audit`, `Classes/Http` (`infection-security.json5`). Standalone precisely because `checks.yml` is drift-locked |
 | `check-template-drift.yml` | Verifies this repo still matches the `typo3-extension` template |
 | `docs.yml` | Manual documentation rerender; automatic validation and the PR artifact come from CI |
@@ -60,6 +61,7 @@ GitHub Actions workflows for nr-vault. CI, releases, auto-merge, and community a
 ├── workflows/
 │   ├── ci.yml
 │   ├── checks.yml            # drift-locked, shared across all typo3-extensions
+│   ├── pr-quality.yml
 │   ├── check-template-drift.yml
 │   ├── security-gates.yml
 │   ├── docs.yml
