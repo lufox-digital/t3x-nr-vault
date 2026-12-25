@@ -14,6 +14,7 @@ use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\Dto\PendingSecret;
 use Netresearch\NrVault\Service\VaultFieldPermission;
 use Netresearch\NrVault\Service\VaultFieldPermissionService;
@@ -1575,7 +1576,8 @@ final class DataHandlerHook
 
             foreach ($vaultFields as $fieldName) {
                 $liveId  = is_array($live) && is_string($live[$fieldName] ?? null) ? $live[$fieldName] : '';
-                $draftId = is_array($version) && is_string($version[$fieldName] ?? null) ? $version[$fieldName] : '';
+                $stored  = is_array($version) && is_string($version[$fieldName] ?? null) ? $version[$fieldName] : '';
+                $draftId = $this->preparedVersionRows->heldBy($table, $versionUid, $fieldName, $stored);
                 if ($liveId === '') {
                     // A draft staged over a live secret that was cleared in live
                     // since is not a new secret: the live field stays empty.
@@ -1591,7 +1593,7 @@ final class DataHandlerHook
                 // holds, or a recorded clear of a field the version has empty.
                 $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, $versionUid, $liveId, $dataHandler) : null;
                 $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
-                if ($recorded === '' && $draftId === '') {
+                if ($recorded === '' && $draftId === '' && ($stored === '' || $this->emptyForClear($dataHandler, $table, (int) $id, $versionUid, $fieldName))) {
                     $this->publishedClears[$dataHandler] ??= [];
                     $this->publishedClears[$dataHandler][$table][$versionUid][$fieldName] = $plan;
 
@@ -1607,10 +1609,38 @@ final class DataHandlerHook
 
                 $this->keptLiveSecrets[$dataHandler] ??= [];
                 $this->keptLiveSecrets[$dataHandler][$table][$versionUid][$fieldName] = $draftId;
-                $this->preparedVersionRows->write($dataHandler, $table, $versionUid, (int) $id, $workspace, $fieldName, $draftId, [$draftId], $liveId);
+                if (!$this->preparedVersionRows->write($dataHandler, $table, $versionUid, (int) $id, $workspace, $fieldName, $draftId, [$draftId], $liveId, $stored)) {
+                    unset($this->keptLiveSecrets[$dataHandler][$table][$versionUid][$fieldName]);
+                    if (isset($this->publishedDrafts[$dataHandler])) {
+                        unset($this->publishedDrafts[$dataHandler][$table][$versionUid][$fieldName]);
+                    }
+
+                    /** @phpstan-ignore method.internal */
+                    $dataHandler->log($table, (int) $id, 2, null, 1, 'Field "' . $fieldName . '" of the version was changed while it was published. Check the secret of this field in the live record.');
+                }
             }
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, (int) $id, 'publish_lookup', 'The vault fields of this record could not be compared with the live record before publishing; check that the live record kept its secrets.');
+        }
+    }
+
+    /**
+     * An earlier publish failed, and the version still names the live secret in
+     * a field the workspace cleared. Core publishes the column as it is, so the
+     * clear may delete the live secret only once the column is empty again.
+     */
+    private function emptyForClear(DataHandler $dataHandler, string $table, int $liveUid, int $versionUid, string $fieldName): bool
+    {
+        try {
+            if ($this->preparedVersionRows->takeBack($table, $versionUid, $fieldName)) {
+                return true;
+            }
+
+            throw new VaultException('The field of the version was written since the publish that failed.', 1798225206);
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $liveUid, 'workspace_draft_clear_prepare', 'The clear staged for field "' . $fieldName . '" was not applied. Check the field in the live record, and clear it again if it still holds a secret.');
+
+            return false;
         }
     }
 

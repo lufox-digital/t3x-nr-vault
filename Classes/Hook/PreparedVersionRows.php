@@ -52,9 +52,13 @@ final class PreparedVersionRows implements PreparedValuesInterface
      * Set the column of a version for its publish. $held is what it holds now,
      * $replaced the identifiers in it that $written does not name.
      *
+     * $stored is what was read from the column, if that is not $held
+     * ({@see heldBy()}). A write that came since wins then: false, and the
+     * column is as that write left it.
+     *
      * @param list<string> $replaced
      */
-    public function write(DataHandler $dataHandler, string $table, int $uid, int $liveUid, int $workspace, string $column, string $held, array $replaced, string $written): void
+    public function write(DataHandler $dataHandler, string $table, int $uid, int $liveUid, int $workspace, string $column, string $held, array $replaced, string $written, ?string $stored = null): bool
     {
         $secrets = array_values(array_filter($replaced, $this->isStored(...)));
         $this->restoreAtShutdown();
@@ -71,19 +75,34 @@ final class PreparedVersionRows implements PreparedValuesInterface
             'secrets'     => $secrets,
             'written'     => $written,
         ];
-        $this->connectionPool->getConnectionForTable($table)->update($table, [$column => $written], ['uid' => $uid]);
+        $stored ??= $held;
+        if ($stored === $written) {
+            return true;
+        }
+
+        $connection = $this->connectionPool->getConnectionForTable($table);
+        if ($stored === $held) {
+            $connection->update($table, [$column => $written], ['uid' => $uid]);
+        } elseif ($connection->update($table, [$column => $written], ['uid' => $uid, $column => $stored]) === 0) {
+            unset($this->rows[$this->key($table, $uid, $column)]);
+
+            return false;
+        }
+
+        return true;
     }
 
     /**
      * The publish ended and core left the version in place: it gets back what
-     * it held. A failing write throws, and the row stays noted.
+     * it held. A failing write throws, and the row stays noted. False when the
+     * column was written since, or may not get back what it held.
      */
-    public function takeBack(string $table, int $uid, string $column): void
+    public function takeBack(string $table, int $uid, string $column): bool
     {
         $key = $this->key($table, $uid, $column);
         $row = $this->rows[$key] ?? null;
         if ($row === null) {
-            return;
+            return false;
         }
 
         foreach ($row['secrets'] as $identifier) {
@@ -91,16 +110,18 @@ final class PreparedVersionRows implements PreparedValuesInterface
                 unset($this->rows[$key]);
                 $this->log(LogLevel::WARNING, 'The publish of a workspace version failed, and the secret it held was deleted meanwhile; its vault field names the live secret', ['table' => $table, 'uid' => $uid, 'column' => $column]);
 
-                return;
+                return false;
             }
         }
 
-        $this->connectionPool->getConnectionForTable($table)->update(
+        $affected = $this->connectionPool->getConnectionForTable($table)->update(
             $table,
             [$column => $row['held']],
             ['uid' => $uid, 't3ver_wsid' => $row['workspace'], $column => $row['written']],
         );
         unset($this->rows[$key]);
+
+        return $affected > 0;
     }
 
     /**
@@ -109,6 +130,18 @@ final class PreparedVersionRows implements PreparedValuesInterface
     public function forget(string $table, int $uid, string $column): void
     {
         unset($this->rows[$this->key($table, $uid, $column)]);
+    }
+
+    /**
+     * What the version holds apart from a preparation. Where an earlier publish
+     * failed and its row could not be put back, $current is the prepared value,
+     * and the version still holds what is noted here. A later write wins.
+     */
+    public function heldBy(string $table, int $uid, string $column, string $current): string
+    {
+        $row = $this->rows[$this->key($table, $uid, $column)] ?? null;
+
+        return $row !== null && $row['written'] === $current ? $row['held'] : $current;
     }
 
     /**
