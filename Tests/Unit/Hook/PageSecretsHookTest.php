@@ -14,6 +14,7 @@ use Doctrine\DBAL\Result;
 use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Service\VaultServiceInterface;
+use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -83,12 +84,69 @@ final class PageSecretsHookTest extends TestCase
     }
 
     /**
-     * Delete page 5, which holds the secrets "first" (uid 1) and "second" (2).
+     * A listener of the first delete runs a command map of the same DataHandler
+     * before the row of the secret is gone.
      */
-    private function deletePageFive(Connection $connection, VaultServiceInterface $vault, LoggerInterface $logger, DataHandler $dataHandler, bool $pageIsGone): void
+    #[Test]
+    public function aCommandMapInsideADeleteDeletesNoSecretTwice(): void
     {
+        /** @var ArrayObject<int, string> $deleted */
+        $deleted     = new ArrayObject();
+        $connection  = self::createStub(Connection::class);
+        $dataHandler = self::createStub(DataHandler::class);
+        $vault       = self::createStub(VaultServiceInterface::class);
+        /** @var ArrayObject<int, PageSecretsHook> $subjects */
+        $subjects = new ArrayObject();
+        $connection->method('update')->willReturn(1);
+        $vault->method('delete')->willReturnCallback(static function (string $identifier) use ($deleted, $dataHandler, $subjects): void {
+            $deleted[] = $identifier;
+            if ($deleted->count() < 5) {
+                $subjects[0]?->processCmdmap_beforeStart($dataHandler);
+            }
+        });
+
+        $this->deletePageFive($connection, $vault, self::createStub(LoggerInterface::class), $dataHandler, pageIsGone: true, subjects: $subjects);
+
+        self::assertSame(['first', 'second'], $deleted->getArrayCopy());
+    }
+
+    /**
+     * Its owner deletes the secret after the first try failed. A secret with
+     * the same identifier can be a new one by then.
+     */
+    #[Test]
+    public function aSecretThatIsDeletedBeforeTheNextTryIsNotDeletedAgain(): void
+    {
+        /** @var ArrayObject<int, string> $deleted */
+        $deleted     = new ArrayObject();
+        $connection  = self::createStub(Connection::class);
+        $dataHandler = self::createStub(DataHandler::class);
+        $vault       = self::createStub(VaultServiceInterface::class);
+        /** @var ArrayObject<int, PageSecretsHook> $subjects */
+        $subjects = new ArrayObject();
+        $connection->method('update')->willReturnCallback(static fn (): int => $deleted->count() === 0 ? 1 : 0);
+        $vault->method('delete')->willReturnCallback(static function (string $identifier) use ($deleted): never {
+            $deleted[] = $identifier;
+
+            throw new SimulatedFailureException('vault unreachable', 1798225203);
+        });
+        $this->deletePageFive($connection, $vault, self::createStub(LoggerInterface::class), $dataHandler, pageIsGone: true, subjects: $subjects);
+
+        $subjects[0]?->processCmdmap_beforeStart($dataHandler);
+
+        self::assertSame(['first', 'second'], $deleted->getArrayCopy());
+    }
+
+    /**
+     * Delete page 5, which holds the secrets "first" (uid 1) and "second" (2).
+     *
+     * @param ArrayObject<int, PageSecretsHook>|null $subjects receives the hook before the command ends
+     */
+    private function deletePageFive(Connection $connection, VaultServiceInterface $vault, LoggerInterface $logger, DataHandler $dataHandler, bool $pageIsGone, ?ArrayObject $subjects = null): void
+    {
+        // Every row that is read again: the page, and a secret that lies on it.
         /** @var ArrayObject<string, int> $page */
-        $page   = new ArrayObject(['uid' => 5, 'pid' => 0, 'deleted' => 0]);
+        $page   = new ArrayObject(['uid' => 5, 'pid' => 5, 'deleted' => 0]);
         $result = self::createStub(Result::class);
         $result->method('fetchAllAssociative')->willReturn([['uid' => 1, 'pid' => 5, 'identifier' => 'first'], ['uid' => 2, 'pid' => 5, 'identifier' => 'second']]);
         $result->method('fetchAssociative')->willReturnCallback(static fn (): array => $page->getArrayCopy());
@@ -107,6 +165,7 @@ final class PageSecretsHookTest extends TestCase
         $dataHandler->BE_USER = $backendUser;
         $subject              = new PageSecretsHook($pool, $vault, new VaultFailureReporter($logger));
         $handled              = false;
+        $subjects?->append($subject);
 
         $subject->processCmdmap_preProcess('delete', 'pages', 5, 1, $dataHandler);
         $subject->processCmdmap_deleteAction('pages', 5, ['uid' => 5], $handled, $dataHandler);
