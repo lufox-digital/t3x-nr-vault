@@ -437,10 +437,10 @@ v4: chapter 10 (Malicious Code), chapter 14 (Configuration).*
         -   :ref:`adr-026-dns-rebinding-defence`
 
     *   -   Static analysis, security scanning and code review in CI
-        -   Shared ``security.yml`` (``composer audit`` +
-            **Opengrep** SAST on registry rules, blocking on WARNING+),
-            ``codeql.yml``, ``license-check.yml``,
-            ``dependency-review.yml``, ``fuzz.yml``. The in-repo
+        -   Shared ``security.yml`` (**Opengrep** SAST on registry rules,
+            blocking on WARNING+), ``php-checks.yml`` (``composer audit``,
+            licence check, fuzz suite), ``codeql.yml``,
+            ``dependency-review.yml``. The in-repo
             :file:`semgrep.yml` is **not** referenced by any workflow — see
             :ref:`auditor-evidence-ci`
         -   :file:`.github/workflows/checks.yml`;

@@ -403,7 +403,7 @@ the list below is what is actually declared here.
 
     *   -   Dependency vulnerability audit
         -   :file:`.github/workflows/checks.yml` → shared
-            ``security.yml``
+            ``php-checks.yml``
         -   ``composer audit`` with abandoned packages reported
 
     *   -   SAST
@@ -432,7 +432,7 @@ the list below is what is actually declared here.
             configured by :file:`.github/zizmor.yml`
 
     *   -   Fuzz testing
-        -   ``checks.yml`` → ``fuzz.yml``
+        -   ``checks.yml`` → shared ``php-checks.yml``
         -   Fuzz suite on every push, pull request, merge group and weekly
             schedule
 
@@ -441,7 +441,7 @@ the list below is what is actually declared here.
         -   Runs on pull requests
 
     *   -   Licence compliance
-        -   ``checks.yml`` → ``license-check.yml``
+        -   ``checks.yml`` → shared ``php-checks.yml``
         -   Dependency licences checked in CI
 
     *   -   OpenSSF Scorecard
