@@ -41,7 +41,7 @@ Our response targets, measured from the moment your report reaches us:
 | **Fix released — Critical or High** | **7 days** |
 | Fix released — Medium | 30 days |
 | Fix released — Low | next scheduled release |
-| Advisory published | with the fix, or earlier if the issue is already public |
+| Vulnerability described in the release notes or in an advisory | with the fix, or earlier if the issue is already public |
 
 The 7-day patch SLA for Critical and High severity is the commitment that
 matters most: this extension holds live credentials, so a working exploit is a
@@ -75,8 +75,8 @@ What is fast-tracked:
   unchanged: a second reviewer is requested where one is available, because a
   rushed crypto change is exactly the change that most needs a second pair of
   eyes, and a single maintainer may ship the fix once the gates below hold.
-- **Disclosure.** The advisory is drafted in parallel with the fix and published
-  with the release.
+- **Disclosure.** The description of the vulnerability, in the release notes or in
+  an advisory, is drafted in parallel with the fix and published with the release.
 
 What is **not** skipped, in any circumstance:
 
@@ -90,7 +90,7 @@ What is **not** skipped, in any circumstance:
 covers the reported vulnerability itself and anything of High/Critical severity
 surfaced by CodeQL, Opengrep, `composer audit`, or the evidence bundle at the
 release commit. If such a finding cannot be fixed in time, the release is held,
-or it ships with the finding documented in the advisory and a mitigation
+or it ships with the finding documented in the release notes or an advisory and a mitigation
 readers can apply — never silently.
 
 If an emergency release later proves incomplete, we treat the follow-up as a new

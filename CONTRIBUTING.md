@@ -258,7 +258,7 @@ Two rules follow from that:
   the bundle, from CodeQL or Opengrep, or from `composer audit`. See the
   emergency-release rules in
   [SECURITY.md](SECURITY.md#emergency-releases) for the one narrow exception
-  (a documented, mitigated finding published in the advisory) and how it is
+  (a documented, mitigated finding published in the release notes or an advisory) and how it is
   handled.
 
 Build a bundle locally with `composer ci:evidence`; verify the collector itself
