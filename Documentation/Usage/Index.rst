@@ -158,6 +158,35 @@ While TYPO3 deletes the page, its secrets lie at the root level and stay
 usable. If the delete fails, they get their page back, at the latest when PHP
 ends. A process that is killed in between leaves them at the root level.
 
+If the page is deleted but the vault cannot delete a secret, for example because
+an external store does not answer, the secret stays active. The delete is tried
+again at the next command map of the same request, whichever DataHandler runs
+it, and when PHP ends. The error message in the backend and the vault log name
+the secret. If it is still there afterwards, delete it by hand as described
+below.
+
+When PHP ends while the vault deletes a secret of the page, for example at a
+time limit, that secret can stay active without a message. Other secrets of the
+page that were not deleted yet can stay active too; the vault log names them.
+
+A secret also stays active when the delete of a page fails and another request
+deletes the subpage with the secret at the same moment. It is kept on purpose:
+nobody checked for that other delete whether its user may delete the secret.
+
+Such a secret lies on a deleted page, so the list module does not show it. The
+:guilabel:`Secrets` list of the vault module shows it to everybody who may read
+it, but does not name its page. Its owner or an administrator, with the right
+``tx_nrvault:secret.delete``, deletes it there;
+:ref:`vault:delete <command-delete>` works too. This query finds these secrets:
+
+..  code-block:: sql
+    :caption: Active secrets on deleted pages
+
+    SELECT s.identifier, s.pid
+    FROM tx_nrvault_secret s
+    INNER JOIN pages p ON p.uid = s.pid
+    WHERE s.deleted = 0 AND p.deleted = 1;
+
 A script has to delete such a page with a command map of the DataHandler. A
 direct call of ``DataHandler::deleteAction()`` is refused.
 

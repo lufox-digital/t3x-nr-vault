@@ -113,9 +113,10 @@ final class WorkspaceDiscardCleanup
      * workspace without calling the hook again, so the version is looked up
      * here. Nothing is deleted here: the vault fields of a version row are
      * only collected, and processCmdmap_postProcess() of the same DataHandler
-     * deletes a secret once no row of the table holds the identifier any more,
-     * the version row included. A version that shares the live record's
-     * secret therefore leaves it alone, and so does a discard core refused.
+     * deletes a secret once no row of the table holds the identifier in the
+     * same field any more, the version row included. A version that shares the
+     * live record's secret therefore leaves it alone, and so does a discard
+     * core refused.
      *
      * A discard while no DataHandler command map is being processed is not
      * collected: no processCmdmap_postProcess() would settle it, and its

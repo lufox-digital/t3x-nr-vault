@@ -2035,9 +2035,9 @@ final class FlexFormVaultHook
 
     /**
      * Delete the secret of a version that was published over a live secret or
-     * discarded, unless a row of the table still holds it: the live record
-     * shares it, or core refused to remove the version. A lookup that fails
-     * keeps the secret.
+     * discarded, unless a row of the table still holds it in the same column:
+     * the live record shares it, or core refused to remove the version. A
+     * lookup that fails keeps the secret.
      *
      * A second guard beside the foreign-identifier refusal at save (#672): the
      * secret is deleted only when its stored record link names this table, this
