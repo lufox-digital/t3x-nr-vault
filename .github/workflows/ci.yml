@@ -45,6 +45,13 @@ jobs:
          {"php":"8.2","typo3":"^13.4","db":"postgres","image":"ghcr.io/netresearch/ci-mirror/postgres:17-alpine"},
          {"php":"8.5","typo3":"^14.3","db":"mariadb","image":"ghcr.io/netresearch/ci-mirror/mariadb:12.3"}]
       compact-jobs: true
+      # Functional coverage makes the functional suite several times slower, so
+      # only some cells collect it. A pull request runs PHP 8.2 and 8.6; Xdebug
+      # is a pre-release on 8.6, so 8.2 collects. The merge queue collects on
+      # PHP 8.4 for both TYPO3 versions, and every other event on all cells.
+      functional-coverage-php-versions: >-
+        ${{ github.event_name == 'pull_request' && '["8.2"]'
+        || github.event_name == 'merge_group' && '["8.4"]' || '' }}
       upload-docs-artifact: true
       # Repo-specific checks (composer ci:test:repo: arch + doc-cli + its
       # self-test + the evidence-collector self-test). All four are static
