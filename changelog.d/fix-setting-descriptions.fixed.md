@@ -1,0 +1,1 @@
+- The extension configuration shows the whole description of each setting. TYPO3 cut nine of them at the first semicolon.
