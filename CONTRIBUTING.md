@@ -311,7 +311,7 @@ This extension follows the organisation-wide Lufox policies:
 - [Roadmap](https://github.com/lufox-digital/.github/blob/main/ROADMAP.md): planned and excluded work for the next twelve months.
 - [Handling of dependency and code analysis findings](https://github.com/lufox-digital/.github/blob/main/SECURITY.md#handling-of-dependency-and-code-analysis-findings): which vulnerability, licence and static-analysis findings must be fixed, by when, and how exceptions are recorded. It applies here in addition to this repository's [SECURITY.md](SECURITY.md#emergency-releases), which adds that a release does not ship with an unresolved High or Critical finding.
 - [Secret management](https://github.com/lufox-digital/.github/blob/main/SECURITY.md#secret-management): where CI and release credentials are stored, who may use them, how committed secrets are detected, and when secrets are rotated.
-- [Access roster](https://github.com/lufox-digital/.github/blob/main/docs/access-roster.md): the people and teams with administrative or write access to this repository.
+- [Access roster](https://github.com/lufox-digital/.github/blob/main/docs/access-roster.md): the accounts with administrative or write access to this repository.
 
 Checks that the workflows in `.github/workflows/` run on pull requests:
 
