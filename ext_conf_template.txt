@@ -23,10 +23,10 @@ masterKeySource = NR_VAULT_MASTER_KEY
 ### ENCRYPTION ###
 ###################
 
-# cat=Encryption; type=boolean; label=Prefer XChaCha20-Poly1305 (legacy secrets only): Algorithm selection for secrets stored before the per-secret algorithm marker existed (encryption version 1). New secrets record their algorithm explicitly; see encryptionAlgorithm.
+# cat=Encryption; type=boolean; label=Prefer XChaCha20-Poly1305 (legacy secrets only): Algorithm selection for secrets stored before the per-secret algorithm marker existed (encryption version 1). New secrets record their algorithm explicitly. See encryptionAlgorithm.
 preferXChaCha20 = 0
 
-# cat=Encryption; type=string; label=Encryption Algorithm for new secrets: AEAD algorithm recorded per secret at encrypt time. Empty = XChaCha20-Poly1305 (recommended; available on every host, 24-byte nonce). Set to "aes256gcm" only on hosts with hardware AES support. Unknown or unavailable values make encryption fail loudly.
+# cat=Encryption; type=string; label=Encryption Algorithm for new secrets: AEAD algorithm recorded per secret at encrypt time. Empty = XChaCha20-Poly1305 (recommended, available on every host, 24-byte nonce). Set to "aes256gcm" only on hosts with hardware AES support. Unknown or unavailable values make encryption fail loudly.
 encryptionAlgorithm =
 
 #################
@@ -45,22 +45,22 @@ cliAccessGroups =
 # cat=Security; type=string; label=CLI Allowed Operations: Comma-separated operation permissions the unattributed CLI actor may hold when "allowCliAccess" is on. High-risk operations (secret.reveal, secret.delete, secret.manage_policy, audit.view, audit.export, master_key.rotate, vault.configure) are excluded by default - add them explicitly only where the deployment genuinely needs them, or prefer a named technical actor (TechnicalActorContext::runAs()).
 cliAllowedOperations = secret.use,secret.create,secret.rotate
 
-# cat=Security; type=int+; label=Provisioning Backend User: UID of the technical backend user that "vault:store --as-provisioner" acts as. Lets an unattended deployment write a secret without switching on the unattributed CLI actor: the user needs no admin flag, only a group carrying the tx_nrvault:secret.create permission option, plus secret.rotate to replace an existing value, secret.manage_policy to change the --groups of an existing secret and read access to merge --metadata into an existing one, each only where the deployment needs it; the grant stays on one identity and every write is attributed to it in the audit log. The UID is read from here and never from the command line - a flag that took it as an argument would be an impersonation primitive for anyone with a shell. 0 disables the option.
+# cat=Security; type=int+; label=Provisioning Backend User: UID of the technical backend user that "vault:store --as-provisioner" acts as. Lets an unattended deployment write a secret without switching on the unattributed CLI actor: the user needs no admin flag, only a group carrying the tx_nrvault:secret.create permission option, plus secret.rotate to replace an existing value, secret.manage_policy to change the --groups of an existing secret and read access to merge --metadata into an existing one, each only where the deployment needs it. The grant stays on one identity and every write is attributed to it in the audit log. The UID is read from here and never from the command line - a flag that took it as an argument would be an impersonation primitive for anyone with a shell. 0 disables the option.
 provisioningBeUserUid = 0
 
-# cat=Security; type=int+; label=Audit Verification Backend User: UID of the technical backend user that "vault:audit-verify --as-auditor" acts as. Lets a shell or a monitoring job verify the audit chain without adding audit.view to the CLI operation allowlist, which would also open reading the audit log (vault:audit) to every shell. Any shell can still run the verification. It reads no secret and writes no audit row; findings still go to the configured audit sinks. The user needs no admin flag, only a group carrying the tx_nrvault:audit.view permission option. Use a different user than the provisioning user. The UID is read from here and never from the command line. 0 disables the option.
+# cat=Security; type=int+; label=Audit Verification Backend User: UID of the technical backend user that "vault:audit-verify --as-auditor" acts as. Lets a shell or a monitoring job verify the audit chain without adding audit.view to the CLI operation allowlist, which would also open reading the audit log (vault:audit) to every shell. Any shell can still run the verification. It reads no secret and writes no audit row. Findings still go to the configured audit sinks. The user needs no admin flag, only a group carrying the tx_nrvault:audit.view permission option. Use a different user than the provisioning user. The UID is read from here and never from the command line. 0 disables the option.
 auditorBeUserUid = 0
 
-# cat=Security; type=int+; label=Audit Reader Backend User: UID of the technical backend user that "vault:audit --as-audit-reader" acts as, for listing, verifying and exporting the audit log from a shell. Opt-in and off by default: once set, every shell that can run the TYPO3 CLI can read the audit log as this user, and export it if the user also holds audit.export. The permission checks still apply to this user: a group carrying tx_nrvault:audit.view for listing and --verify, tx_nrvault:audit.export for --export; no admin flag. --reset-anchor is never run as this user. A separate setting from the audit verification user, which opens the verification only. The UID is read from here and never from the command line. 0 disables the option.
+# cat=Security; type=int+; label=Audit Reader Backend User: UID of the technical backend user that "vault:audit --as-audit-reader" acts as, for listing, verifying and exporting the audit log from a shell. Opt-in and off by default: once set, every shell that can run the TYPO3 CLI can read the audit log as this user, and export it if the user also holds audit.export. The permission checks still apply to this user: a group carrying tx_nrvault:audit.view for listing and --verify, tx_nrvault:audit.export for --export. The user needs no admin flag. --reset-anchor is never run as this user. A separate setting from the audit verification user, which opens the verification only. The UID is read from here and never from the command line. 0 disables the option.
 auditReaderBeUserUid = 0
 
-# cat=Security; type=int+; label=Audit Retention Policy (days): Advisory policy reported by vault:doctor (0 = unlimited). No automatic purge is implemented; changing this value does not delete audit entries.
+# cat=Security; type=int+; label=Audit Retention Policy (days): Advisory policy reported by vault:doctor (0 = unlimited). No automatic purge is implemented. Changing this value does not delete audit entries.
 auditLogRetention = 365
 
 # cat=Security; type=boolean; label=Audit Read Operations: Log every secret read to the audit log. Disable for high-throughput scenarios where read logging is not required.
 auditReads = 1
 
-# cat=Security; type=boolean; label=Disable Admin Override (Hardened profile only): Remove the unconditional "admins and system maintainers may do anything" bypass — both the operation permissions and the per-secret read/write/delete tiers. Admins then need the same group grants as everyone else and can only read secrets they own or share a group with. Requires securityProfile = hardened; in the standard profile this flag has no effect (lockout guard). Recover full admin power for a time-boxed, audited window with "vault:break-glass --activate". Pin the value out of admin reach in config/system/additional.php via $GLOBALS['TYPO3_CONF_VARS']['SYS']['nrVault']['disableAdminOverride'].
+# cat=Security; type=boolean; label=Disable Admin Override (Hardened profile only): Remove the unconditional "admins and system maintainers may do anything" bypass — both the operation permissions and the per-secret read/write/delete tiers. Admins then need the same group grants as everyone else and can only read secrets they own or share a group with. Requires securityProfile = hardened. In the standard profile this flag has no effect (lockout guard). Recover full admin power for a time-boxed, audited window with "vault:break-glass --activate". Pin the value out of admin reach in config/system/additional.php via $GLOBALS['TYPO3_CONF_VARS']['SYS']['nrVault']['disableAdminOverride'].
 disableAdminOverride = 0
 
 # cat=Security; type=boolean; label=Legacy CLI Placeholder Resolution: Restore the pre-hardening CLI behaviour in which every frontend-accessible %vault(id)% placeholder resolves on the command line, whoever authored it. Off by default - the CLI enforces the same allow-set as a frontend request, so an identifier must be published in TypoScript setup, in site configuration, via plugin.tx_nrvault.frontendResolvableIdentifiers, or via FrontendPlaceholderPolicyInterface::allowIdentifier(). Turn this on only where an internal render job (scheduler, Symfony Messenger) genuinely needs the old behaviour: "scheduler:run" authenticates the _cli_ admin user, so the admin bypass grants the read and this allow-set is the only remaining gate on editor-authored content. Pin the value out of admin reach in config/system/additional.php via $GLOBALS['TYPO3_CONF_VARS']['SYS']['nrVault']['frontendPlaceholderLegacyCli'].
@@ -123,7 +123,7 @@ hashicorp.authMethod = token
 # cat=HashiCorp Vault; type=string; label=Token: Vault token (only for token auth method). Prefer the environment variable named in hashicorp.tokenEnvVar — a token stored here is readable in the Install Tool and lands in configuration exports.
 hashicorp.token =
 
-# cat=HashiCorp Vault; type=string; label=Token Environment Variable: Name of the environment variable holding the Vault token. Read in preference to hashicorp.token. Transit always permits VAULT_TOKEN; custom Transit names must also be comma-allowlisted in the deployment environment variable NR_VAULT_TRANSIT_TOKEN_ENV_VARS.
+# cat=HashiCorp Vault; type=string; label=Token Environment Variable: Name of the environment variable holding the Vault token. Read in preference to hashicorp.token. Transit always permits VAULT_TOKEN. Custom Transit names must also be comma-allowlisted in the deployment environment variable NR_VAULT_TRANSIT_TOKEN_ENV_VARS.
 hashicorp.tokenEnvVar = VAULT_TOKEN
 
 # cat=HashiCorp Vault; type=string; label=AppRole Mount: Mount path of the AppRole auth method (without /v1/auth/). Storage adapter only.
@@ -165,7 +165,7 @@ hashicorp.transitWrappedKeyPath =
 # cat=AWS Secrets Manager; type=string; label=AWS Region: AWS region for Secrets Manager (e.g., eu-central-1). Required.
 aws.region =
 
-# cat=AWS Secrets Manager; type=string; label=Secret Prefix: Prefix of every secret name in AWS Secrets Manager. Slashes at both ends are ignored; the name is <prefix>/<identifier>, with ":" in an identifier written as "+". Scope the IAM policy to it.
+# cat=AWS Secrets Manager; type=string; label=Secret Prefix: Prefix of every secret name in AWS Secrets Manager. Slashes at both ends are ignored. The name is <prefix>/<identifier>, with ":" in an identifier written as "+". Scope the IAM policy to it.
 aws.secretPrefix = typo3/
 
 # cat=AWS Secrets Manager; type=string; label=Endpoint URL: Optional custom endpoint (a compatible service or a VPC endpoint), as a bare origin such as https://secretsmanager.vpce.example.com. Empty uses the regional AWS endpoint. https is required unless aws.allowInsecureHttp is on. AWS_ENDPOINT_URL* environment variables are ignored.
