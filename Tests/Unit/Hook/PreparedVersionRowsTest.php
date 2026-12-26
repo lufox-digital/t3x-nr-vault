@@ -74,6 +74,40 @@ final class PreparedVersionRowsTest extends TestCase
     }
 
     /**
+     * A later write of the version wins over what it held before the publish.
+     */
+    #[Test]
+    public function aPreparedRowTellsWhatItHeldUntilItIsWrittenAgain(): void
+    {
+        $subject = new PreparedVersionRows(self::createStub(ConnectionPool::class), self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class));
+        $subject->write(self::createStub(DataHandler::class), self::TABLE, 8, 7, 1, 'api_key', 'held', ['held'], 'written');
+
+        self::assertSame('held', $subject->heldBy(self::TABLE, 8, 'api_key', 'written'));
+        self::assertSame('later', $subject->heldBy(self::TABLE, 8, 'api_key', 'later'));
+        self::assertSame('written', $subject->heldBy(self::TABLE, 9, 'api_key', 'written'), 'Another version');
+        self::assertSame('written', $subject->heldBy(self::TABLE, 8, 'other_key', 'written'), 'Another field');
+    }
+
+    /**
+     * The version is published again although it could not be put back.
+     */
+    #[Test]
+    public function aRepeatedPreparationKeepsAWriteThatCameSince(): void
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->expects(self::once())->method('update')->with(self::TABLE, ['api_key' => 'live-2'], ['uid' => 8, 'api_key' => 'live-1'])->willReturn(0);
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+        $subject     = new PreparedVersionRows($pool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class));
+        $dataHandler = self::createStub(DataHandler::class);
+
+        self::assertTrue($subject->write($dataHandler, self::TABLE, 8, 7, 1, 'api_key', 'held', ['held'], 'live-1', 'live-1'), 'The column holds the value already');
+        self::assertSame('held', $subject->heldBy(self::TABLE, 8, 'api_key', 'live-1'));
+        self::assertFalse($subject->write($dataHandler, self::TABLE, 8, 7, 1, 'api_key', 'held', ['held'], 'live-2', 'live-1'));
+        self::assertSame('live-2', $subject->heldBy(self::TABLE, 8, 'api_key', 'live-2'), 'Nothing is noted for the later write');
+    }
+
+    /**
      * A row whose publish removed the version is not written to later.
      */
     #[Test]

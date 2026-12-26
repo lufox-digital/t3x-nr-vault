@@ -14,6 +14,7 @@ use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\CallbackDataHandlerHook;
+use Netresearch\NrVault\Tests\Functional\Fixtures\QueryRecorder\QueryRecordingMiddleware;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -56,6 +57,21 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     /** @var list<string> */
     protected array $coreExtensionsToLoad = ['backend', 'frontend', 'scheduler', 'workspaces'];
 
+    /** @var array<string, mixed> */
+    protected array $configurationToUseInTestInstance = [
+        'DB' => [
+            'Connections' => [
+                'Default' => [
+                    'driverMiddlewares' => [
+                        'nr-vault-test-query-recorder' => [
+                            'target' => QueryRecordingMiddleware::class,
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ];
+
     protected ?string $backendUserFixture = null;
 
     protected ?int $backendUserUid = null;
@@ -84,8 +100,10 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
 
     protected function tearDown(): void
     {
-        CallbackDataHandlerHook::$onDelete     = null;
-        CallbackDataHandlerHook::$afterCommand = null;
+        CallbackDataHandlerHook::$onDelete        = null;
+        CallbackDataHandlerHook::$afterCommand    = null;
+        CallbackDataHandlerHook::$beforeCommand   = null;
+        QueryRecordingMiddleware::$refusedPattern = null;
 
         try {
             self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid(), 'The audit chain must verify after the scenario');
@@ -468,6 +486,117 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * The vault cannot delete the secret when the command ends. The next command
+     * map of the DataHandler tries again.
+     */
+    #[Test]
+    public function aSecretThatCouldNotBeDeletedWithItsPageIsDeletedLater(): void
+    {
+        $this->secretOn(self::PAGE, 'on_page');
+
+        $dataHandler = $this->deletePageWhileTheVaultFails(self::PAGE);
+
+        self::assertSame(1, $this->countRows('pages', ['uid' => self::PAGE, 'deleted' => 1]));
+        self::assertTrue($this->vault()->exists('on_page'), 'The first delete failed');
+        self::assertStringContainsString('The vault secret "on_page" could not be deleted with its page', $this->errorsOf($dataHandler));
+        self::assertStringContainsString('delete it by hand', $this->errorsOf($dataHandler));
+
+        $dataHandler->start([], []);
+        $dataHandler->process_cmdmap();
+
+        self::assertFalse($this->vault()->exists('on_page'));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+    }
+
+    /**
+     * The command that took the secret has ended, so any later command map
+     * tries again, also while its DataHandler is still there.
+     */
+    #[Test]
+    public function aCommandMapOfAnotherDataHandlerDeletesTheSecretToo(): void
+    {
+        $this->secretOn(self::PAGE, 'on_page');
+        $failed = $this->deletePageWhileTheVaultFails(self::PAGE);
+        self::assertTrue($this->vault()->exists('on_page'), 'The first delete failed');
+
+        $this->process([], []);
+
+        self::assertNotSame([], $failed->cmdmap, 'The first DataHandler is still referenced');
+        self::assertFalse($this->vault()->exists('on_page'));
+        self::assertSame(1, $this->audited('on_page', 'delete', 1));
+    }
+
+    /**
+     * Core kept the page of the first command, and what became of the pages
+     * could not be read then. The secret stays due while the subpage it lies on
+     * is deleted by a command of its own.
+     */
+    #[Test]
+    public function aSecretDueFromAnEarlierCommandGoesWithThePageDeletedNow(): void
+    {
+        $this->secretOn(self::SUBPAGE, 'on_subpage');
+        $this->connection(self::TABLE)->update(self::TABLE, ['owner_uid' => self::EDITOR], ['identifier' => 'on_subpage']);
+        $this->insert('pages', ['uid' => 103, 'pid' => self::PAGE, 'title' => 'Locked', 'doktype' => 254, 'perms_userid' => 1, 'perms_groupid' => self::GROUP, 'perms_user' => 31, 'perms_group' => 1, 'perms_everybody' => 0]);
+        $this->setUpBackendUser(self::EDITOR);
+        $this->callBackFirst();
+        CallbackDataHandlerHook::$afterCommand = static function (): void {
+            QueryRecordingMiddleware::refuse('/^SELECT\W+uid\W+pid\W+deleted\W+FROM\W+pages\W/i');
+        };
+        $failed = $this->process([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+        self::assertStringContainsString('could not be deleted with its page', $this->errorsOf($failed));
+        self::assertSame(0, $this->countRows('pages', ['deleted' => 1]), 'Core kept the pages');
+        CallbackDataHandlerHook::$beforeCommand = static function (): void {
+            QueryRecordingMiddleware::$refusedPattern = null;
+        };
+
+        $this->process([], ['pages' => [self::SUBPAGE => ['delete' => 1]]]);
+
+        self::assertNull(CallbackDataHandlerHook::$beforeCommand, 'The try before the command failed too');
+        self::assertSame(1, $this->countRows('pages', ['uid' => self::SUBPAGE, 'deleted' => 1]));
+        self::assertSame(0, $this->countRows('pages', ['uid' => self::PAGE, 'deleted' => 1]));
+        self::assertFalse($this->vault()->exists('on_subpage'));
+        self::assertSame(1, $this->audited('on_subpage', 'delete', 1));
+    }
+
+    /**
+     * The other way round: the page of the first command is gone, and the
+     * delete of the page above throws.
+     */
+    #[Test]
+    public function aSecretDueFromAnEarlierCommandGoesAlthoughThePageAboveIsKept(): void
+    {
+        $this->secretOn(self::SUBPAGE, 'on_subpage');
+        $callbacksLast = $GLOBALS['TYPO3_CONF_VARS'];
+        $this->deletePageWhileTheVaultFails(self::SUBPAGE);
+        $GLOBALS['TYPO3_CONF_VARS'] = $callbacksLast;
+        $this->renameAuditTable(self::AUDIT_TABLE, 'audit_away');
+        CallbackDataHandlerHook::$beforeCommand = function (): void {
+            $this->renameAuditTable('audit_away', self::AUDIT_TABLE);
+        };
+        CallbackDataHandlerHook::$onDelete = static function (): never {
+            throw new UnexpectedValueException('The delete failed', 1798052511);
+        };
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $dataHandler->start([], ['pages' => [self::PAGE => ['delete' => 1]]]);
+        $failure = 0;
+
+        try {
+            $dataHandler->process_cmdmap();
+        } catch (UnexpectedValueException $e) {
+            $failure = $e->getCode();
+        }
+
+        self::assertSame(1798052511, $failure);
+        self::assertSame(0, $this->rowOf('on_subpage')['pid'] ?? null, 'The try before the command failed too, and the second command took the secret');
+        $dataHandler->start([], []);
+        $dataHandler->process_cmdmap();
+
+        self::assertSame(0, $this->countRows('pages', ['uid' => self::PAGE, 'deleted' => 1]));
+        self::assertFalse($this->vault()->exists('on_subpage'));
+        self::assertSame(1, $this->audited('on_subpage', 'delete', 1));
+    }
+
+    /**
      * The secret lies on its page again before the command ends. The page takes
      * it along, also when it is disabled.
      */
@@ -504,11 +633,11 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
      */
     #[Test]
     #[DataProvider('pagesAtTheEndOfARequest')]
-    public function theEndOfTheRequestSettlesTheSecret(bool $pageIsDeleted): void
+    public function theEndOfTheRequestSettlesTheSecret(bool $pageIsDeleted, string $state): void
     {
         $this->secretOn(self::PAGE, 'on_page');
 
-        $process = new Process([PHP_BINARY, __DIR__ . '/Fixtures/failed-page-delete-worker.php', dirname(__DIR__, 3) . '/.Build/vendor/autoload.php', $this->instancePath, (string) self::PAGE, $pageIsDeleted ? '1' : '0'], env: getenv());
+        $process = new Process([PHP_BINARY, __DIR__ . '/Fixtures/failed-page-delete-worker.php', dirname(__DIR__, 3) . '/.Build/vendor/autoload.php', $this->instancePath, (string) self::PAGE, $state], env: getenv());
         $process->run();
 
         $output = $process->getOutput() . $process->getErrorOutput();
@@ -520,12 +649,36 @@ final class SecretsOnPagesTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * @return iterable<string, array{bool}>
+     * @return iterable<string, array{bool, string}>
      */
     public static function pagesAtTheEndOfARequest(): iterable
     {
-        yield 'a page that is still there' => [false];
-        yield 'a deleted page' => [true];
+        yield 'a page that is still there' => [false, 'kept'];
+        yield 'a deleted page' => [true, 'deleted'];
+        yield 'a deleted page whose secret could not be deleted' => [true, 'failed'];
+    }
+
+    /**
+     * No change of the vault can be audited when the command ends, so the vault
+     * refuses it.
+     */
+    private function deletePageWhileTheVaultFails(int $page): DataHandler
+    {
+        $this->callBackFirst();
+        CallbackDataHandlerHook::$afterCommand = function (): void {
+            $this->renameAuditTable(self::AUDIT_TABLE, 'audit_away');
+        };
+
+        try {
+            return $this->process([], ['pages' => [$page => ['delete' => 1]]]);
+        } finally {
+            $this->renameAuditTable('audit_away', self::AUDIT_TABLE);
+        }
+    }
+
+    private function renameAuditTable(string $from, string $to): void
+    {
+        $this->connection(self::AUDIT_TABLE)->executeStatement('ALTER TABLE ' . $from . ' RENAME TO ' . $to);
     }
 
     /**

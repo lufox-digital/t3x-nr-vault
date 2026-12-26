@@ -16,7 +16,8 @@ use TYPO3\TestingFramework\Core\Testbase;
 /*
  * A request that ends while the secrets of a page lie at the root level. Run by
  * SecretsOnPagesTest with the autoload file, the test instance, the uid of the
- * page and whether the page is deleted before the end.
+ * page and what became of the page before the end: "kept", "deleted", or
+ * "failed" where the vault could not delete the secret after the command.
  */
 $arguments = $_SERVER['argv'] ?? null;
 if (!is_array($arguments) || !is_string($arguments[1] ?? null) || !is_string($arguments[2] ?? null) || $arguments[2] === '' || !is_numeric($arguments[3] ?? null)) {
@@ -51,8 +52,17 @@ $hook->processCmdmap_preProcess('delete', 'pages', $page, 1, $dataHandler);
 $hook->processCmdmap_deleteAction('pages', $page, ['uid' => $page], $handled, $dataHandler);
 $connection = $container->get(ConnectionPool::class)->getConnectionForTable('tx_nrvault_secret');
 echo $connection->count('uid', 'tx_nrvault_secret', ['identifier' => 'on_page', 'pid' => 0]) === 1 ? "at the root level\n" : "not taken\n";
-if (($arguments[4] ?? '') === '1') {
+if (($arguments[4] ?? '') !== 'kept') {
     $connection->update('pages', ['deleted' => 1], ['uid' => $page]);
+}
+
+if (($arguments[4] ?? '') === 'failed') {
+    $connection->executeStatement('ALTER TABLE tx_nrvault_audit_log RENAME TO audit_away');
+    $hook->processCmdmap_postProcess('delete', 'pages', $page, 1, $dataHandler);
+    $connection->executeStatement('ALTER TABLE audit_away RENAME TO tx_nrvault_audit_log');
+    if ($connection->count('uid', 'tx_nrvault_secret', ['identifier' => 'on_page', 'deleted' => 0]) !== 1) {
+        throw new UnexpectedValueException('The vault deleted the secret.', 1798225202);
+    }
 }
 
 throw new UnexpectedValueException('The delete failed', 1798052514);

@@ -18,6 +18,7 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\CallbackDataHandlerHook;
 use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
+use Netresearch\NrVault\Tests\Functional\Fixtures\QueryRecorder\QueryRecordingMiddleware;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -55,6 +56,8 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 
     private const FAILURE = 1798052501;
 
+    private const IDENTIFIER_PATTERN = '/[0-9a-f]{8}-[0-9a-f-]{27}/';
+
     /** @var list<string> */
     protected array $testExtensionsToLoad = [
         'netresearch/nr-vault',
@@ -66,6 +69,17 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 
     /** @var array<string, mixed> */
     protected array $configurationToUseInTestInstance = [
+        'DB' => [
+            'Connections' => [
+                'Default' => [
+                    'driverMiddlewares' => [
+                        'nr-vault-test-query-recorder' => [
+                            'target' => QueryRecordingMiddleware::class,
+                        ],
+                    ],
+                ],
+            ],
+        ],
         'SC_OPTIONS' => [
             't3lib/class.t3lib_tcemain.php' => [
                 'processCmdmapClass' => ['nr_vault_test_callback' => CallbackDataHandlerHook::class],
@@ -91,7 +105,8 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 
     protected function tearDown(): void
     {
-        CallbackDataHandlerHook::$beforeCommand = null;
+        CallbackDataHandlerHook::$beforeCommand   = null;
+        QueryRecordingMiddleware::$refusedPattern = null;
 
         try {
             self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid(), 'The audit chain must verify after the scenario');
@@ -130,6 +145,84 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         self::assertNotSame([], $failedDataHandler->cmdmap);
         self::assertSame('draft-value', $this->vaultService->retrieve($liveId));
         self::assertFalse($this->vaultService->exists($draftId));
+    }
+
+    /**
+     * The version could not be put back before it is published again, so its
+     * row still names the live secret.
+     */
+    #[Test]
+    public function aRepeatedPublishAppliesTheStagedChangeOfAVersionThatCouldNotBePutBack(): void
+    {
+        [$liveUid, $versionUid, $liveId, $draftId] = $this->createStagedDraft();
+        $failedDataHandler                         = $this->failPublish(self::TABLE, $liveUid, $versionUid);
+
+        $this->publishWithoutPuttingBack(self::TABLE, $liveUid, $versionUid);
+
+        self::assertNotSame([], $failedDataHandler->cmdmap);
+        self::assertSame($liveId, $this->columnOf(self::TABLE, $liveUid, 'api_key'));
+        self::assertSame('draft-value', $this->vaultService->retrieve($liveId), 'The staged change is applied');
+        self::assertFalse($this->vaultService->exists($draftId));
+    }
+
+    /**
+     * The workspace cleared the field, and the first publish could not read
+     * that. The version could not be put back since, so it names the live
+     * secret, and core publishes what it names. The live secret is deleted
+     * only when the column could be emptied after all.
+     */
+    #[Test]
+    #[DataProvider('outcomesOfEmptyingTheVersion')]
+    public function aRepeatedPublishNeverLeavesTheIdentifierOfADeletedSecret(?int $refusals): void
+    {
+        $liveUid = $this->createRecord(self::TABLE, ['api_key' => 'live-value']);
+        $liveId  = $this->columnOf(self::TABLE, $liveUid, 'api_key');
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => ['value' => '', '_vault_identifier' => $liveId, '_vault_checksum' => '']]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $versionUid = $this->versionOf(self::TABLE, $liveUid);
+        self::assertSame('', $this->columnOf(self::TABLE, $versionUid, 'api_key'));
+        QueryRecordingMiddleware::refuse('/^SELECT .*tx_nrvault_workspace_draft/i');
+        $failedDataHandler                        = $this->failPublish(self::TABLE, $liveUid, $versionUid);
+        QueryRecordingMiddleware::$refusedPattern = null;
+        self::assertSame($liveId, $this->columnOf(self::TABLE, $versionUid, 'api_key'), 'The failed publish left the prepared row');
+
+        $this->publishWithoutPuttingBack(self::TABLE, $liveUid, $versionUid, $refusals);
+
+        self::assertNotSame([], $failedDataHandler->cmdmap);
+        $isCleared = $refusals !== null;
+        self::assertSame($isCleared ? '' : $liveId, $this->columnOf(self::TABLE, $liveUid, 'api_key'));
+        self::assertSame(!$isCleared, $this->vaultService->exists($liveId));
+    }
+
+    /**
+     * Two tries to put the version back come before the publish reads it.
+     *
+     * @return iterable<string, array{int|null}>
+     */
+    public static function outcomesOfEmptyingTheVersion(): iterable
+    {
+        yield 'the version can be emptied' => [2];
+        yield 'the version cannot be emptied' => [null];
+    }
+
+    /**
+     * As for a TCA field. The secret the version held is deleted, because the
+     * live record keeps its own.
+     */
+    #[Test]
+    public function aRepeatedPublishSettlesAFlexFormVersionThatCouldNotBePutBack(): void
+    {
+        [$liveUid, $versionUid, $versionXml] = $this->createFlexVersion();
+        self::assertSame(1, preg_match(self::IDENTIFIER_PATTERN, $versionXml, $match));
+        $liveXml           = $this->columnOf(self::FLEX_TABLE, $liveUid, 'settings');
+        $failedDataHandler = $this->failPublish(self::FLEX_TABLE, $liveUid, $versionUid);
+
+        $this->publishWithoutPuttingBack(self::FLEX_TABLE, $liveUid, $versionUid);
+
+        self::assertNotSame([], $failedDataHandler->cmdmap);
+        self::assertSame($liveXml, $this->columnOf(self::FLEX_TABLE, $liveUid, 'settings'));
+        self::assertFalse($this->vaultService->exists($match[0]), 'No secret is left that no row holds');
     }
 
     /**
@@ -286,7 +379,7 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 
         self::assertNull(CallbackDataHandlerHook::$beforeCommand, 'The nested command ran');
         self::assertSame($liveValue, $this->columnOf($table, $liveUid, $column), 'The live record keeps its identifier');
-        preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $liveValue, $match);
+        preg_match(self::IDENTIFIER_PATTERN, $liveValue, $match);
         self::assertSame($isFlexForm ? 'live-value' : 'draft-value', $this->vaultService->retrieve($match[0] ?? ''));
     }
 
@@ -342,7 +435,7 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         $otherUid                            = $this->createRecord(self::TABLE, []);
         $this->failPublish(self::FLEX_TABLE, $liveUid, $versionUid);
         $prepared = $this->columnOf(self::FLEX_TABLE, $versionUid, 'settings');
-        self::assertSame(1, preg_match('/[0-9a-f]{8}-[0-9a-f-]{27}/', $versionXml, $match));
+        self::assertSame(1, preg_match(self::IDENTIFIER_PATTERN, $versionXml, $match));
         $this->vaultService->delete($match[0]);
 
         $this->actionService->deleteRecord(self::TABLE, $otherUid);
@@ -465,6 +558,22 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         } finally {
             $GLOBALS['BE_USER']->setWorkspace(0);
         }
+    }
+
+    /**
+     * Only the write that puts a version back asks for its workspace.
+     */
+    private function publishWithoutPuttingBack(string $table, int $liveUid, int $versionUid, ?int $refusals = null): void
+    {
+        QueryRecordingMiddleware::refuse('/^UPDATE\W+' . $table . '\W.* WHERE .*t3ver_wsid/i', $refusals);
+
+        try {
+            $this->publish($table, $liveUid, $versionUid);
+        } finally {
+            QueryRecordingMiddleware::$refusedPattern = null;
+        }
+
+        self::assertGreaterThan(0, QueryRecordingMiddleware::$refusals, 'The version could not be put back');
     }
 
     /**

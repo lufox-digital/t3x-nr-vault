@@ -53,8 +53,11 @@ final class PageSecretsHook
     /** @var WeakMap<DataHandler, int> commands begun and not yet ended */
     private WeakMap $commandsInProgress;
 
-    /** @var array<int, array{dataHandler: WeakReference<DataHandler>, identifier: string, page: int, pageWasDeleted: bool, command: array{page: int, pageWasDeleted: bool}}> secret uid => where it came from, and the page the command deletes */
+    /** @var array<int, array{dataHandler: WeakReference<DataHandler>|null, identifier: string, page: int, pageWasDeleted: bool, commands: list<array{page: int, pageWasDeleted: bool}>}> secret uid => whose command took it (null once settling it failed), where it came from, and the pages the commands delete */
     private array $taken = [];
+
+    /** @var array<int, true> uids of the secrets whose delete runs, around a nested settle() */
+    private array $deleting = [];
 
     private bool $settlesAtShutdown = false;
 
@@ -69,7 +72,8 @@ final class PageSecretsHook
     /**
      * A command map of $dataHandler starts. A command of this DataHandler, or
      * of one that PHP has freed, that left secrets at the root threw; the
-     * command of any other one may still run, around this one.
+     * command of any other one may still run, around this one. A secret that
+     * could not be settled once belongs to no running command.
      */
     public function processCmdmap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
@@ -207,17 +211,22 @@ final class PageSecretsHook
         $this->settleAtShutdown();
         $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
         foreach ($secrets as $uid => $secret) {
+            // A secret that is due from an earlier command goes when the page
+            // of either command is gone.
+            $due               = ($this->taken[$uid]['page'] ?? null) === $secret['page'] ? $this->taken[$uid] : ['commands' => []] + $secret;
+            $due['commands'][] = $command;
             // Noted first: putting back a secret that was not taken matches no row.
-            $this->taken[$uid] = ['dataHandler' => WeakReference::create($dataHandler), 'command' => $command] + $secret;
+            $this->taken[$uid] = ['dataHandler' => WeakReference::create($dataHandler)] + $due;
             $connection->update(self::TABLE, ['pid' => 0], ['uid' => $uid, 'pid' => $secret['page'], 'deleted' => 0]);
         }
     }
 
     /**
      * Put back what the ended commands of these DataHandlers took (null: of one
-     * that PHP has freed), and delete the secrets of the pages that are gone.
-     * All are put back first, because a delete takes much longer. One that
-     * cannot be put back stays noted for the next time this runs.
+     * that PHP has freed, and what an earlier run left), and delete the secrets
+     * of the pages that are gone. All are put back first, because a delete takes much
+     * longer. One that cannot be put back or deleted stays noted for the next
+     * time this runs.
      *
      * @param list<DataHandler|null>|null $owners null for all of them
      */
@@ -225,44 +234,51 @@ final class PageSecretsHook
     {
         $putBack = [];
         foreach ($this->taken as $uid => $secret) {
-            if ($owners !== null && !in_array($secret['dataHandler']->get(), $owners, true)) {
+            // A listener of a delete can start a command map that settles too.
+            if (isset($this->deleting[$uid]) || ($owners !== null && !in_array($secret['dataHandler']?->get(), $owners, true))) {
                 continue;
             }
 
             try {
                 $connection = $this->connectionPool->getConnectionForTable(self::TABLE);
-                if ($connection->update(self::TABLE, ['pid' => $secret['page']], ['uid' => $uid, 'pid' => 0]) === 0
-                    && $this->intOf($this->rowOf(self::TABLE, $uid) ?? [], 'pid') !== $secret['page']
-                ) {
-                    // Somebody moved it to another page meanwhile.
-                    unset($this->taken[$uid]);
-                    continue;
+                if ($connection->update(self::TABLE, ['pid' => $secret['page']], ['uid' => $uid, 'pid' => 0]) === 0) {
+                    $row = $this->rowOf(self::TABLE, $uid);
+                    if ($this->isDeleted($row) || $this->intOf($row ?? [], 'pid') !== $secret['page']) {
+                        // Somebody deleted it or moved it to another page meanwhile.
+                        unset($this->taken[$uid]);
+                        continue;
+                    }
                 }
 
                 $putBack[$uid] = $secret;
             } catch (Throwable $e) {
-                $this->reportUnsettled($e, $uid, $secret['identifier'], $dataHandler);
+                $this->reportUnsettled($e, $uid, $secret['identifier'], 'could not be put back on its page', $dataHandler);
             }
         }
 
         foreach ($putBack as $uid => $secret) {
-            // A listener of a delete can start a command map that settles too.
-            if (!isset($this->taken[$uid])) {
+            // A nested run settled it, or its delete runs around this one.
+            if (!isset($this->taken[$uid]) || isset($this->deleting[$uid])) {
                 continue;
             }
 
-            unset($this->taken[$uid]);
+            $this->deleting[$uid] = true;
 
             try {
                 // Another request can delete a subpage meanwhile, without a
-                // check of the vault. Only the page of the command was checked.
-                if ($this->isGone($secret['command']) && $this->isGone($secret)) {
+                // check of the vault. Only the page of a command was checked.
+                if ($this->isGone($secret) && $this->isAnyGone($secret['commands'])) {
                     $this->deleteWithItsPage($uid, $secret['identifier'], $dataHandler);
                 }
+
+                unset($this->taken[$uid]);
             } catch (SecretNotFoundException) {
                 // Its owner deleted it meanwhile.
+                unset($this->taken[$uid]);
             } catch (Throwable $e) {
-                $this->reportUnsettled($e, $uid, $secret['identifier'], $dataHandler);
+                $this->reportUnsettled($e, $uid, $secret['identifier'], 'could not be deleted with its page', $dataHandler);
+            } finally {
+                unset($this->deleting[$uid]);
             }
         }
     }
@@ -279,10 +295,33 @@ final class PageSecretsHook
         return $noted['pageWasDeleted'] ? $page === null : $this->isDeleted($page);
     }
 
-    private function reportUnsettled(Throwable $e, int $uid, string $identifier, ?DataHandler $dataHandler): void
+    /**
+     * @param list<array{page: int, pageWasDeleted: bool}> $commands
+     */
+    private function isAnyGone(array $commands): bool
     {
+        foreach ($commands as $command) {
+            if ($this->isGone($command)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Nobody knows here whether a later try follows, and the one at the end of
+     * the request reaches the vault log only. So each message says what is left
+     * to do.
+     */
+    private function reportUnsettled(Throwable $e, int $uid, string $identifier, string $outcome, ?DataHandler $dataHandler): void
+    {
+        if (isset($this->taken[$uid])) {
+            $this->taken[$uid]['dataHandler'] = null;
+        }
+
         $reference = $this->failureReporter->report($e, ['table' => self::TABLE, 'uid' => $uid, 'identifier' => $identifier, 'operation' => 'page_delete']);
-        $this->logError($dataHandler, self::TABLE, $uid, 'A vault secret could not be put back on its page or deleted with it: ' . $reference);
+        $this->logError($dataHandler, self::TABLE, $uid, sprintf('The vault secret "%s" %s: %s This is tried again until the request ends. If the page is deleted and the secret is still there afterwards, delete it by hand.', $identifier, $outcome, $reference));
     }
 
     private function deleteWithItsPage(int $uid, string $identifier, ?DataHandler $dataHandler): void
@@ -311,6 +350,7 @@ final class PageSecretsHook
      * An exception nobody catches, a time or memory limit and exit() all run
      * the shutdown functions, and no command runs any more by then. The
      * reference is weak, so a hook that is gone is not kept alive for them.
+     * A secret whose own delete they end is not tried again.
      */
     private function settleAtShutdown(): void
     {

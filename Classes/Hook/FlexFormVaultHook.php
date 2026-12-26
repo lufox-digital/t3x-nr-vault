@@ -1899,9 +1899,15 @@ final class FlexFormVaultHook
         TcaSchema $schema,
         DataHandler $dataHandler,
     ): void {
-        $liveXml    = $live[$column] ?? '';
-        $versionXml = $version[$column] ?? '';
-        if (!is_string($liveXml) || !is_string($versionXml) || $liveXml === $versionXml || $this->extractVaultIdentifiersFromXml($liveXml) === []) {
+        $liveXml   = $live[$column] ?? '';
+        $storedXml = $version[$column] ?? '';
+        if (!is_string($liveXml) || !is_string($storedXml)) {
+            return;
+        }
+
+        $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
+        $versionXml = $this->preparedVersionRows->heldBy($table, $versionUid, $column, $storedXml);
+        if ($liveXml === $versionXml || $this->extractVaultIdentifiersFromXml($liveXml) === []) {
             return;
         }
 
@@ -1967,9 +1973,13 @@ final class FlexFormVaultHook
             return;
         }
 
-        $versionUid = is_numeric($version['uid'] ?? null) ? (int) $version['uid'] : 0;
-        if ($newXml !== $versionXml) {
-            $this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $replaced, $newXml);
+        if ($newXml !== $versionXml
+            && !$this->preparedVersionRows->write($dataHandler, $table, $versionUid, is_numeric($live['uid'] ?? null) ? (int) $live['uid'] : 0, is_numeric($version['t3ver_wsid'] ?? null) ? (int) $version['t3ver_wsid'] : 0, $column, $versionXml, $replaced, $newXml, $storedXml)
+        ) {
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, $versionUid, 2, null, 1, 'FlexForm field "' . $column . '" of the version was changed while it was published. Check the secrets of this field in the live record.');
+
+            return;
         }
 
         $this->keptLiveFlexSecrets[$dataHandler] ??= [];
@@ -2025,9 +2035,9 @@ final class FlexFormVaultHook
 
     /**
      * Delete the secret of a version that was published over a live secret or
-     * discarded, unless a row of the table still holds it: the live record
-     * shares it, or core refused to remove the version. A lookup that fails
-     * keeps the secret.
+     * discarded, unless a row of the table still holds it in the same column:
+     * the live record shares it, or core refused to remove the version. A
+     * lookup that fails keeps the secret.
      *
      * A second guard beside the foreign-identifier refusal at save (#672): the
      * secret is deleted only when its stored record link names this table, this
