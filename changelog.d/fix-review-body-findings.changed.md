@@ -1,1 +1,0 @@
-- The security policy promises a description of each fixed vulnerability in the release notes or in an advisory, published with the fix. It promised an advisory in every case before. The times for a fix are unchanged (#714).
