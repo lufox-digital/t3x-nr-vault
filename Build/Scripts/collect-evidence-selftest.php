@@ -975,8 +975,8 @@ function selfTest(string $projectRoot): int
         selfTestAssert(str_contains($markdown, 'PASS'), 'EVIDENCE.md renders status labels');
         selfTestAssert(str_contains($markdown, '9.9.9'), 'EVIDENCE.md carries the version');
         selfTestAssert(
-            str_contains($markdown, "gh attestation verify <asset> --repo lufox-digital/t3x-nr-vault \\\n  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml\n"),
-            'EVIDENCE.md tells an auditor how to verify provenance, with the workflow that signs',
+            str_contains($markdown, "gh attestation verify <asset> --repo lufox-digital/t3x-nr-vault \\\n  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml \\\n  --source-ref refs/tags/<tag>\n"),
+            'EVIDENCE.md tells an auditor how to verify provenance, with the workflow that signs and the tag',
         );
         $absentMarkdown = renderMarkdown($absent);
         selfTestAssert(str_contains($absentMarkdown, 'ABSENT'), 'EVIDENCE.md renders ABSENT for missing producers');

@@ -1270,7 +1270,8 @@ function renderMarkdown(array $manifest): string
     $lines[] = '';
     $lines[] = '# Build provenance';
     $lines[] = 'gh attestation verify <asset> --repo lufox-digital/t3x-nr-vault \\';
-    $lines[] = '  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml';
+    $lines[] = '  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml \\';
+    $lines[] = '  --source-ref refs/tags/<tag>';
     $lines[] = '```';
     $lines[] = '';
 
