@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-29
+
+### Changed
+
+- The security policy promises a description of each fixed vulnerability in the release notes or in an advisory, published with the fix. It promised an advisory in every case before. The times for a fix are unchanged (#714).
+
+### Fixed
+
+- The commands that verify the build provenance of a release name the workflow that signs it and the tag of the release. Without the workflow, `gh attestation verify` rejected a genuine file. Without the tag, it accepts the file of an older release under a newer file name. This covers `SECURITY.md`, the auditor manual and the generated `EVIDENCE.md`.
+
+- When a page is deleted and the vault cannot delete a secret on it, for example because an external store does not answer, the delete is tried again at the next command of the request and when PHP ends. Before, it was tried once, and the secret stayed active on the deleted page. The error message names the secret, so it can be deleted by hand if every try fails.
+- A staged vault change is no longer lost when a publish fails, the version cannot be put back, and the same version is published again in the same request. The second publish kept the live secret without a message. For a FlexForm vault field, the secret the version held stayed in the vault although no record used it.
+
+- The extension configuration shows the whole description of each setting. TYPO3 cut nine of them at the first semicolon.
+
 ## [1.15.0] - 2026-12-24
 
 ### Upgrading from 1.14
@@ -2599,7 +2614,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...HEAD
+[1.15.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.2...v1.14.0
 [1.13.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.1...v1.13.2

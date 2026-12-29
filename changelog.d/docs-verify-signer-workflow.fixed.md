@@ -1,1 +1,0 @@
-- The commands that verify the build provenance of a release name the workflow that signs it and the tag of the release. Without the workflow, `gh attestation verify` rejected a genuine file. Without the tag, it accepts the file of an older release under a newer file name. This covers `SECURITY.md`, the auditor manual and the generated `EVIDENCE.md`.
