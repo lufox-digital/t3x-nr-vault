@@ -19,7 +19,6 @@ use Netresearch\NrVault\Audit\Sink\SyslogCallRecorder;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
-use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\Attributes\Test;
 
@@ -30,7 +29,6 @@ use PHPUnit\Framework\Attributes\Test;
  */
 #[CoversClass(SyslogAuditSink::class)]
 #[RunTestsInSeparateProcesses]
-#[PreserveGlobalState(false)]
 final class SyslogAuditSinkTest extends TestCase
 {
     protected function setUp(): void

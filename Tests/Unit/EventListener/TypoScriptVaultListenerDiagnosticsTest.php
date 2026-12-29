@@ -19,7 +19,6 @@ use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Log\AbstractLogger;
@@ -35,7 +34,6 @@ use function dirname;
 
 #[CoversClass(TypoScriptVaultListener::class)]
 #[RunTestsInSeparateProcesses]
-#[PreserveGlobalState(false)]
 final class TypoScriptVaultListenerDiagnosticsTest extends TestCase
 {
     #[Test]
