@@ -100,7 +100,7 @@ final class VaultControllerTest extends TestCase
 
         // Should import IconSize
         self::assertStringContainsString(
-            'use TYPO3\CMS\Core\Imaging\IconSize;',
+            'use ' . IconSize::class . ';',
             $controllerContent,
             'Controller should import IconSize class',
         );
