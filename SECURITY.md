@@ -353,7 +353,8 @@ cosign verify-blob \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   nr-vault-1.2.3.zip
 
-gh attestation verify nr-vault-1.2.3.zip --repo lufox-digital/t3x-nr-vault
+gh attestation verify nr-vault-1.2.3.zip --repo lufox-digital/t3x-nr-vault \
+  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml
 ```
 
 Releases made before the organisation rename (2026-12-04) are signed with the old identity `https://github.com/netresearch/…`, so the commands above reject them. Do not widen the patterns to the old name. Verify such a release against the immutable IDs of this repository (`1124082336`) and of our organisation and a signing time before the rename instead (route tested on 2026-12-04 with gh 2.106.0 on container images):

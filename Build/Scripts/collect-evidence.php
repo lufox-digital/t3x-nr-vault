@@ -1269,7 +1269,8 @@ function renderMarkdown(array $manifest): string
     $lines[] = 'sha256sum -c checksums.txt';
     $lines[] = '';
     $lines[] = '# Build provenance';
-    $lines[] = 'gh attestation verify <asset> --repo lufox-digital/t3x-nr-vault';
+    $lines[] = 'gh attestation verify <asset> --repo lufox-digital/t3x-nr-vault \\';
+    $lines[] = '  --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml';
     $lines[] = '```';
     $lines[] = '';
 

@@ -1,0 +1,1 @@
+- The commands that verify the build provenance of a release name the workflow that signs it. Without that name, `gh attestation verify` rejected a genuine file. This covers `SECURITY.md`, the auditor manual and the generated `EVIDENCE.md`.
