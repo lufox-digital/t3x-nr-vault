@@ -26,7 +26,6 @@ use Netresearch\NrVault\Utility\VaultFieldResolver;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -51,7 +50,6 @@ use function defined;
 #[CoversClass(FlexFormVaultHook::class)]
 #[AllowMockObjectsWithoutExpectations]
 #[RunTestsInSeparateProcesses]
-#[PreserveGlobalState(false)]
 final class FlexFormCopyLinkFailureTest extends TestCase
 {
     private const TABLE = 'tx_flex_copy_probe';

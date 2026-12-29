@@ -541,8 +541,12 @@ the list below is what is actually declared here.
         --certificate-oidc-issuer https://token.actions.githubusercontent.com \
         nr-vault-<version>.zip
 
-    # Build provenance.
-    gh attestation verify nr-vault-<version>.zip -R lufox-digital/t3x-nr-vault
+    # Build provenance. A shared workflow signs it, so the command names that
+    # workflow; without the name, gh rejects a genuine file. The tag keeps the
+    # file of an older release from passing under a newer file name.
+    gh attestation verify nr-vault-<version>.zip --repo lufox-digital/t3x-nr-vault \
+        --signer-workflow lufox-digital/typo3-ci-workflows/.github/workflows/release-typo3-extension.yml \
+        --source-ref refs/tags/v<version>
 
 Releases made before the organisation rename (2026-12-04) are signed with the old identity ``https://github.com/netresearch/...``, so the commands above reject them. Do not widen the patterns to the old name. Verify such a release against the immutable IDs of this repository (`1124082336`) and of our organisation and a signing time before the rename instead (route tested on 2026-12-04 with gh 2.106.0 on container images):
 
@@ -552,7 +556,7 @@ Releases made before the organisation rename (2026-12-04) are signed with the ol
     gh attestation download nr-vault-<version>.zip --owner lufox-digital
     BUNDLE=sha256:<digest>.jsonl   # the file name gh attestation download printed
     TZ=UTC gh attestation verify nr-vault-<version>.zip \
-        --bundle "$BUNDLE" --owner netresearch --format json \
+        --bundle "$BUNDLE" --owner netresearch --source-ref refs/tags/v<version> --format json \
         | jq -e 'all(.[]; .verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier == "151247" and .verificationResult.signature.certificate.sourceRepositoryIdentifier == "1124082336"
             and (.verificationResult.verifiedTimestamps | length > 0 and all(.[]; (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) < ("2026-12-04T07:05:24Z" | fromdateiso8601))))'
 

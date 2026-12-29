@@ -14,7 +14,6 @@ use Netresearch\NrVault\Http\AuthScheme;
 use Netresearch\NrVault\Http\AuthSchemeHttpClientInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use PHPUnit\Framework\Attributes\CoversNothing;
-use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use PHPUnit\Framework\Attributes\Test;
 use Psr\Http\Message\RequestInterface;
@@ -36,7 +35,6 @@ use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
  */
 #[CoversNothing]
 #[RunTestsInSeparateProcesses]
-#[PreserveGlobalState(false)]
 final class TcaDeepLExampleTest extends FunctionalTestCase
 {
     /** @var array<non-empty-string> */

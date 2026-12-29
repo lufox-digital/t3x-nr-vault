@@ -44,7 +44,6 @@ use Netresearch\NrVault\Tests\Unit\Http\Fixtures\TransferClockTicker;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -829,7 +828,6 @@ final class VaultHttpClientStreamingTest extends TestCase
 
     #[Test]
     #[RunInSeparateProcess]
-    #[PreserveGlobalState(false)]
     public function theHeadCountsAsProgressForTheIdleBound(): void
     {
         require_once self::TRANSFER_CLOCK_FIXTURE_PATH;
@@ -883,7 +881,6 @@ final class VaultHttpClientStreamingTest extends TestCase
 
     #[Test]
     #[RunInSeparateProcess]
-    #[PreserveGlobalState(false)]
     public function aRepeatedInterimHeadBuysNoTime(): void
     {
         require_once self::TRANSFER_CLOCK_FIXTURE_PATH;
@@ -978,7 +975,6 @@ final class VaultHttpClientStreamingTest extends TestCase
 
     #[Test]
     #[RunInSeparateProcess]
-    #[PreserveGlobalState(false)]
     public function aTrickleAfterAFinalHeadCompletesAlthoughAnInterimHeadCameFirst(): void
     {
         require_once self::TRANSFER_CLOCK_FIXTURE_PATH;
