@@ -235,7 +235,7 @@ final class ArchitectureTest
             ->classes(Selector::classname(Client::class))
             ->because(
                 'all outbound HTTP must flow through SecureHttpClientFactory; '
-                . 'instantiating GuzzleHttp\Client directly bypasses SSRF + '
+                . 'instantiating ' . Client::class . ' directly bypasses SSRF + '
                 . 'DNS-rebinding + no-redirect defences (PR #145)',
             );
     }
