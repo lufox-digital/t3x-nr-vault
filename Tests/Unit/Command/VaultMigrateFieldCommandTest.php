@@ -30,9 +30,11 @@ use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Input\StringInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Tester\CommandTester;
 use Throwable;
@@ -516,6 +518,26 @@ final class VaultMigrateFieldCommandTest extends TestCase
         self::assertStringContainsString(self::MSG_SECRETS_STORED, $this->commandTester->getDisplay());
     }
 
+    /**
+     * On the command line every option value is a string.
+     */
+    #[Test]
+    public function aBatchSizeFromTheCommandLineIsAccepted(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::exactly(2))->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([
+            ['uid' => 1, 'api_key' => 'secret1'],
+            ['uid' => 2, 'api_key' => 'secret2'],
+        ]);
+        $output = new BufferedOutput();
+        $input  = new StringInput('tx_myext_settings api_key --yes --batch-size=1');
+
+        $exitCode = (new VaultMigrateFieldCommand($this->vaultService, $this->connectionPool, $this->recordLinkFactory, $this->linkedSecretLookup()))->run($input, $output);
+
+        self::assertSame(0, $exitCode, $output->fetch());
+    }
+
     #[Test]
     public function displaysNextStepsAfterMigration(): void
     {
@@ -932,26 +954,23 @@ final class VaultMigrateFieldCommandTest extends TestCase
     // ------------------------------------------------------------------
 
     /**
-     * Batch size is typed `int` and asserted `>= 1`, so <= 0 input is a
-     * programmer error that must not silently pass. Non-numeric / <=0 input
-     * should be rejected either by Symfony option parsing or by the assert().
+     * A batch size that is no whole number of at least 1 is a user error and
+     * is rejected with a message before any DB work is done.
      */
     #[Test]
-    public function failsWithInvalidBatchSize(): void
+    #[TestWith([0])]
+    #[TestWith(['0'])]
+    #[TestWith(['-5'])]
+    #[TestWith(['ten'])]
+    #[TestWith(['1.5'])]
+    public function failsWithInvalidBatchSize(int|string $batchSize): void
     {
-        $this->mockTableAndFieldExist('api_key');
-        $this->mockQueryReturnsRecords([
-            ['uid' => 1, 'api_key' => 'secret'],
-        ]);
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
 
-        $this->expectException(Throwable::class);
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true, '--batch-size' => $batchSize]);
 
-        $this->commandTester->setInputs(['yes']);
-        $this->commandTester->execute([
-            'table'        => 'tx_myext_settings',
-            'field'        => 'api_key',
-            '--batch-size' => 0,
-        ]);
+        self::assertSame(1, $exitCode);
+        self::assertStringContainsString('--batch-size must be a whole number', $this->commandTester->getDisplay());
     }
 
     /**

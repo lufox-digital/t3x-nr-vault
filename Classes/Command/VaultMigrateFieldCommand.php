@@ -146,12 +146,17 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         $dryRun      = (bool) $input->getOption('dry-run');
-        $batchSize   = $input->getOption('batch-size');
+        $batchSize   = filter_var($input->getOption('batch-size'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $whereClause = $input->getOption('where');
         $force       = (bool) $input->getOption('force');
 
-        assert(is_int($batchSize) && $batchSize >= 1);
         assert($whereClause === null || is_string($whereClause));
+
+        if ($batchSize === false) {
+            $io->error('--batch-size must be a whole number of at least 1.');
+
+            return Command::FAILURE;
+        }
 
         $io->title('Vault Field Migration');
         $io->text([
