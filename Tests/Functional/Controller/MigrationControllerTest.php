@@ -29,6 +29,7 @@ use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use ReflectionClass;
@@ -599,6 +600,149 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * A second run with another identifier pattern (#610). The row holds the
+     * identifier the first pattern gave it. The secret's record link names
+     * the row, so the value is no plaintext: the row stays as it is and no
+     * second secret is created.
+     */
+    #[Test]
+    public function aSecondRunWithAnotherPatternLeavesTheMigratedRow(): void
+    {
+        $this->createMigrationFixtureTable();
+        $uid        = $this->insertFixtureRow('first-pattern-plaintext');
+        $identifier = self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__' . $uid;
+
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__{uid}');
+        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'api_{uid}');
+
+        self::assertSame([0, 1, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame($identifier, $this->fixtureValue($uid), 'The row keeps the identifier of the first run');
+        $vaultService = $this->get(VaultServiceInterface::class);
+        self::assertFalse($vaultService->exists('api_' . $uid), 'No second secret is created');
+        self::assertSame('first-pattern-plaintext', $vaultService->retrieve($identifier));
+    }
+
+    /**
+     * The record link counts, not the read access of the migrating user: a
+     * user who may not read the secret of the first run would otherwise
+     * store its identifier as a new secret.
+     */
+    #[Test]
+    public function aSecondRunByAUserWithoutReadAccessLeavesTheMigratedRow(): void
+    {
+        $this->createMigrationFixtureTable();
+        $uid = $this->insertFixtureRow('admin-plaintext');
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'admin_{uid}');
+        $this->get(ConnectionPool::class)->getConnectionForTable('be_groups')->update(
+            'be_groups',
+            ['custom_options' => 'tx_nrvault:vault.configure,tx_nrvault:secret.create,tx_nrvault:secret.use'],
+            ['uid' => 10],
+        );
+
+        $user = $this->setUpBackendUser(3);
+
+        try {
+            self::assertFalse($user->isAdmin());
+            self::assertSame([], $this->get(VaultServiceInterface::class)->list(), 'The user sees no secret');
+            $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'editor_{uid}');
+        } finally {
+            $this->setUpBackendUser(1);
+        }
+
+        self::assertSame([0, 1, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame('admin_' . $uid, $this->fixtureValue($uid));
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists('editor_' . $uid));
+    }
+
+    /**
+     * A column with a migrated and a new row: the new row is migrated with
+     * the new pattern, the migrated one keeps its identifier. The migrated
+     * row does not count towards the "pattern needs {uid}" limit either.
+     */
+    #[Test]
+    public function aSecondRunMigratesOnlyTheNewRowsOfAMixedColumn(): void
+    {
+        $this->createMigrationFixtureTable();
+        $migratedUid = $this->insertFixtureRow('old-plaintext');
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'old_{uid}');
+        $newUid = $this->insertFixtureRow('new-plaintext');
+
+        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'fixed_new_key');
+
+        self::assertSame([1, 1, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame(['old_' . $migratedUid, 'fixed_new_key'], [$this->fixtureValue($migratedUid), $this->fixtureValue($newUid)]);
+        $vaultService = $this->get(VaultServiceInterface::class);
+        self::assertSame('old-plaintext', $vaultService->retrieve('old_' . $migratedUid));
+        self::assertSame('new-plaintext', $vaultService->retrieve('fixed_new_key'));
+    }
+
+    /**
+     * The identifier of a deleted or disabled secret is no plaintext either:
+     * storing it would give the row a secret that holds an identifier.
+     */
+    #[Test]
+    #[TestWith(['deleted'])]
+    #[TestWith(['disabled'])]
+    public function aRowWhoseSecretIsNotAvailableKeepsItsIdentifier(string $state): void
+    {
+        $this->createMigrationFixtureTable();
+        $uid = $this->insertFixtureRow('gone-plaintext');
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'gone_{uid}');
+        $vaultService = $this->get(VaultServiceInterface::class);
+        if ($state === 'deleted') {
+            $vaultService->delete('gone_' . $uid, self::CLEANUP_REASON);
+        } else {
+            $vaultService->setEnabled('gone_' . $uid, false);
+        }
+
+        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'again_{uid}');
+
+        self::assertSame([0, 1, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame('gone_' . $uid, $this->fixtureValue($uid));
+        self::assertFalse($vaultService->exists('again_' . $uid));
+    }
+
+    /**
+     * Only a secret linked to the same table, column and row protects a
+     * value. A value that has the shape of an identifier, names the secret
+     * of another row or that of another column is migrated as plaintext.
+     */
+    #[Test]
+    public function aValueThatIsNoIdentifierOfItsOwnRowIsMigrated(): void
+    {
+        $this->createMigrationFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $firstUid   = $this->insertFixtureRow('first-plaintext');
+        $connection->update(self::FIXTURE_TABLE, [self::SECOND_COLUMN => 'other-column-plaintext'], ['uid' => $firstUid]);
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'own_{uid}');
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::SECOND_COLUMN, 'column_{uid}');
+
+        $values = [
+            'shape'        => self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__4711',
+            'other row'    => 'own_' . $firstUid,
+            'other column' => 'column_' . $firstUid,
+        ];
+        $uids = [];
+        foreach ($values as $name => $value) {
+            $uids[$name] = $this->insertFixtureRow($value);
+        }
+
+        // The first row now names the secret of its other column.
+        $connection->update(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'column_' . $firstUid], ['uid' => $firstUid]);
+        $values['own row, other column'] = 'column_' . $firstUid;
+        $uids['own row, other column']   = $firstUid;
+
+        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'new_{uid}');
+
+        self::assertSame([4, 0, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        $vaultService = $this->get(VaultServiceInterface::class);
+        foreach ($values as $name => $value) {
+            self::assertSame('new_' . $uids[$name], $this->fixtureValue($uids[$name]), $name);
+            self::assertSame($value, $vaultService->retrieve('new_' . $uids[$name]), $name);
+        }
+    }
+
+    /**
      * A migrated row does not count towards the "pattern needs {uid}" limit:
      * a fixed identifier that already sits in its row and one new row are a
      * single row to migrate. The new row then meets the taken identifier and
@@ -718,6 +862,46 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         $findings = $this->get(SecretDetectionServiceInterface::class)->scan();
 
         self::assertArrayHasKey('database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN, $findings);
+    }
+
+    /**
+     * A migrated column is no finding (#603): its values are the identifiers
+     * the migration gave its rows, which have no format of their own.
+     */
+    #[Test]
+    public function theScanDoesNotReportAMigratedColumn(): void
+    {
+        $this->createMigrationFixtureTable();
+        $this->registerFixtureTca();
+        $this->insertFixtureRow('migrated-plaintext', self::SECOND_COLUMN);
+        $findingKey = 'database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN;
+        self::assertArrayHasKey($findingKey, $this->get(SecretDetectionServiceInterface::class)->scan());
+
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::SECOND_COLUMN, self::FIXTURE_TABLE . '__' . self::SECOND_COLUMN . '__{uid}');
+
+        self::assertArrayNotHasKey($findingKey, $this->get(SecretDetectionServiceInterface::class)->scan());
+    }
+
+    /**
+     * Six migrated rows, one more than the scan samples, must not hide the
+     * plaintext of the row after them.
+     */
+    #[Test]
+    public function migratedRowsDoNotHidePlaintextFromTheScan(): void
+    {
+        $this->createMigrationFixtureTable();
+        $this->registerFixtureTca();
+        for ($i = 0; $i < 6; ++$i) {
+            $this->insertFixtureRow('migrated-plaintext-' . $i, self::SECOND_COLUMN);
+        }
+
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::SECOND_COLUMN, 'scan_{uid}');
+        $this->insertFixtureRow('late-plaintext', self::SECOND_COLUMN);
+
+        $finding = $this->get(SecretDetectionServiceInterface::class)->scan()['database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN] ?? null;
+
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame(1, $finding->plaintextCount);
     }
 
     /**
@@ -858,6 +1042,14 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
 
         /** @phpstan-ignore method.internal */
         $this->get(TcaSchemaFactory::class)->rebuild($tca);
+    }
+
+    private function insertFixtureRow(string $value, string $column = self::FIXTURE_COLUMN): int
+    {
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, [$column => $value]);
+
+        return (int) $connection->lastInsertId();
     }
 
     /**
