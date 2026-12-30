@@ -16,6 +16,7 @@ use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use TYPO3\CMS\Backend\Attribute\AsController;
 use TYPO3\CMS\Backend\Routing\UriBuilder as BackendUriBuilder;
+use TYPO3\CMS\Backend\Template\Components\Menu\Menu;
 use TYPO3\CMS\Backend\Template\Components\Menu\MenuItem;
 use TYPO3\CMS\Backend\Template\ModuleTemplate;
 use TYPO3\CMS\Backend\Template\ModuleTemplateFactory;
@@ -206,11 +207,12 @@ final readonly class OverviewController
     ): void {
         $lang         = $this->getLanguageService();
         $menuRegistry = $moduleTemplate->getDocHeaderComponent()->getMenuRegistry();
-        $menu         = $menuRegistry->makeMenu();
+        // MenuRegistry::makeMenu() and Menu::makeMenuItem() are deprecated in
+        // 14.3; core names makeInstance() as the replacement, which 13.4
+        // supports too.
+        $menu = GeneralUtility::makeInstance(Menu::class);
         $menu->setIdentifier('VaultOverviewMenu');
 
-        // Menu::makeMenuItem() is deprecated in 14.3; core names
-        // makeInstance(MenuItem::class) as the replacement, which 13.4 supports too.
         $dashboardItem = GeneralUtility::makeInstance(MenuItem::class)
             ->setTitle($lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:overview.tab.dashboard'))
             ->setHref((string) $this->backendUriBuilder->buildUriFromRoute(self::OVERVIEW_ROUTE));

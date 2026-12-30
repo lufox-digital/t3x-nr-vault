@@ -137,24 +137,6 @@ parameters:
 			path: ../Classes/Controller/MigrationController.php
 
 		-
-			rawMessage: '''
-				Call to deprecated method makeMenu() of class TYPO3\CMS\Backend\Template\Components\MenuRegistry:
-				since v14, will be removed in v15. Use GeneralUtility::makeInstance(Menu::class) directly or inject ComponentFactory and use createMenu().
-			'''
-			identifier: method.deprecated
-			count: 1
-			path: ../Classes/Controller/OverviewController.php
-
-		-
-			rawMessage: '''
-				Call to deprecated method makeMenuItem() of class TYPO3\CMS\Backend\Template\Components\Menu\Menu:
-				since v14, will be removed in v15. Use GeneralUtility::makeInstance(MenuItem::class) directly or inject ComponentFactory and use createMenuItem().
-			'''
-			identifier: method.deprecated
-			count: 2
-			path: ../Classes/Controller/OverviewController.php
-
-		-
 			rawMessage: 'Call to function array_filter() requires parameter #2 to be passed to avoid loose comparison semantics.'
 			identifier: arrayFilter.strict
 			count: 2
