@@ -1114,6 +1114,11 @@ record edited in between keeps the edit. A field that holds a
 ``%vault(<identifier>)%`` reference is not migrated, also not with
 ``--force``: the reference is no plaintext.
 
+A field that holds an identifier the migration module made from a pattern is
+left alone too, also with ``--force``. The record link of the secret has to
+name the same table and field. The output counts these records as "Already
+migrated". Records with a UUID identifier are left out without being counted.
+
 Hidden records and records outside their start and end time are migrated too;
 soft-deleted records are not. The migration module in the backend and its scan
 apply the same visibility rules; which values they then skip as identifiers

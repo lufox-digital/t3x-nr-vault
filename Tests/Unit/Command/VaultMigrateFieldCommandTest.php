@@ -22,6 +22,7 @@ use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\Fixtures\SecretFixtureBuilder;
 use Netresearch\NrVault\Tests\Unit\TestCase;
@@ -44,6 +45,7 @@ use function array_keys;
 use function count;
 use function is_int;
 use function is_string;
+use function json_encode;
 use function sprintf;
 
 /**
@@ -84,6 +86,13 @@ final class VaultMigrateFieldCommandTest extends TestCase
     private ArrayObject $writtenColumns;
 
     /**
+     * The rows of the secret table that LinkedSecretLookup reads.
+     *
+     * @var list<array{identifier: string, metadata: string}>
+     */
+    private array $linkedSecrets = [];
+
+    /**
      * Every value the stubbed query builder bound as a parameter.
      *
      * @var ArrayObject<int, mixed>
@@ -113,6 +122,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             $this->vaultService,
             $this->connectionPool,
             $this->recordLinkFactory,
+            $this->linkedSecretLookup(),
         );
 
         self::assertSame('vault:migrate-field', $command->getName());
@@ -303,7 +313,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
         $input->setStream($stream);
         $output = new BufferedOutput();
 
-        $exitCode = (new VaultMigrateFieldCommand($vaultService, $this->connectionPool, $this->recordLinkFactory))->run($input, $output);
+        $exitCode = (new VaultMigrateFieldCommand($vaultService, $this->connectionPool, $this->recordLinkFactory, $this->linkedSecretLookup()))->run($input, $output);
 
         self::assertSame(1, $exitCode);
         $display = $output->fetch();
@@ -355,6 +365,81 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true], ['interactive' => false]));
         self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true, '--yes' => true], ['interactive' => false]));
+    }
+
+    /**
+     * The migration module writes identifiers that have no format of their
+     * own. A field that holds one, in the linked row or in a row that shares
+     * its value, is migrated already, also with --force.
+     *
+     * @param array<string, bool> $options
+     */
+    #[Test]
+    #[DataProvider('forceProvider')]
+    public function aFieldWithThePatternIdentifierOfALinkedSecretIsLeftAlone(array $options): void
+    {
+        $stored = [];
+        $this->useStrictVaultServiceMock()->expects(self::once())->method('create')->willReturnCallback(
+            static function (string $identifier, string $value) use (&$stored): void {
+                $stored[] = $value;
+            },
+        );
+        $this->linkSecret('tx_myext_settings__api_key__1');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([
+            ['uid' => 1, 'api_key' => 'tx_myext_settings__api_key__1'],
+            ['uid' => 2, 'api_key' => 'tx_myext_settings__api_key__1'],
+            ['uid' => 3, 'api_key' => 'plaintext'],
+        ]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true] + $options);
+
+        self::assertSame(0, $exitCode, $this->commandTester->getDisplay());
+        self::assertSame(['plaintext'], $stored);
+        self::assertStringContainsString('Already migrated: 2', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, bool>}>
+     */
+    public static function forceProvider(): iterable
+    {
+        yield 'without --force' => [[]];
+        yield 'with --force' => [['--force' => true]];
+    }
+
+    /**
+     * Nothing is left to migrate, so an unattended run needs no --yes.
+     */
+    #[Test]
+    public function aFieldWithOnlyPatternIdentifiersHasNothingToMigrate(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->linkSecret('api_1');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'api_1']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD, ['interactive' => false]);
+
+        self::assertSame(0, $exitCode);
+        self::assertStringContainsString('Already migrated: 1', $this->commandTester->getDisplay());
+        self::assertStringContainsString('No records found to migrate', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * --force reports a UUID that names a secret as a failure, linked or not.
+     */
+    #[Test]
+    public function forceStillReportsTheUuidOfALinkedSecret(): void
+    {
+        $this->linkSecret(self::IDENTIFIER_LIKE_VALUE);
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => self::IDENTIFIER_LIKE_VALUE]]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true, '--force' => true]);
+
+        self::assertSame(1, $exitCode);
+        self::assertStringNotContainsString('Already migrated', $this->commandTester->getDisplay());
     }
 
     #[Test]
@@ -1115,12 +1200,40 @@ final class VaultMigrateFieldCommandTest extends TestCase
             $this->vaultService,
             $this->connectionPool,
             $this->recordLinkFactory,
+            $this->linkedSecretLookup(),
         );
 
         $application = new Application();
         $application->addCommand($command);
 
         $this->commandTester = new CommandTester($command);
+    }
+
+    private function linkedSecretLookup(): LinkedSecretLookup
+    {
+        $result = self::createStub(Result::class);
+        $result->method('fetchAllAssociative')->willReturnCallback(fn (): array => $this->linkedSecrets);
+        $queryBuilder = self::createStub(QueryBuilder::class);
+        foreach (['select', 'from', 'where'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('executeQuery')->willReturn($result);
+        $connectionPool = self::createStub(ConnectionPool::class);
+        $connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
+
+        return new LinkedSecretLookup($connectionPool);
+    }
+
+    private function linkSecret(string $identifier): void
+    {
+        $this->linkedSecrets[] = [
+            'identifier' => $identifier,
+            'metadata'   => json_encode(
+                SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, 'tx_myext_settings', 'api_key', 1),
+                JSON_THROW_ON_ERROR,
+            ),
+        ];
     }
 
     private function useStrictVaultServiceMock(): VaultServiceInterface&MockObject

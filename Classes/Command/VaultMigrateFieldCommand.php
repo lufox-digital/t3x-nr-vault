@@ -16,6 +16,7 @@ use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use SensitiveParameter;
@@ -62,6 +63,7 @@ final class VaultMigrateFieldCommand extends Command
         private readonly VaultServiceInterface $vaultService,
         private readonly ConnectionPool $connectionPool,
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
+        private readonly LinkedSecretLookup $linkedSecretLookup,
     ) {
         parent::__construct();
     }
@@ -177,8 +179,14 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         // Get records to migrate
-        $records      = $this->getRecordsToMigrate($table, $field, $uidField, $whereClause, $force);
-        $totalRecords = count($records);
+        $candidates      = $this->getRecordsToMigrate($table, $field, $uidField, $whereClause, $force);
+        $records         = $this->withoutLinkedIdentifiers($candidates, $table, $field);
+        $totalRecords    = count($records);
+        $alreadyMigrated = count($candidates) - $totalRecords;
+
+        if ($alreadyMigrated > 0) {
+            $io->text(sprintf('Already migrated: <info>%d</info> records hold the identifier of a secret linked to this field', $alreadyMigrated));
+        }
 
         if ($totalRecords === 0) {
             $io->success('No records found to migrate');
@@ -634,6 +642,30 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         return $queryBuilder->executeQuery()->fetchAllAssociative();
+    }
+
+    /**
+     * Leave out the records whose field holds an identifier the migration
+     * module made from a pattern. It has no format of its own, so the secrets
+     * linked to the field decide. A UUID stays in: only --force selects one,
+     * and migrateRecord() reports it.
+     *
+     * @param array<int, array<string, mixed>> $records
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function withoutLinkedIdentifiers(#[SensitiveParameter] array $records, string $table, string $field): array
+    {
+        $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($table, $field);
+
+        return array_values(array_filter(
+            $records,
+            static function (#[SensitiveParameter] array $record) use ($field, $linkedIdentifiers): bool {
+                $value = $record[$field] ?? null;
+
+                return !is_string($value) || !isset($linkedIdentifiers[$value]) || IdentifierValidator::looksLikeVaultIdentifier($value);
+            },
+        ));
     }
 
     /**
