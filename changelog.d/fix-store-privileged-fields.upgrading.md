@@ -1,0 +1,1 @@
+- A call of `VaultService::store()` or `vault:store` that changes the context, the expiry, the page scope or the metadata of an existing secret is refused without `secret.manage_policy`. Grant that permission to the group or technical actor that has to change them, for the command line in `cliAllowedOperations`, or leave the options out when only the value changes (#575).

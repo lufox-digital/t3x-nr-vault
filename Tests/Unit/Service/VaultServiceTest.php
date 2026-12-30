@@ -508,6 +508,90 @@ final class VaultServiceTest extends TestCase
         $subject->store('opGateNoPolicy', 'new-value');
     }
 
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function changedPolicyFieldProvider(): iterable
+    {
+        yield 'context' => [['context' => 'staging']];
+        yield 'context cleared' => [['context' => '']];
+        yield 'expiry moved' => [['expiresAt' => 1900000001]];
+        yield 'expiry removed' => [['expiresAt' => 0]];
+        yield 'expiry as date' => [['expiresAt' => new DateTimeImmutable('@1900000001')]];
+        yield 'page scope' => [['scopePid' => 12]];
+        yield 'metadata replaced' => [['metadata' => ['source' => 'tca_field', 'table' => 'pages', 'field' => 'x', 'uid' => 8]]];
+        yield 'metadata emptied' => [['metadata' => []]];
+        yield 'metadata entry merged' => [['mergeMetadata' => ['uid' => 8]]];
+        yield 'metadata entry added' => [['mergeMetadata' => ['note' => 'new']]];
+    }
+
+    /**
+     * The record form lets only holders of secret.manage_policy change these
+     * fields (SecretTcaHook, PRIVILEGED_GROUP_COLUMNS and
+     * PRIVILEGED_VALUE_COLUMNS); store() asks the same.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('changedPolicyFieldProvider')]
+    public function storeDeniesAPolicyFieldChangeWithoutManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->adapter->expects(self::never())->method('store');
+
+        $this->auditLogService
+            ->expects(self::once())
+            ->method('log')
+            ->with('policyFields', 'access_denied', false, 'Policy change denied: missing secret.manage_policy permission');
+
+        $this->expectException(AccessDeniedException::class);
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('changedPolicyFieldProvider')]
+    public function storeChangesPolicyFieldsWithManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
+
+        $this->serviceGranting(VaultPermission::SecretRotate, VaultPermission::SecretManagePolicy)
+            ->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function unchangedPolicyFieldProvider(): iterable
+    {
+        yield 'same context' => [['context' => 'payment']];
+        yield 'same expiry' => [['expiresAt' => 1900000000]];
+        yield 'same expiry as text, from vault:store' => [['expiresAt' => '1900000000']];
+        yield 'same page scope' => [['scopePid' => 0]];
+        yield 'same metadata in another order' => [['metadata' => ['uid' => 7, 'field' => 'x', 'table' => 'pages', 'source' => 'tca_field']]];
+        yield 'merged entry with the stored value' => [['mergeMetadata' => ['uid' => 7]]];
+        yield 'description, which is no policy field' => [['description' => 'new text']];
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('unchangedPolicyFieldProvider')]
+    public function storeWithUnchangedPolicyFieldsNeedsNoManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
     #[Test]
     public function rotateDeniesWithoutSecretRotatePermission(): void
     {
@@ -2696,6 +2780,37 @@ final class VaultServiceTest extends TestCase
      * deviation from defaults (expiresAt, version, uid, …) is passed
      * through here as a named argument.
      */
+    private function secretWithPolicyFields(): Secret
+    {
+        return $this->createSecretEntity(
+            'policyFields',
+            uid: 42,
+            expiresAt: 1900000000,
+            context: 'payment',
+            metadata: ['source' => 'tca_field', 'table' => 'pages', 'field' => 'x', 'uid' => 7],
+        );
+    }
+
+    private function serviceGranting(VaultPermission ...$granted): VaultService
+    {
+        $access = $this->createMock(AccessControlServiceInterface::class);
+        $access->method('getCurrentActorUid')->willReturn(1);
+        $access->method('getCurrentActorType')->willReturn('cli');
+        $access->method('canWrite')->willReturn(true);
+        $access->method('isGranted')->willReturnCallback(
+            static fn (VaultPermission $permission): bool => in_array($permission, $granted, true),
+        );
+
+        return new VaultService(
+            $this->adapter,
+            $this->encryptionService,
+            $access,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+        );
+    }
+
     private function createSecretEntity(
         string $identifier,
         ?int $uid = 1,

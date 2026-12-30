@@ -463,9 +463,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
     /**
      * A `store()` over an existing secret that changes its access policy
-     * (owner, group tiers, frontend availability) additionally requires
-     * `secret.manage_policy` — widening who can read or write a secret is
-     * vault administration, not day-to-day secret handling.
+     * (owner, page scope, group tiers, frontend availability) or its expiry,
+     * context or metadata additionally requires `secret.manage_policy` —
+     * widening who can read or write a secret is vault administration, not
+     * day-to-day secret handling. SecretTcaHook::PRIVILEGED_VALUE_COLUMNS
+     * says why expiry, context and metadata belong to it.
      *
      * The comparison uses the EFFECTIVE values (after the owner /
      * frontend-accessible coercions below): a submitted change that the
@@ -491,7 +493,19 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $groupsChange = $submittedGroups !== $existingGroups;
         }
 
-        if (!$ownerChanges && !$frontendChanges && !$groupsChange) {
+        $metadata         = $optional['metadata'];
+        $existingMetadata = $existing->getMetadata();
+        ksort($metadata);
+        ksort($existingMetadata);
+
+        if (!$ownerChanges
+            && !$frontendChanges
+            && !$groupsChange
+            && $optional['expiresAt'] === $existing->getExpiresAt()
+            && $optional['context'] === $existing->getContext()
+            && $optional['scopePid'] === $existing->getScopePid()
+            && $metadata === $existingMetadata
+        ) {
             return;
         }
 

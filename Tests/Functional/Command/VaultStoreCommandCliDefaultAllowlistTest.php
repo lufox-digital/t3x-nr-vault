@@ -36,4 +36,23 @@ final class VaultStoreCommandCliDefaultAllowlistTest extends AbstractVaultStoreC
         self::assertStringContainsString('secret.manage_policy', $display);
         self::assertSame([1], $groups);
     }
+
+    #[Test]
+    public function changingTheContextOfAnExistingSecretIsDeniedWithoutManagePolicy(): void
+    {
+        [$exitCode, $display, $context] = $this->storeContextAsCliUser('staging');
+
+        self::assertSame(1, $exitCode);
+        self::assertStringContainsString('secret.manage_policy', $display);
+        self::assertSame('payment', $context);
+    }
+
+    #[Test]
+    public function aNewValueWithTheSameContextNeedsNoManagePolicy(): void
+    {
+        [$exitCode, $display, $context] = $this->storeContextAsCliUser('payment');
+
+        self::assertSame(0, $exitCode, $display);
+        self::assertSame('payment', $context);
+    }
 }

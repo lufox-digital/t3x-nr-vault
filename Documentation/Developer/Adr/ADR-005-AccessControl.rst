@@ -242,8 +242,9 @@ A read asserts the per-secret tier via :php:`canRead()` and the
 ``secret.use`` operation permission; a reveal additionally asserts
 ``secret.reveal``. A write asserts :php:`canWrite()` plus ``secret.create`` or
 ``secret.rotate`` depending on whether the secret already exists, and
-``secret.manage_policy`` when the submitted data changes the owner or the
-group tiers. A delete asserts :php:`canDelete()` plus ``secret.delete``.
+``secret.manage_policy`` when the submitted data changes the owner, the page
+scope, the group tiers, the frontend availability, the expiry, the context or
+the metadata. A delete asserts :php:`canDelete()` plus ``secret.delete``.
 
 Every denial writes an ``access_denied`` audit row before the
 :php:`AccessDeniedException` leaves the service, so a refusal is evidence
