@@ -221,6 +221,28 @@ final class VaultMigrateFieldCommandTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * An unattended run (cron, CI) migrates with --yes (#602).
+     */
+    #[Test]
+    public function anUnattendedRunWithYesMigrates(): void
+    {
+        $this->createFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, ['uid' => 1, self::FIXTURE_COLUMN => 'unattended-plaintext']);
+
+        $tester   = new CommandTester($this->get(VaultMigrateFieldCommand::class));
+        $exitCode = $tester->execute(
+            ['table' => self::FIXTURE_TABLE, 'field' => self::FIXTURE_COLUMN, '--yes' => true],
+            ['interactive' => false],
+        );
+
+        self::assertSame(0, $exitCode, $tester->getDisplay());
+        $migrated = $this->migratedSecretsByUid();
+        self::assertSame([1], array_keys($migrated));
+        self::assertSame('unattended-plaintext', $this->get(VaultServiceInterface::class)->retrieve($migrated[1]));
+    }
+
+    /**
      * Hidden and time-scheduled records are migrated too (#595); they used
      * to be skipped by the default query restrictions. A soft-deleted record
      * stays out.

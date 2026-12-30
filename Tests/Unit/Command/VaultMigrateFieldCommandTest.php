@@ -31,6 +31,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Tester\CommandTester;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -62,6 +64,9 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
     /** A value in the format of a vault identifier. */
     private const IDENTIFIER_LIKE_VALUE = '01937b6e-4b6c-7abc-8def-0123456789ab';
+
+    /** The arguments of a run over the field the stubbed table has. */
+    private const ONE_FIELD = ['table' => 'tx_myext_settings', 'field' => 'api_key'];
 
     private VaultServiceInterface $vaultService;
 
@@ -257,6 +262,99 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         self::assertSame(0, $exitCode);
         self::assertStringContainsString('cancelled', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * A run without a terminal (`-n`, cron, CI) cannot answer the question, and
+     * Symfony answers it with its default "no". That is no cancellation: the
+     * run says why nothing was migrated and fails (#602).
+     */
+    #[Test]
+    public function aNonInteractiveRunWithoutYesMigratesNothingAndFails(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD, ['interactive' => false]);
+
+        self::assertSame(1, $exitCode);
+        $display = $this->commandTester->getDisplay();
+        self::assertStringContainsString('--yes', $display);
+        self::assertStringNotContainsString('cancelled', $display);
+    }
+
+    /**
+     * Without -n, but with input at its end (cron with stdin from
+     * /dev/null), Symfony marks the input non-interactive only after it asked
+     * and read the end of the input.
+     */
+    #[Test]
+    public function aRunWhoseInputEndsBeforeTheAnswerMigratesNothingAndFails(): void
+    {
+        $vaultService = $this->useStrictVaultServiceMock();
+        $vaultService->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $input  = new ArrayInput(self::ONE_FIELD);
+        $stream = fopen('php://memory', 'r+');
+        self::assertIsResource($stream);
+        $input->setStream($stream);
+        $output = new BufferedOutput();
+
+        $exitCode = (new VaultMigrateFieldCommand($vaultService, $this->connectionPool, $this->recordLinkFactory))->run($input, $output);
+
+        self::assertSame(1, $exitCode);
+        $display = $output->fetch();
+        self::assertStringContainsString('--yes', $display);
+        self::assertStringNotContainsString('cancelled', $display);
+    }
+
+    #[Test]
+    public function yesMigratesInANonInteractiveRun(): void
+    {
+        $stored = $this->captureStoredIdentifiers();
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true], ['interactive' => false]);
+
+        self::assertSame(0, $exitCode, $this->commandTester->getDisplay());
+        self::assertSame([['api_key', $stored[0]]], $this->writtenColumns->getArrayCopy());
+    }
+
+    /**
+     * With --yes the question is not asked: the "no" queued for it is never
+     * read.
+     */
+    #[Test]
+    public function yesSkipsTheQuestionInAnInteractiveRun(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::once())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $this->commandTester->setInputs(['no']);
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true]);
+
+        self::assertSame(0, $exitCode);
+        self::assertStringNotContainsString('Proceed with migration?', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * Neither a dry run nor a run without records asks, so neither needs
+     * --yes in an unattended run. A dry run stays one with --yes.
+     */
+    #[Test]
+    public function aRunThatDoesNotAskNeedsNoYes(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true], ['interactive' => false]));
+        self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true, '--yes' => true], ['interactive' => false]));
     }
 
     #[Test]

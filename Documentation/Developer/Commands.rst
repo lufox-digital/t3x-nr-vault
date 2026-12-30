@@ -1202,6 +1202,12 @@ Options
    identifier of existing secret <identifier>, left unchanged``, the field and
    the secret stay as they are, and the command exits with 1.
 
+--yes
+   Migrate without the confirmation prompt. A live run that finds records to
+   migrate and cannot get an answer to the prompt (``-n``, or cron and CI with
+   no input) migrates nothing without ``--yes``, says so and exits with 1. A
+   dry run, and a run that finds nothing to migrate, exit with 0.
+
 --clear-source
    Deprecated, has no effect. It used to empty the field after the store; the
    field now holds the vault identifier instead.
@@ -1230,6 +1236,9 @@ Example
 
    # Migrate with specific records
    vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --where="pid=1"
+
+   # Migrate unattended (cron, CI)
+   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --yes
 
 .. _command-cleanup-orphans:
 

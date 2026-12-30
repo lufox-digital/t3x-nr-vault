@@ -50,6 +50,7 @@ use function strlen;
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --dry-run
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --batch-size=100
+ *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --yes
  */
 #[AsCommand(
     name: 'vault:migrate-field',
@@ -102,6 +103,12 @@ final class VaultMigrateFieldCommand extends Command
                 'f',
                 InputOption::VALUE_NONE,
                 'Also migrate values that look like vault identifiers but name no secret',
+            )
+            ->addOption(
+                'yes',
+                null,
+                InputOption::VALUE_NONE,
+                'Migrate without the confirmation prompt, for unattended runs',
             )
             ->addOption(
                 'clear-source',
@@ -188,11 +195,9 @@ final class VaultMigrateFieldCommand extends Command
             return Command::SUCCESS;
         }
 
-        // Confirm migration
-        if (!$io->confirm('Proceed with migration?', false)) {
-            $io->warning('Migration cancelled');
-
-            return Command::SUCCESS;
+        $stopped = $this->exitCodeWithoutConfirmation($input, $io, $totalRecords);
+        if ($stopped !== null) {
+            return $stopped;
         }
 
         // Process in batches
@@ -244,6 +249,33 @@ final class VaultMigrateFieldCommand extends Command
             'Test that the field displays correctly in the TYPO3 backend',
             'Update any code that reads this field to use VaultFieldResolver::resolveFields()',
         ]);
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * Ask for the confirmation, unless --yes gives it. Returns the exit code
+     * of a run that stops here, or null when the migration may start.
+     */
+    private function exitCodeWithoutConfirmation(InputInterface $input, SymfonyStyle $io, int $totalRecords): ?int
+    {
+        if ((bool) $input->getOption('yes') || $io->confirm('Proceed with migration?', false)) {
+            return null;
+        }
+
+        // Without a terminal (-n), or when the input ends before the answer,
+        // the question gets its default "no"; Symfony marks the input
+        // non-interactive then. That is no cancellation.
+        if (!$input->isInteractive()) {
+            $io->error(sprintf(
+                'Migrated nothing: %d records need a confirmation, and this run cannot ask for one. Pass --yes to migrate them unattended.',
+                $totalRecords,
+            ));
+
+            return Command::FAILURE;
+        }
+
+        $io->warning('Migration cancelled');
 
         return Command::SUCCESS;
     }
