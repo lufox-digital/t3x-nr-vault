@@ -109,6 +109,7 @@ final readonly class MigrationController
         private UriBuilder $uriBuilder,
         private FlashMessageService $flashMessageService,
         private IconFactory $iconFactory,
+        private LinkButtonFactory $linkButtonFactory,
         private PageRenderer $pageRenderer,
         private ModuleAccessGuard $accessGuard,
         private RecordLinkFactoryInterface $recordLinkFactory,
@@ -950,7 +951,7 @@ final readonly class MigrationController
         string $targetAction,
     ): void {
         $buttonBar  = $moduleTemplate->getDocHeaderComponent()->getButtonBar();
-        $backButton = $buttonBar->makeLinkButton()
+        $backButton = $this->linkButtonFactory->create($buttonBar)
             ->setIcon($this->iconFactory->getIcon('actions-view-go-back', IconSize::SMALL))
             ->setTitle($this->getLanguageService()->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:action.back'))
             ->setHref($this->buildUri($targetAction));

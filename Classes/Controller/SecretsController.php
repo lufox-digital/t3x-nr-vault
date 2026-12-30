@@ -63,6 +63,7 @@ final readonly class SecretsController
     public function __construct(
         private ModuleTemplateFactory $moduleTemplateFactory,
         private IconFactory $iconFactory,
+        private LinkButtonFactory $linkButtonFactory,
         private PageRenderer $pageRenderer,
         private VaultServiceInterface $vaultService,
         private UriBuilder $uriBuilder,
@@ -506,7 +507,7 @@ final readonly class SecretsController
 
         // Create Secret button — only for actors createAction() would admit.
         if ($this->accessGuard->isGranted(VaultPermission::SecretCreate)) {
-            $createButton = $buttonBar->makeLinkButton()
+            $createButton = $this->linkButtonFactory->create($buttonBar)
                 ->setHref((string) $this->uriBuilder->buildUriFromRoute(self::MODULE_NAME . '.create'))
                 ->setTitle($lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:secrets.create'))
                 ->setShowLabelText(true)
