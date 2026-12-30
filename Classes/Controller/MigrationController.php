@@ -722,18 +722,18 @@ final readonly class MigrationController
                 ->executeQuery()
                 ->fetchAllAssociative();
 
-            $links = $this->linkedSecretLookup->linksOfColumn($table, $column);
+            $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($table, $column);
 
             // Without {uid} every row resolves to the same identifier: each
             // store would overwrite the previous row's secret, and the record
             // link would name only the last row, so orphan cleanup could
             // delete a secret the other rows still hold.
-            if (!str_contains($identifierPattern, self::UID_PLACEHOLDER) && $this->countRowsToMigrate($rows, $table, $column, $identifierPattern, $links) > 1) {
+            if (!str_contains($identifierPattern, self::UID_PLACEHOLDER) && $this->countRowsToMigrate($rows, $column, $identifierPattern, $linkedIdentifiers) > 1) {
                 return MigrationResult::error($table, $column, 'The identifier pattern must contain {uid} to migrate more than one row');
             }
 
             foreach ($rows as $row) {
-                ['outcome' => $outcome, 'label' => $label] = $this->migrateRow($table, $column, $identifierPattern, $row, $links);
+                ['outcome' => $outcome, 'label' => $label] = $this->migrateRow($table, $column, $identifierPattern, $row, $linkedIdentifiers);
                 ++$outcomes[$outcome];
 
                 if ($outcome === self::ROW_IDENTIFIER_TAKEN) {
@@ -788,12 +788,12 @@ final readonly class MigrationController
      * into the column. A row that is migrated already is skipped, see
      * holdsIdentifier().
      *
-     * @param array<string, mixed>     $row
-     * @param array<string, list<int>> $links the secrets linked to the column
+     * @param array<string, mixed> $row
+     * @param array<string, true>  $linkedIdentifiers the identifiers of the secrets linked to the column
      *
      * @return array{outcome: self::ROW_*, label: string} the label names the identifier and uid
      */
-    private function migrateRow(string $table, string $column, string $identifierPattern, array $row, array $links): array
+    private function migrateRow(string $table, string $column, string $identifierPattern, array $row, array $linkedIdentifiers): array
     {
         $uidVal   = $row['uid'] ?? 0;
         $uid      = is_numeric($uidVal) ? (int) $uidVal : 0;
@@ -803,7 +803,7 @@ final readonly class MigrationController
         $identifier = str_replace(self::UID_PLACEHOLDER, (string) $uid, $identifierPattern);
         $label      = sprintf('%s (uid %d)', $identifier, $uid);
 
-        if ($this->holdsIdentifier($table, $uid, $value, $identifier, $links)) {
+        if ($this->holdsIdentifier($value, $identifier, $linkedIdentifiers)) {
             return ['outcome' => self::ROW_SKIPPED, 'label' => $label];
         }
 
@@ -851,19 +851,19 @@ final readonly class MigrationController
     /**
      * Is the row migrated already? Its value then is a vault identifier
      * (UUID v7, `%vault(...)%`), the identifier the pattern gives this row,
-     * or that of a secret linked to the row, which an earlier run with
+     * or that of a secret linked to the column, which an earlier run with
      * another pattern wrote. A pattern identifier,
      * `{table}__{column}__{uid}` by default, is no format
      * IdentifierValidator recognises, so without the last two checks a re-run
      * would take it for the row's plaintext (#594, #610).
      *
-     * @param array<string, list<int>> $links the secrets linked to the column
+     * @param array<string, true> $linkedIdentifiers the identifiers of the secrets linked to the column
      */
-    private function holdsIdentifier(string $table, int $uid, #[SensitiveParameter] string $value, string $identifier, array $links): bool
+    private function holdsIdentifier(#[SensitiveParameter] string $value, string $identifier, array $linkedIdentifiers): bool
     {
         return IdentifierValidator::looksLikeVaultIdentifier($value)
             || hash_equals($identifier, $value)
-            || $this->linkedSecretLookup->isLinkedToRow($links, $table, $uid, $value);
+            || isset($linkedIdentifiers[$value]);
     }
 
     /**
@@ -889,9 +889,9 @@ final readonly class MigrationController
      * by the same test as migrateRow().
      *
      * @param list<array<string, mixed>> $rows
-     * @param array<string, list<int>>   $links the secrets linked to the column
+     * @param array<string, true>        $linkedIdentifiers the identifiers of the secrets linked to the column
      */
-    private function countRowsToMigrate(array $rows, string $table, string $column, string $identifierPattern, array $links): int
+    private function countRowsToMigrate(array $rows, string $column, string $identifierPattern, array $linkedIdentifiers): int
     {
         $count = 0;
         foreach ($rows as $row) {
@@ -899,7 +899,7 @@ final readonly class MigrationController
             $uid    = is_numeric($uidVal) ? (int) $uidVal : 0;
             $value  = $row[$column] ?? '';
             if (is_string($value)
-                && !$this->holdsIdentifier($table, $uid, $value, str_replace(self::UID_PLACEHOLDER, (string) $uid, $identifierPattern), $links)) {
+                && !$this->holdsIdentifier($value, str_replace(self::UID_PLACEHOLDER, (string) $uid, $identifierPattern), $linkedIdentifiers)) {
                 ++$count;
             }
         }

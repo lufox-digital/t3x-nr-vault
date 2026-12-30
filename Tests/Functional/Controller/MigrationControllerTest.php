@@ -17,6 +17,7 @@ use Netresearch\NrVault\Audit\AuditLogFilter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Controller\MigrationController;
 use Netresearch\NrVault\Domain\Dto\MigrationResult;
+use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Event\SecretCreatedEvent;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
@@ -28,6 +29,7 @@ use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\ResponseInterface;
@@ -703,42 +705,68 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * Only a secret linked to the same table, column and row protects a
-     * value. A value that has the shape of an identifier, names the secret
-     * of another row or that of another column is migrated as plaintext.
+     * Rows that hold the identifier of another row of the column: the row
+     * itself has no secret, but its value is no plaintext. Storing it would
+     * give the row a secret that holds an identifier.
+     *
+     * @param array<string, int> $flags what core writes into such a row beside the value
      */
     #[Test]
-    public function aValueThatIsNoIdentifierOfItsOwnRowIsMigrated(): void
+    #[DataProvider('sharingRowProvider')]
+    public function aRowWithTheIdentifierOfAnotherRowIsLeftAlone(array $flags): void
     {
         $this->createMigrationFixtureTable();
         $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
-        $firstUid   = $this->insertFixtureRow('first-plaintext');
-        $connection->update(self::FIXTURE_TABLE, [self::SECOND_COLUMN => 'other-column-plaintext'], ['uid' => $firstUid]);
-        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'own_{uid}');
-        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::SECOND_COLUMN, 'column_{uid}');
+        $originalId = $this->insertFixtureRow('original-plaintext');
+        self::assertSame(1, $originalId, 'The flags name this row');
+        $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'first_{uid}');
+        $connection->insert(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'first_1'] + $flags);
+        $uid = (int) $connection->lastInsertId();
 
-        $values = [
-            'shape'        => self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__4711',
-            'other row'    => 'own_' . $firstUid,
-            'other column' => 'column_' . $firstUid,
-        ];
-        $uids = [];
-        foreach ($values as $name => $value) {
-            $uids[$name] = $this->insertFixtureRow($value);
-        }
+        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'second_{uid}');
 
-        // The first row now names the secret of its other column.
-        $connection->update(self::FIXTURE_TABLE, [self::FIXTURE_COLUMN => 'column_' . $firstUid], ['uid' => $firstUid]);
-        $values['own row, other column'] = 'column_' . $firstUid;
-        $uids['own row, other column']   = $firstUid;
-
-        $second = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'new_{uid}');
-
-        self::assertSame([4, 0, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame([0, 2, 0], [$second->migrated, $second->skipped, $second->failed], (string) $second->error);
+        self::assertSame('first_1', $this->fixtureValue($uid));
         $vaultService = $this->get(VaultServiceInterface::class);
-        foreach ($values as $name => $value) {
-            self::assertSame('new_' . $uids[$name], $this->fixtureValue($uids[$name]), $name);
-            self::assertSame($value, $vaultService->retrieve('new_' . $uids[$name]), $name);
+        self::assertFalse($vaultService->exists('second_' . $uid), 'No second secret is created');
+        self::assertSame('original-plaintext', $vaultService->retrieve('first_1'));
+    }
+
+    /**
+     * @return iterable<string, array{array<string, int>}>
+     */
+    public static function sharingRowProvider(): iterable
+    {
+        yield 'translation that shares the value of its parent' => [['sys_language_uid' => 1, 'l10n_parent' => 1]];
+        yield 'copied record' => [['t3_origuid' => 1]];
+        yield 'workspace version' => [['t3ver_oid' => 1, 't3ver_wsid' => 1]];
+    }
+
+    /**
+     * Only a secret linked to this column of this table protects a value. A
+     * value that has the shape of an identifier, or names a secret of another
+     * column or table, is migrated as plaintext.
+     */
+    #[Test]
+    public function aValueThatIsNoIdentifierOfTheColumnIsMigrated(): void
+    {
+        $this->createMigrationFixtureTable();
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $vaultService->store('other_column', 'secret', [
+            'metadata' => SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, self::FIXTURE_TABLE, self::SECOND_COLUMN, 1),
+        ]);
+        $vaultService->store('other_table', 'secret', [
+            'metadata' => SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, self::FIXTURE_TABLE . '_child', self::FIXTURE_COLUMN, 1),
+        ]);
+        $values = [self::FIXTURE_TABLE . '__' . self::FIXTURE_COLUMN . '__4711', 'other_column', 'other_table'];
+        $uids   = array_map(fn (string $value): int => $this->insertFixtureRow($value), $values);
+
+        $result = $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 'new_{uid}');
+
+        self::assertSame([3, 0, 0], [$result->migrated, $result->skipped, $result->failed], (string) $result->error);
+        foreach ($uids as $index => $uid) {
+            self::assertSame('new_' . $uid, $this->fixtureValue($uid), $values[$index]);
+            self::assertSame($values[$index], $vaultService->retrieve('new_' . $uid));
         }
     }
 
@@ -883,8 +911,8 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * Six migrated rows, one more than the scan samples, must not hide the
-     * plaintext of the row after them.
+     * Six migrated rows, one more than the scan samples, and a copy of one of
+     * them must not hide the plaintext of the row after them.
      */
     #[Test]
     public function migratedRowsDoNotHidePlaintextFromTheScan(): void
@@ -896,6 +924,7 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         }
 
         $this->invokeMigrateColumn(self::FIXTURE_TABLE, self::SECOND_COLUMN, 'scan_{uid}');
+        $this->insertFixtureRow('scan_1', self::SECOND_COLUMN);
         $this->insertFixtureRow('late-plaintext', self::SECOND_COLUMN);
 
         $finding = $this->get(SecretDetectionServiceInterface::class)->scan()['database:' . self::FIXTURE_TABLE . '.' . self::SECOND_COLUMN] ?? null;
@@ -1011,6 +1040,10 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
         $table->addColumn('hidden', Types::SMALLINT, ['default' => 0]);
         $table->addColumn('starttime', Types::INTEGER, ['default' => 0]);
         $table->addColumn('endtime', Types::INTEGER, ['default' => 0]);
+        foreach (['sys_language_uid', 'l10n_parent', 't3_origuid', 't3ver_oid', 't3ver_wsid'] as $relation) {
+            $table->addColumn($relation, Types::INTEGER, ['default' => 0]);
+        }
+
         $table->setPrimaryKey(['uid']);
 
         $schemaManager->createTable($table);

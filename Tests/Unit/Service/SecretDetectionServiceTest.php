@@ -18,7 +18,6 @@ use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
-use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Secret\SecretRedactor;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\Detection\Severity;
@@ -74,7 +73,7 @@ final class SecretDetectionServiceTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
-            new LinkedSecretLookup(self::createStub(ConnectionPool::class), self::createStub(RecordLinkFactoryInterface::class)),
+            new LinkedSecretLookup(self::createStub(ConnectionPool::class)),
         );
     }
 
@@ -1030,6 +1029,21 @@ final class SecretDetectionServiceTest extends TestCase
         self::assertSame(1, $finding->plaintextCount);
     }
 
+    /**
+     * A translation that shares the value of its parent, a copied record and
+     * a workspace version hold the identifier of another row. None of them is
+     * plaintext; the last row is.
+     */
+    #[Test]
+    public function scanTableCountsOnlyThePlaintextOfAMixedColumn(): void
+    {
+        $this->scanColumnWithValues(['api_1', 'api_1', 'api_1', 'api_1', 'plaintext'], 1);
+
+        $finding = $this->service->getDetectedSecretsBySeverity()['medium']['database:tx_myext_config.api_key'] ?? null;
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame(1, $finding->plaintextCount);
+    }
+
     #[Test]
     public function scanTableDoesNotReportAColumnWithOnlyMigratedRows(): void
     {
@@ -1183,7 +1197,7 @@ final class SecretDetectionServiceTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
-            new LinkedSecretLookup(self::createStub(ConnectionPool::class), self::createStub(RecordLinkFactoryInterface::class)),
+            new LinkedSecretLookup(self::createStub(ConnectionPool::class)),
         );
 
         // Scan again with no findings
@@ -1236,7 +1250,7 @@ final class SecretDetectionServiceTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
-            new LinkedSecretLookup($connectionPool, self::createStub(RecordLinkFactoryInterface::class)),
+            new LinkedSecretLookup($connectionPool),
         );
         $this->service->scanDatabaseTables();
     }

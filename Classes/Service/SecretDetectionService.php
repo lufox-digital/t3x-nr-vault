@@ -326,7 +326,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
 
     /**
      * The first rows whose value may be plaintext. Rows that hold the
-     * identifier of their own secret are left out, not only skipped in the
+     * identifier of a secret linked to the column are left out, not only skipped in the
      * result: a sample full of them would hide the plaintext of another row
      * (#603).
      *
@@ -334,10 +334,10 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
      */
     private function sampleRows(string $tableName, string $columnName): array
     {
-        $links    = $this->linkedSecretLookup->linksOfColumn($tableName, $columnName);
-        $pageSize = $links === [] ? self::SAMPLE_SIZE : self::SAMPLE_PAGE_SIZE;
-        $samples  = [];
-        $offset   = 0;
+        $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($tableName, $columnName);
+        $pageSize          = $linkedIdentifiers === [] ? self::SAMPLE_SIZE : self::SAMPLE_PAGE_SIZE;
+        $samples           = [];
+        $offset            = 0;
 
         do {
             $sampleQuery  = $this->connectionPool->getQueryBuilderForTable($tableName);
@@ -348,7 +348,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
             $sampleQuery->orderBy('uid');
             $sampleQuery->setFirstResult($offset);
             $rows = $sampleQuery
-                ->select('uid', $columnName)
+                ->select($columnName)
                 ->from($tableName)
                 ->where(
                     $sampleQuery->expr()->isNotNull($columnName),
@@ -364,9 +364,8 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 ->fetchAllAssociative();
 
             foreach ($rows as $row) {
-                $uid   = is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0;
                 $value = $row[$columnName] ?? '';
-                if (!is_string($value) || !$this->linkedSecretLookup->isLinkedToRow($links, $tableName, $uid, $value)) {
+                if (!is_string($value) || !isset($linkedIdentifiers[$value])) {
                     $samples[] = $row;
                 }
             }
