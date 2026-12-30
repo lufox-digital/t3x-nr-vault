@@ -1167,6 +1167,9 @@ Netresearch\NrVault\Service\SecretDetectionServiceInterface (interface)
   method scanExtensionConfiguration(): void
   method scanLocalConfiguration(): void
 
+Netresearch\NrVault\Service\UncheckedColumnsInterface (interface)
+  method getUncheckedColumns(): array
+
 Netresearch\NrVault\Service\VaultFieldPermission (enum)
   case Copy = "copy"
   case Edit = "edit"

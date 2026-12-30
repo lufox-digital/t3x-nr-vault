@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Command;
 use Netresearch\NrVault\Service\Detection\SecretFinding;
 use Netresearch\NrVault\Service\Detection\Severity;
 use Netresearch\NrVault\Service\SecretDetectionServiceInterface;
+use Netresearch\NrVault\Service\UncheckedColumnsInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Helper\Table;
@@ -156,8 +157,15 @@ final class VaultScanCommand extends Command
         $filteredSecrets = $this->filterBySeverity($secrets, $minSeverity);
         $totalCount      = $this->countSecrets($filteredSecrets);
 
+        $unchecked = $this->detectionService instanceof UncheckedColumnsInterface ? $this->detectionService->getUncheckedColumns() : [];
+
         if ($totalCount === 0) {
-            $io->success('No potential plaintext secrets detected.');
+            if ($unchecked === []) {
+                $io->success('No potential plaintext secrets detected.');
+            } else {
+                $io->text('No potential plaintext secrets detected in the columns that were checked.');
+                $this->warnAboutUnchecked($io, $unchecked);
+            }
 
             return Command::SUCCESS;
         }
@@ -174,6 +182,7 @@ final class VaultScanCommand extends Command
             $totalCount,
             $totalCount === 1 ? 'secret' : 'secrets',
         ));
+        $this->warnAboutUnchecked($io, $unchecked);
 
         $io->text([
             'To migrate these secrets to the vault, use:',
@@ -184,6 +193,16 @@ final class VaultScanCommand extends Command
         ]);
 
         return Command::SUCCESS;
+    }
+
+    /**
+     * @param list<string> $unchecked
+     */
+    private function warnAboutUnchecked(SymfonyStyle $io, array $unchecked): void
+    {
+        if ($unchecked !== []) {
+            $io->warning(sprintf('Not checked, because reading them failed: %s. The log names the reason.', implode(', ', $unchecked)));
+        }
     }
 
     /**

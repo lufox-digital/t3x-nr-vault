@@ -904,6 +904,12 @@
       <trans-unit id="migration.scan.no_database_secrets.text">
         <source>Only configuration secrets were detected. These must be migrated manually by updating your configuration to use %vault(identifier)% references. See the documentation for details.</source>
       </trans-unit>
+      <trans-unit id="migration.scan.unchecked.title">
+        <source>The Scan Is Incomplete</source>
+      </trans-unit>
+      <trans-unit id="migration.scan.unchecked.text">
+        <source>These tables or columns could not be checked and may hold plaintext secrets (the log names the reason):</source>
+      </trans-unit>
       <trans-unit id="migration.scan.no_secrets.title">
         <source>No Plaintext Secrets Detected</source>
       </trans-unit>

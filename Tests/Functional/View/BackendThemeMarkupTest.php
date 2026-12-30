@@ -214,6 +214,20 @@ final class BackendThemeMarkupTest extends FunctionalTestCase
         $this->assertNoFixedColourBadge($html);
     }
 
+    public function testMigrationScanNamesWhatItCouldNotCheckInsteadOfLookingClean(): void
+    {
+        $variables = ['totalCount' => 0, 'databaseCount' => 0, 'configCount' => 0, 'groupedSecrets' => []];
+
+        $clean = $this->renderTemplate(self::SCAN, $variables + ['unchecked' => '']);
+        self::assertStringContainsString('No Plaintext Secrets Detected', $clean);
+        self::assertStringNotContainsString('The Scan Is Incomplete', $clean);
+
+        $incomplete = $this->renderTemplate(self::SCAN, $variables + ['unchecked' => 'tx_a, tx_b.api_key']);
+        self::assertStringContainsString('The Scan Is Incomplete', $incomplete);
+        self::assertStringContainsString('<code>tx_a, tx_b.api_key</code>', $incomplete);
+        self::assertStringNotContainsString('No Plaintext Secrets Detected', $incomplete);
+    }
+
     public function testMigrationReviewMapsEachSeverityToItsCoreBadge(): void
     {
         $secret = static fn (string $column, string $severity, string $pattern): array => [

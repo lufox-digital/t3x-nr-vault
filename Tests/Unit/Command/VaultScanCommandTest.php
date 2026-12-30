@@ -14,9 +14,11 @@ use Netresearch\NrVault\Service\Detection\ConfigSecretFinding;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\Detection\Severity;
 use Netresearch\NrVault\Service\SecretDetectionServiceInterface;
+use Netresearch\NrVault\Service\UncheckedColumnsInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
@@ -68,6 +70,42 @@ final class VaultScanCommandTest extends TestCase
 
         self::assertSame(0, $exitCode);
         self::assertStringContainsString('No potential plaintext secrets detected', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * A scan with a gap does not look clean: one sentence names what was not
+     * checked, whether or not the scan found something.
+     *
+     * @param array<string, array<string, DatabaseSecretFinding>> $findings
+     */
+    #[Test]
+    #[DataProvider('incompleteScanProvider')]
+    public function namesWhatTheScanCouldNotCheck(array $findings, string $format): void
+    {
+        $service = self::createStubForIntersectionOfInterfaces([SecretDetectionServiceInterface::class, UncheckedColumnsInterface::class]);
+        $service->method('getDetectedSecretsBySeverity')->willReturn($findings);
+        $service->method('getUncheckedColumns')->willReturn(['tx_a', 'tx_b.api_key']);
+
+        $tester   = new CommandTester(new VaultScanCommand($service));
+        $exitCode = $tester->execute(['--format' => $format]);
+
+        self::assertSame(0, $exitCode);
+        $display = (string) preg_replace('/\s+/', ' ', $tester->getDisplay());
+        self::assertStringContainsString('Not checked, because reading them failed: tx_a, tx_b.api_key.', $display);
+        self::assertStringNotContainsString('[OK]', $display);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, array<string, DatabaseSecretFinding>>, string}>
+     */
+    public static function incompleteScanProvider(): iterable
+    {
+        $finding = new DatabaseSecretFinding('tx_c', 'token', 1, 1, Severity::High);
+
+        yield 'nothing found' => [[], 'table'];
+        yield 'nothing found, summary' => [[], 'summary'];
+        yield 'something found' => [['high' => [$finding->getKey() => $finding]], 'table'];
+        yield 'something found, JSON' => [['high' => [$finding->getKey() => $finding]], 'json'];
     }
 
     #[Test]
