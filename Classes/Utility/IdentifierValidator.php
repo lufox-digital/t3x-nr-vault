@@ -137,8 +137,8 @@ final class IdentifierValidator
      *
      * The table__field__uid format (e.g. tx_myext_config__api_key__123) is
      * not recognised: such a string is as likely to be a plaintext value. A
-     * caller that wrote identifiers of that form compares the value with the
-     * identifier it would write, as the migration module does.
+     * caller that has to recognise one asks for the secret linked to the row,
+     * as the migration module and the scan do (LinkedSecretLookup).
      */
     public static function looksLikeVaultIdentifier(#[SensitiveParameter] string $value): bool
     {

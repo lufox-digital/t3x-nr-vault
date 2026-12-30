@@ -17,8 +17,12 @@ use Doctrine\DBAL\Types\IntegerType;
 use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Exception;
+use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
+use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Secret\SecretRedactor;
+use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\Detection\Severity;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use Netresearch\NrVault\Utility\IdentifierValidator;
@@ -37,6 +41,9 @@ use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Package\Package;
 use TYPO3\CMS\Core\Package\PackageManager;
 
+use function array_slice;
+use function count;
+use function json_encode;
 use function sprintf;
 
 #[CoversClass(SecretDetectionService::class)]
@@ -67,6 +74,7 @@ final class SecretDetectionServiceTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
+            new LinkedSecretLookup(self::createStub(ConnectionPool::class), self::createStub(RecordLinkFactoryInterface::class)),
         );
     }
 
@@ -1002,6 +1010,34 @@ final class SecretDetectionServiceTest extends TestCase
         self::assertNotSame([], $bySeverity['critical']);
     }
 
+    /**
+     * Migrated rows, more than the scan reads at once, before one plaintext
+     * row: the scan reads on, and only the plaintext row counts (#603).
+     */
+    #[Test]
+    public function scanTableReadsPastMigratedRows(): void
+    {
+        $values = ['late-plaintext'];
+        for ($uid = 150; $uid > 0; --$uid) {
+            array_unshift($values, 'api_' . $uid);
+        }
+
+        $this->scanColumnWithValues($values, 150);
+
+        $findings = $this->service->getDetectedSecretsBySeverity();
+        $finding  = $findings['medium']['database:tx_myext_config.api_key'] ?? null;
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame(1, $finding->plaintextCount);
+    }
+
+    #[Test]
+    public function scanTableDoesNotReportAColumnWithOnlyMigratedRows(): void
+    {
+        $this->scanColumnWithValues(['api_1', 'api_2'], 2);
+
+        self::assertSame(0, $this->service->getDetectedSecretsCount());
+    }
+
     #[Test]
     public function scanTableHandlesDbalExceptionOnCountQuery(): void
     {
@@ -1147,6 +1183,7 @@ final class SecretDetectionServiceTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
+            new LinkedSecretLookup(self::createStub(ConnectionPool::class), self::createStub(RecordLinkFactoryInterface::class)),
         );
 
         // Scan again with no findings
@@ -1154,5 +1191,88 @@ final class SecretDetectionServiceTest extends TestCase
 
         self::assertSame(0, $freshService->getDetectedSecretsCount());
         self::assertGreaterThan(0, $firstCount); // previous scan found something
+    }
+
+    /**
+     * Scan the column api_key of tx_myext_config, whose rows 1 to n hold the
+     * given values. The secrets api_1 to api_<$migrated> are linked to the
+     * rows with these uids.
+     *
+     * @param list<string> $values
+     */
+    private function scanColumnWithValues(array $values, int $migrated): void
+    {
+        $column = self::createStub(Column::class);
+        $column->method('getName')->willReturn('api_key');
+        $column->method('getType')->willReturn(new StringType());
+        $schemaManager = self::createStub(AbstractSchemaManager::class);
+        $schemaManager->method('listTableNames')->willReturn(['tx_myext_config']);
+        $schemaManager->method('listTableColumns')->willReturn(['api_key' => $column]);
+        $connection = self::createStub(Connection::class);
+        $connection->method('createSchemaManager')->willReturn($schemaManager);
+
+        $rows = [];
+        foreach ($values as $index => $value) {
+            $rows[] = ['uid' => $index + 1, 'api_key' => $value];
+        }
+
+        $secrets = [];
+        for ($uid = 1; $uid <= $migrated; ++$uid) {
+            $secrets[] = [
+                'identifier' => 'api_' . $uid,
+                'metadata'   => json_encode(SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, 'tx_myext_config', 'api_key', $uid)),
+            ];
+        }
+
+        $connectionPool = self::createStub(ConnectionPool::class);
+        $connectionPool->method('getConnectionByName')->willReturn($connection);
+        $connectionPool->method('getQueryBuilderForTable')->willReturnCallback(
+            fn (string $table): QueryBuilder => $this->queryBuilderOver($table === 'tx_nrvault_secret' ? $secrets : $rows),
+        );
+
+        $this->service = new SecretDetectionService(
+            $connectionPool,
+            $this->packageManager,
+            $this->extensionConfiguration,
+            new NullLogger(),
+            new SecretRedactor(),
+            new LinkedSecretLookup($connectionPool, self::createStub(RecordLinkFactoryInterface::class)),
+        );
+        $this->service->scanDatabaseTables();
+    }
+
+    /**
+     * A query builder that counts the rows or returns the page asked for.
+     *
+     * @param list<array<string, mixed>> $rows
+     */
+    private function queryBuilderOver(array $rows): QueryBuilder
+    {
+        $offset       = 0;
+        $limit        = null;
+        $queryBuilder = self::createStub(QueryBuilder::class);
+        foreach (['count', 'select', 'from', 'where', 'orderBy'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('setFirstResult')->willReturnCallback(static function (int $first) use (&$offset, $queryBuilder): QueryBuilder {
+            $offset = $first;
+
+            return $queryBuilder;
+        });
+        $queryBuilder->method('setMaxResults')->willReturnCallback(static function (?int $max) use (&$limit, $queryBuilder): QueryBuilder {
+            $limit = $max;
+
+            return $queryBuilder;
+        });
+        $queryBuilder->method('executeQuery')->willReturnCallback(function () use (&$offset, &$limit, $rows): Result {
+            $result = self::createStub(Result::class);
+            $result->method('fetchOne')->willReturn(count($rows));
+            $result->method('fetchAllAssociative')->willReturn(array_slice($rows, $offset, $limit));
+
+            return $result;
+        });
+
+        return $queryBuilder;
     }
 }

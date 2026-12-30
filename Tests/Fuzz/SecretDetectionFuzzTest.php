@@ -9,9 +9,11 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Fuzz;
 
+use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Secret\SecretRedactor;
 use Netresearch\NrVault\Service\Detection\ConfigSecretFinding;
 use Netresearch\NrVault\Service\Detection\Severity;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -71,6 +73,7 @@ final class SecretDetectionFuzzTest extends TestCase
             $this->extensionConfiguration,
             new NullLogger(),
             new SecretRedactor(),
+            new LinkedSecretLookup(self::createStub(ConnectionPool::class), self::createStub(RecordLinkFactoryInterface::class)),
         );
     }
 
