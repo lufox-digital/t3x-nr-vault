@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Closure;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
@@ -28,6 +29,7 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function array_map;
+use function count;
 use function implode;
 use function is_scalar;
 
@@ -434,6 +436,123 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     }
 
     /**
+     * Another edit, with its own audit entry, lands after core wrote this edit
+     * and before the audit write of this edit fails. The rollback takes back
+     * what this edit changed and leaves what the other edit decided.
+     *
+     * @param array<string, int|string> $failedEdit
+     * @param array<string, int|string> $laterEdit
+     * @param list<int>                 $expectedReadGroups
+     * @param list<string>              $keptFields
+     */
+    #[Test]
+    #[DataProvider('laterEditProvider')]
+    public function theRollbackLeavesWhatALaterEditDecided(
+        array $failedEdit,
+        array $laterEdit,
+        bool $whileTheValueIsStored,
+        array $expectedReadGroups,
+        string $expectedContext,
+        array $keptFields,
+    ): void {
+        $recordUid = $this->createRecord('atomic_later_' . bin2hex(random_bytes(4)), self::ORIGINAL_DESCRIPTION);
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
+
+        $vault = self::createStub(VaultServiceInterface::class);
+        if ($whileTheValueIsStored) {
+            $vault->method('rotate')->willReturnCallback(fn () => $this->saveRecord($recordUid, $laterEdit));
+        }
+
+        $errorLog = $this->saveWithFailingAudit(
+            $recordUid,
+            ['description' => self::CHANGED_DESCRIPTION, ...$failedEdit],
+            $vault,
+            fn () => $whileTheValueIsStored || $laterEdit === [] ? null : $this->saveRecord($recordUid, $laterEdit),
+        );
+
+        $readGroups = $this->loadMmGroups(self::READ_MM_TABLE, $recordUid);
+        self::assertSame($expectedReadGroups, $readGroups);
+        self::assertSame((string) count($readGroups), $this->readColumn($recordUid, 'allowed_groups'));
+        self::assertSame([20], $this->loadMmGroups(self::WRITE_MM_TABLE, $recordUid));
+        self::assertSame($expectedContext, $this->readColumn($recordUid, 'context'));
+        self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
+
+        if ($keptFields === []) {
+            self::assertStringContainsString('the metadata change was reverted', $errorLog);
+
+            return;
+        }
+
+        self::assertStringNotContainsString('was reverted', $errorLog);
+        self::assertStringContainsString('was not reverted in full', $errorLog);
+        self::assertStringContainsString('changed these fields since: ' . implode(', ', $keptFields) . '.', $errorLog);
+    }
+
+    /**
+     * The secret starts with the read groups 10 and 11 and an empty context.
+     *
+     * @return array<string, array{array<string, int|string>, array<string, int|string>, bool, list<int>, string, list<string>}>
+     */
+    public static function laterEditProvider(): array
+    {
+        $addsGroup    = ['allowed_groups' => '10,11,12'];
+        $removesGroup = ['allowed_groups' => '11'];
+        $setsContext  = ['context' => 'failed_edit'];
+        $laterContext = ['context' => 'later_edit'];
+
+        return [
+            'a group is added, then another is revoked'           => [$addsGroup, ['allowed_groups' => '11'], false, [11], '', ['allowed_groups']],
+            'a group is added, then all are set anew'             => [$addsGroup, ['allowed_groups' => '11,12,13'], false, [11, 13], '', ['allowed_groups']],
+            'a group is added, then removed again'                => [$addsGroup, ['allowed_groups' => '10,11'], false, [10, 11], '', ['allowed_groups']],
+            'a group is removed, then the groups are set anew'    => [$removesGroup, ['allowed_groups' => '11,13'], false, [11, 13], '', ['allowed_groups']],
+            'a group is removed, then the context is set'         => [$removesGroup, $laterContext, false, [10, 11], 'later_edit', []],
+            'the context is set twice'                            => [$setsContext, $laterContext, false, [10, 11], 'later_edit', ['context']],
+            'the context is set again while a value is stored'    => [[...$setsContext, 'secret_input' => 'new-value'], $laterContext, true, [10, 11], 'later_edit', ['context']],
+            'the groups are saved unchanged, then one is revoked' => [[...$setsContext, 'allowed_groups' => self::READ_GROUPS], ['allowed_groups' => '11'], false, [11], '', []],
+            'groups and context are set, then nothing is'         => [[...$addsGroup, ...$setsContext], [], false, [10, 11], '', []],
+        ];
+    }
+
+    /**
+     * Storing the value of the same edit writes the group relations with other
+     * sorting numbers and encodes the metadata again. Neither is a later edit.
+     * The value has an audit entry of its own, so it stays.
+     */
+    #[Test]
+    public function theRollbackTakesTheWholeEditBackWhenItStoredAValueToo(): void
+    {
+        $identifier = 'atomic_value_' . bin2hex(random_bytes(4));
+        $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
+        $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
+        $this->saveRecord($recordUid, ['metadata' => '{"team": "a"}', 'context' => 'original']);
+
+        $vault    = $this->get(VaultServiceInterface::class);
+        $errorLog = $this->saveWithFailingAudit(
+            $recordUid,
+            [
+                'description'    => self::CHANGED_DESCRIPTION,
+                'context'        => 'failed_edit',
+                'metadata'       => '{"team": "b"}',
+                'allowed_groups' => '11,12',
+                'write_groups'   => '',
+                'secret_input'   => 'new-value',
+            ],
+            $vault,
+            static fn (): null => null,
+        );
+
+        self::assertStringContainsString('the metadata change was reverted', $errorLog);
+        self::assertSame([10, 11], $this->loadMmGroups(self::READ_MM_TABLE, $recordUid));
+        self::assertSame([20], $this->loadMmGroups(self::WRITE_MM_TABLE, $recordUid));
+        self::assertSame('2', $this->readColumn($recordUid, 'allowed_groups'));
+        self::assertSame('1', $this->readColumn($recordUid, 'write_groups'));
+        self::assertSame(self::ORIGINAL_DESCRIPTION, $this->readColumn($recordUid, 'description'));
+        self::assertSame('original', $this->readColumn($recordUid, 'context'));
+        self::assertSame('{"team": "a"}', $this->readColumn($recordUid, 'metadata'));
+        self::assertSame('new-value', $vault->retrieve($identifier));
+    }
+
+    /**
      * Create path: DataHandler defers a new record's MM writes until after
      * every afterDatabaseOperations() hook has run, so the compensating
      * delete of the record happens BEFORE its relation rows are written.
@@ -527,6 +646,54 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         $this->getConnectionPool()
             ->getConnectionForTable(self::SECRET_TABLE)
             ->executeStatement('ALTER TABLE ' . self::SECRET_TABLE . ' RENAME COLUMN ' . $from . ' TO ' . $to);
+    }
+
+    /**
+     * Save through core with a hook whose audit write fails.
+     *
+     * @param array<string, int|string> $fields
+     * @param Closure(): mixed          $beforeTheFailure runs inside the audit write
+     *
+     * @return string the error log of the save
+     */
+    private function saveWithFailingAudit(int $recordUid, array $fields, VaultServiceInterface $vault, Closure $beforeTheFailure): string
+    {
+        $audit = $this->createMock(AuditLogServiceInterface::class);
+        $audit->expects(self::once())->method('log')->willReturnCallback(static function () use ($beforeTheFailure): never {
+            $beforeTheFailure();
+
+            throw new AuditWriteException('Audit failed', 1766732001);
+        });
+
+        // The next DataHandler run takes this instance, a run inside it the
+        // hook of the container.
+        GeneralUtility::addInstance(SecretTcaHook::class, new SecretTcaHook(
+            $vault,
+            $audit,
+            $this->get(AccessControlServiceInterface::class),
+            $this->get(SecretRepositoryInterface::class),
+            $this->getConnectionPool(),
+        ));
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([self::SECRET_TABLE => [$recordUid => $fields]], []);
+        $handler->process_datamap();
+
+        /** @phpstan-ignore property.internal */
+        return implode("\n", array_map(static fn (mixed $entry): string => is_scalar($entry) ? (string) $entry : '', $handler->errorLog));
+    }
+
+    /**
+     * @param array<string, int|string> $fields
+     */
+    private function saveRecord(int $recordUid, array $fields): void
+    {
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([self::SECRET_TABLE => [$recordUid => $fields]], []);
+        $handler->process_datamap();
+
+        /** @phpstan-ignore property.internal */
+        $errorLog = $handler->errorLog;
+        self::assertSame([], $errorLog, 'This edit must succeed.');
     }
 
     private function updateAclGroups(int $recordUid, string $allowedGroups, string $writeGroups): void

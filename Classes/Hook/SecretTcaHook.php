@@ -32,6 +32,7 @@ use TYPO3\CMS\Core\DataHandling\DataHandler;
 use WeakMap;
 
 use function array_key_exists;
+use function count;
 use function in_array;
 use function is_scalar;
 use function is_string;
@@ -588,11 +589,26 @@ final class SecretTcaHook
 
         $claimed = $this->claimedRevisions[$dataHandler][$uid] ?? null;
 
-        // Get the secret identifier for operations
-        $record = $this->readRecord($uid, ['identifier', 'owner_uid', 'allowed_groups', 'scope_pid']);
+        // Get the secret identifier for operations, and what core has just
+        // written. Read before the value is stored below: that saves the row
+        // and the group relations again.
+        $changedColumns = $this->submittedColumns($fieldArray);
+        $record         = $this->readRecord($uid, array_values(array_unique([
+            'identifier',
+            'owner_uid',
+            'allowed_groups',
+            'scope_pid',
+            ...($status === 'update' ? $changedColumns : []),
+        ])));
         if ($record === null) {
             return;
         }
+
+        $originalMmRelations = $this->originalMmRelations[$dataHandler][$originalId] ?? [];
+        $writtenMmRelations  = $this->snapshotMmRelations(
+            $uid,
+            array_keys(array_intersect(self::PRIVILEGED_MM_COLUMNS, array_keys($originalMmRelations))),
+        );
 
         $identifier = is_string($record['identifier'] ?? null) ? $record['identifier'] : '';
         // Below, a failed creation removes this row again. So it has to be the
@@ -686,8 +702,7 @@ final class SecretTcaHook
         // and metadata-only column changes. Both are all-or-nothing here as
         // well (SEC-3): if the audit write fails, the database change is
         // reverted so no mutation persists without a tamper-evident record.
-        $originalMetadata    = $this->originalMetadata[$dataHandler][$originalId] ?? null;
-        $originalMmRelations = $this->originalMmRelations[$dataHandler][$originalId] ?? [];
+        $originalMetadata = $this->originalMetadata[$dataHandler][$originalId] ?? null;
 
         if ($status === 'new') {
             $this->completeRecordCreation(
@@ -701,7 +716,6 @@ final class SecretTcaHook
             return;
         }
 
-        $changedColumns = $this->submittedColumns($fieldArray);
         if ($changedColumns === []) {
             return;
         }
@@ -712,6 +726,7 @@ final class SecretTcaHook
             $changedColumns,
             $originalMetadata,
             $originalMmRelations,
+            ['columns' => array_intersect_key($record, array_flip($changedColumns)), 'relations' => $writtenMmRelations],
             $dataHandler,
         );
     }
@@ -1087,10 +1102,11 @@ final class SecretTcaHook
     }
 
     /**
-     * Audit a metadata-only column change. If the audit write fails, the
-     * captured pre-change state is written back so the change does not
-     * persist unaudited: the scalar column values AND the MM relation rows
-     * behind the privileged ACL columns.
+     * Audit a metadata-only column change. If the audit write fails, what
+     * this edit changed is taken back so the change does not persist
+     * unaudited: the scalar column values AND the MM relation rows behind the
+     * privileged ACL columns. What another write changed since stays, and the
+     * message names it: that write has its own audit entry.
      *
      * Restoring the count column alone would be worse than not reverting at
      * all — it would leave the row claiming the old number of groups while
@@ -1099,9 +1115,10 @@ final class SecretTcaHook
      * both halves succeeded; a partial result is reported as
      * "NOT revertible" so the inconsistency is surfaced, not hidden.
      *
-     * @param list<string>                                                                     $changedColumns
-     * @param array<string, mixed>|null                                                        $originalMetadata
-     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $originalMmRelations
+     * @param list<string>                                                                                                                      $changedColumns
+     * @param array<string, mixed>|null                                                                                                         $originalMetadata
+     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>>                                                  $originalMmRelations
+     * @param array{columns: array<string, mixed>, relations: array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>>} $written             the changed columns and the submitted tiers as this edit left them
      */
     private function auditMetadataUpdateOrCompensate(
         string $identifier,
@@ -1109,6 +1126,7 @@ final class SecretTcaHook
         array $changedColumns,
         ?array $originalMetadata,
         array $originalMmRelations,
+        array $written,
         DataHandler $dataHandler,
     ): void {
         try {
@@ -1120,22 +1138,16 @@ final class SecretTcaHook
                 'FormEngine edit: ' . implode(', ', $changedColumns),
             );
         } catch (Throwable $e) {
-            $reverted = $originalMetadata !== null
-                && $originalMetadata !== []
-                && $this->revertRow($uid, $originalMetadata);
-
-            // Restore the relation rows even when the row revert failed, so
-            // the effective ACL stops granting the unaudited widening either
-            // way; $reverted stays false so the log reports the row half.
-            if ($originalMmRelations !== []) {
-                if (!$this->restoreMmRelations($uid, $originalMmRelations)) {
-                    $reverted = false;
-                }
-
-                // The relation rows changed, so the revision moves again. A
-                // failing advance must not skip the reconciliation log below.
-                $this->tryAdvanceRevision($uid);
-            }
+            // The relation rows come first, so the effective ACL stops
+            // granting the unaudited widening even when the row revert fails.
+            [$tiersReverted, $changedTiers] = $this->takeBackMmRelations($uid, $originalMmRelations, $written['relations']);
+            [$rowReverted, $changedValues]  = $this->takeBackColumns(
+                $uid,
+                $originalMetadata ?? [],
+                $written['columns'],
+                array_keys(array_intersect(self::PRIVILEGED_MM_COLUMNS, array_keys($originalMmRelations))),
+            );
+            $reverted = $tiersReverted && $rowReverted && $originalMetadata !== null;
 
             // A changed ACL column whose tier is absent from the snapshot
             // means the pre-change read failed: the relations cannot be
@@ -1154,9 +1166,163 @@ final class SecretTcaHook
                 null,
                 1,
                 'Vault audit logging failed: ' . $e->getMessage() . ' — the metadata change was '
-                . ($reverted ? 'reverted (no mutation may persist without an audit entry).' : 'NOT revertible; manual reconciliation required.'),
+                . $this->describeRollback($reverted, $changedTiers, $changedValues),
             );
         }
+    }
+
+    /**
+     * @param list<string> $changedTiers  the ACL columns another write changed since
+     * @param list<string> $changedValues the other columns another write changed since
+     */
+    private function describeRollback(bool $reverted, array $changedTiers, array $changedValues): string
+    {
+        $changedSince = [...$changedTiers, ...$changedValues];
+        if ($changedSince === []) {
+            return $reverted
+                ? 'reverted (no mutation may persist without an audit entry).'
+                : 'NOT revertible; manual reconciliation required.';
+        }
+
+        return ($reverted ? 'not reverted in full; check the record.' : 'NOT revertible; manual reconciliation required.')
+            . ' Another write changed these fields since: ' . implode(', ', $changedSince) . '. They keep what it wrote'
+            . ($changedTiers === [] ? '.' : ', without the groups that this edit added. Groups that this edit removed were not given back.');
+    }
+
+    /**
+     * Take back what this edit did to the group tiers. Tiers are compared by
+     * group and not by `sorting`, which storing the value of the same edit
+     * writes anew.
+     *
+     * A tier that still holds the groups this edit left gets its earlier rows
+     * back. From any other tier the groups this edit added are removed.
+     * A group this edit had removed is not given back there, because the other
+     * write set the tier without it.
+     *
+     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $original
+     * @param array<string, list<array{uid_foreign: int, sorting: int, sorting_foreign: int}>> $written
+     *
+     * @return array{bool, list<string>} whether every tier was taken back, and the columns another write changed since
+     */
+    private function takeBackMmRelations(int $uid, array $original, array $written): array
+    {
+        $tiers = array_intersect(self::PRIVILEGED_MM_COLUMNS, array_keys($original));
+        if ($tiers === []) {
+            return [true, []];
+        }
+
+        $current      = $this->snapshotMmRelations($uid, array_keys($tiers));
+        $reverted     = true;
+        $changedSince = [];
+        foreach ($tiers as $column => $mmTable) {
+            // A tier that could not be read is not known to be unchanged.
+            $isKnown = isset($written[$mmTable], $current[$mmTable]);
+            $left    = $this->groupsOf($written[$mmTable] ?? $current[$mmTable] ?? []);
+            if ($isKnown && $left === $this->groupsOf($current[$mmTable])) {
+                $reverted = $this->restoreMmRelations($uid, [$mmTable => $original[$mmTable]]) && $reverted;
+
+                continue;
+            }
+
+            $before = $this->groupsOf($original[$mmTable]);
+            if ($isKnown && $left !== $before) {
+                $changedSince[] = $column;
+            }
+
+            $reverted = $this->removeGroups($uid, $mmTable, array_values(array_diff($left, $before))) && $isKnown && $reverted;
+        }
+
+        // The relation rows changed, so the revision moves again. A failing
+        // advance must not skip the reconciliation log of the caller.
+        $this->tryAdvanceRevision($uid);
+
+        return [$reverted, $changedSince];
+    }
+
+    /**
+     * @param list<array{uid_foreign: int, sorting: int, sorting_foreign: int}> $relations
+     *
+     * @return list<int> the group uids in ascending order
+     */
+    private function groupsOf(array $relations): array
+    {
+        $groups = array_unique(array_column($relations, 'uid_foreign'));
+        sort($groups);
+
+        return $groups;
+    }
+
+    /**
+     * @param list<int> $groups
+     */
+    private function removeGroups(int $uid, string $mmTable, array $groups): bool
+    {
+        if (!$this->connectionPool instanceof ConnectionPool) {
+            return false;
+        }
+
+        try {
+            foreach ($groups as $group) {
+                $this->connectionPool->getConnectionForTable($mmTable)->delete($mmTable, ['uid_local' => $uid, 'uid_foreign' => $group]);
+            }
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Take back the row columns that still hold what this edit wrote. The
+     * column of a group tier gets the number of groups the tier has now.
+     *
+     * @param array<string, mixed> $original
+     * @param array<string, mixed> $written
+     * @param list<string>         $tierColumns the ACL columns whose relations were taken back
+     *
+     * @return array{bool, list<string>} whether the row was taken back, and the columns another write changed since
+     */
+    private function takeBackColumns(int $uid, array $original, array $written, array $tierColumns): array
+    {
+        $counts       = array_flip($tierColumns);
+        $original     = array_diff_key(array_intersect_key($original, $written), $counts);
+        $values       = [];
+        $changedSince = [];
+
+        try {
+            $current = $original === [] ? [] : $this->readRecord($uid, array_keys($original));
+        } catch (Throwable) {
+            $current = null;
+        }
+
+        foreach ($current === null ? [] : $original as $column => $value) {
+            if ($this->holdsSameValue($column, $written[$column], $current[$column] ?? null)) {
+                $values[$column] = $value;
+            } else {
+                $changedSince[] = $column;
+            }
+        }
+
+        foreach ($this->snapshotMmRelations($uid, $tierColumns) as $mmTable => $relations) {
+            $values[(string) array_search($mmTable, self::PRIVILEGED_MM_COLUMNS, true)] = count($relations);
+        }
+
+        $isReverted = $values === [] ? $changedSince !== [] : $this->revertRow($uid, $values);
+
+        return [$isReverted && $current !== null, $changedSince];
+    }
+
+    /**
+     * Storing a value encodes the metadata again, so that column is compared
+     * by its content.
+     */
+    private function holdsSameValue(string $column, mixed $written, mixed $current): bool
+    {
+        if ($column === 'metadata') {
+            return Secret::fromDatabaseRow([$column => $written])->getMetadata() === Secret::fromDatabaseRow([$column => $current])->getMetadata();
+        }
+
+        return (is_scalar($written) ? (string) $written : '') === (is_scalar($current) ? (string) $current : '');
     }
 
     /**

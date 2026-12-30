@@ -1418,13 +1418,17 @@ final class SecretTcaHookTest extends TestCase
     {
         $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
 
+        $written = [
+            self::READ_GROUPS_MM  => [['uid_foreign' => 4, 'sorting' => 1, 'sorting_foreign' => 0]],
+            self::WRITE_GROUPS_MM => [['uid_foreign' => 5, 'sorting' => 1, 'sorting_foreign' => 0]],
+        ];
         $calls      = [];
         $connection = $this->recordingConnection($calls);
         $pool       = $this->poolWith([
             self::TABLE           => $connection,
             self::READ_GROUPS_MM  => $connection,
             self::WRITE_GROUPS_MM => $connection,
-        ]);
+        ], $written);
 
         $messages = [];
         $this->invokePrivate($this->hookWith($pool), 'auditMetadataUpdateOrCompensate', [
@@ -1436,6 +1440,7 @@ final class SecretTcaHookTest extends TestCase
                 self::READ_GROUPS_MM  => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
                 self::WRITE_GROUPS_MM => [],
             ],
+            ['columns' => ['allowed_groups' => 1, 'write_groups' => 1], 'relations' => $written],
             $this->capturingDataHandler($messages),
         ]);
 
@@ -1449,6 +1454,8 @@ final class SecretTcaHookTest extends TestCase
     {
         $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
 
+        // The rollback compares the row with what the edit wrote.
+        $this->stubBackendRecords([['allowed_groups' => 2]]);
         $calls = [];
         $pool  = $this->poolWith([self::TABLE => $this->recordingConnection($calls)]);
 
@@ -1460,6 +1467,7 @@ final class SecretTcaHookTest extends TestCase
             ['allowed_groups' => 1],
             // Snapshot read failed for the changed tier: no entry at all.
             [],
+            ['columns' => ['allowed_groups' => 2], 'relations' => []],
             $this->capturingDataHandler($messages),
         ]);
 
@@ -1478,6 +1486,7 @@ final class SecretTcaHookTest extends TestCase
     {
         $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
 
+        $written  = [self::READ_GROUPS_MM => [['uid_foreign' => 4, 'sorting' => 1, 'sorting_foreign' => 0]]];
         $rowCalls = [];
         $pool     = $this->poolWith([
             self::TABLE          => $this->recordingConnection($rowCalls),
@@ -1485,7 +1494,7 @@ final class SecretTcaHookTest extends TestCase
                 $rowCalls,
                 transactionFailure: new RuntimeException('transaction rolled back'),
             ),
-        ]);
+        ], $written);
 
         $messages = [];
         $this->invokePrivate($this->hookWith($pool), 'auditMetadataUpdateOrCompensate', [
@@ -1494,9 +1503,60 @@ final class SecretTcaHookTest extends TestCase
             ['allowed_groups'],
             ['allowed_groups' => 1],
             [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]],
+            ['columns' => ['allowed_groups' => 1], 'relations' => $written],
             $this->capturingDataHandler($messages),
         ]);
 
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('NOT revertible; manual reconciliation required.', $messages[0]);
+    }
+
+    /**
+     * @return array<string, array{array<string, list<array<string, int>>>, list<array<string, int>>|Throwable}>
+     */
+    public static function unreadableTierProvider(): array
+    {
+        $relations = [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0], ['uid_foreign' => 4, 'sorting' => 2, 'sorting_foreign' => 0]];
+
+        return [
+            'after the write'  => [[], $relations],
+            'at rollback time' => [[self::READ_GROUPS_MM => $relations], new RuntimeException('read refused')],
+        ];
+    }
+
+    /**
+     * Without both reads nobody knows whether another write set the tier. The
+     * group this edit added goes, the one it removed does not come back.
+     *
+     * @param array<string, list<array<string, int>>> $written
+     * @param list<array<string, int>>|Throwable      $current
+     */
+    #[Test]
+    #[DataProvider('unreadableTierProvider')]
+    public function aTierThatCouldNotBeReadOnlyLosesTheAddedGroup(array $written, array|Throwable $current): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+
+        $calls      = [];
+        $connection = $this->recordingConnection($calls);
+        $pool       = $this->poolWith(
+            [self::TABLE => $connection, self::READ_GROUPS_MM => $connection],
+            [self::READ_GROUPS_MM => $current],
+        );
+
+        $messages = [];
+        $this->invokePrivate($this->hookWith($pool), 'auditMetadataUpdateOrCompensate', [
+            self::SECRET_IDENTIFIER,
+            5,
+            ['allowed_groups'],
+            ['allowed_groups' => 2],
+            [self::READ_GROUPS_MM => [['uid_foreign' => 2, 'sorting' => 1, 'sorting_foreign' => 0], ['uid_foreign' => 3, 'sorting' => 2, 'sorting_foreign' => 0]]],
+            ['columns' => ['allowed_groups' => 2], 'relations' => $written],
+            $this->capturingDataHandler($messages),
+        ]);
+
+        self::assertSame(['delete', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 4]], $calls[0]);
+        self::assertNotContains('insert', array_column($calls, 0));
         self::assertCount(1, $messages);
         self::assertStringContainsString('NOT revertible; manual reconciliation required.', $messages[0]);
     }
@@ -2251,10 +2311,10 @@ final class SecretTcaHookTest extends TestCase
         // Both halves of the rollback ran: the row columns AND the MM rows the
         // widened ACL replaced.
         self::assertSame([
-            ['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5]],
             ['transactional'],
             ['delete', self::READ_GROUPS_MM, ['uid_local' => 5]],
             ['insert', self::READ_GROUPS_MM, ['uid_local' => 5, 'uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]],
+            ['update', self::TABLE, ['allowed_groups' => 1], ['uid' => 5]],
         ], $writes);
     }
 
@@ -2431,12 +2491,14 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
-     * @param array<string, Connection> $connections table => connection; a request for any
-     *                                               other table fails the test
+     * @param array<string, Connection>                           $connections table => connection; a request for any
+     *                                                                         other table fails the test
+     * @param array<string, list<array<string, mixed>>|Throwable> $relations   MM table => what a read of it answers
      */
-    private function poolWith(array $connections): ConnectionPool
+    private function poolWith(array $connections, array $relations = []): ConnectionPool
     {
-        $pool = self::createStub(ConnectionPool::class);
+        $reads = [];
+        $pool  = self::createStub(ConnectionPool::class);
         $pool->method('getConnectionForTable')->willReturnCallback(
             static function (string $table) use ($connections): Connection {
                 self::assertArrayHasKey($table, $connections, 'unexpected connection request for ' . $table);
@@ -2444,6 +2506,7 @@ final class SecretTcaHookTest extends TestCase
                 return $connections[$table];
             },
         );
+        $pool->method('getQueryBuilderForTable')->willReturnCallback($this->queryBuilderFactory($relations, $reads));
 
         return $pool;
     }
