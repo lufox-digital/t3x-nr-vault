@@ -31,6 +31,7 @@ use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\StartTimeRestriction;
 use TYPO3\CMS\Core\Package\PackageManager;
 
+use function array_slice;
 use function count;
 use function in_array;
 use function is_array;
@@ -56,6 +57,12 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
         'fe_users.password',    // Contains password hashes (bcrypt/argon2)
     ];
 
+    /** How many values of a column the scan judges. */
+    private const SAMPLE_SIZE = 5;
+
+    /** How many rows it reads at once while it looks for them past migrated rows. */
+    private const SAMPLE_PAGE_SIZE = 100;
+
     /** @var array<string, SecretFinding> */
     private array $detectedSecrets = [];
 
@@ -69,6 +76,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
         // catalogue (ADR-031), so the scanner and every redactor recognise the
         // same shapes.
         private readonly SecretRedactorInterface $secretRedactor,
+        private readonly LinkedSecretLookup $linkedSecretLookup,
     ) {}
 
     /**
@@ -292,28 +300,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
 
             if ($count > 0) {
                 // Check if values look encrypted (vault identifiers or encrypted blobs)
-                $sampleQuery  = $this->connectionPool->getQueryBuilderForTable($tableName);
-                $restrictions = $sampleQuery->getRestrictions();
-                $restrictions->removeByType(HiddenRestriction::class);
-                $restrictions->removeByType(StartTimeRestriction::class);
-                $restrictions->removeByType(EndTimeRestriction::class);
-                $samples = $sampleQuery
-                    ->select($columnName)
-                    ->from($tableName)
-                    ->where(
-                        $sampleQuery->expr()->isNotNull($columnName),
-                        $sampleQuery->expr()->neq($columnName, $sampleQuery->createNamedParameter('')),
-                        // Values shaped like a UUID v7 identifier, the filter
-                        // vault:migrate-field uses, would fill the sample
-                        // without counting: hidden rows that hold identifiers
-                        // must not hide a visible row's plaintext.
-                        $sampleQuery->expr()->notLike($columnName, $sampleQuery->createNamedParameter('________-____-7___-____-____________')),
-                    )
-                    ->setMaxResults(5)
-                    ->executeQuery()
-                    ->fetchAllAssociative();
-
-                [$plaintextCount, $patterns] = $this->matchPattern($samples, $columnName);
+                [$plaintextCount, $patterns] = $this->matchPattern($this->sampleRows($tableName, $columnName), $columnName);
 
                 if ($plaintextCount > 0) {
                     $recordCount = is_numeric($count) ? (int) $count : 0;
@@ -335,6 +322,58 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 'error'  => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * The first rows whose value may be plaintext. Rows that hold the
+     * identifier of a secret linked to the column are left out, not only skipped in the
+     * result: a sample full of them would hide the plaintext of another row
+     * (#603).
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function sampleRows(string $tableName, string $columnName): array
+    {
+        $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($tableName, $columnName);
+        $pageSize          = $linkedIdentifiers === [] ? self::SAMPLE_SIZE : self::SAMPLE_PAGE_SIZE;
+        $samples           = [];
+        $offset            = 0;
+
+        do {
+            $sampleQuery  = $this->connectionPool->getQueryBuilderForTable($tableName);
+            $restrictions = $sampleQuery->getRestrictions();
+            $restrictions->removeByType(HiddenRestriction::class);
+            $restrictions->removeByType(StartTimeRestriction::class);
+            $restrictions->removeByType(EndTimeRestriction::class);
+            $sampleQuery->orderBy('uid');
+            $sampleQuery->setFirstResult($offset);
+            $rows = $sampleQuery
+                ->select($columnName)
+                ->from($tableName)
+                ->where(
+                    $sampleQuery->expr()->isNotNull($columnName),
+                    $sampleQuery->expr()->neq($columnName, $sampleQuery->createNamedParameter('')),
+                    // Values shaped like a UUID v7 identifier, the filter
+                    // vault:migrate-field uses, would fill the sample
+                    // without counting: hidden rows that hold identifiers
+                    // must not hide a visible row's plaintext.
+                    $sampleQuery->expr()->notLike($columnName, $sampleQuery->createNamedParameter('________-____-7___-____-____________')),
+                )
+                ->setMaxResults($pageSize)
+                ->executeQuery()
+                ->fetchAllAssociative();
+
+            foreach ($rows as $row) {
+                $value = $row[$columnName] ?? '';
+                if (!is_string($value) || !isset($linkedIdentifiers[$value])) {
+                    $samples[] = $row;
+                }
+            }
+
+            $offset += $pageSize;
+        } while (count($samples) < self::SAMPLE_SIZE && count($rows) === $pageSize);
+
+        return array_slice($samples, 0, self::SAMPLE_SIZE);
     }
 
     /**
