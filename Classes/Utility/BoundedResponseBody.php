@@ -74,7 +74,7 @@ final class BoundedResponseBody
         int $maximumBytes,
     ): void {
         $declaredLength = trim($response->getHeaderLine('Content-Length'));
-        if ($declaredLength === '' || preg_match('/\A[0-9]+\z/', $declaredLength) !== 1) {
+        if ($declaredLength === '' || preg_match('/\A\d+\z/', $declaredLength) !== 1) {
             return;
         }
 
