@@ -27,8 +27,10 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use RuntimeException;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Expression\ExpressionBuilder;
@@ -1386,11 +1388,13 @@ final class SecretRepositoryTest extends TestCase
      * PostgreSQL transactions and is not reproduced by the functional suite.).
      */
     #[Test]
-    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(): void
+    #[TestWith(['40001'])]
+    #[TestWith(['40P01'])]
+    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(string $sqlState): void
     {
         $connection = $this->useStrictConnectionMock();
         $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
-        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('40001'));
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure($sqlState));
 
         $this->expectException(ConcurrentModificationException::class);
 
@@ -1421,6 +1425,34 @@ final class SecretRepositoryTest extends TestCase
         $this->subject->findRevisionByUid(42);
     }
 
+    /**
+     * @return iterable<string, array{AbstractPlatform, int, class-string<Throwable>}>
+     */
+    public static function changedRowErrors(): iterable
+    {
+        yield 'MariaDB' => [new MariaDBPlatform(), 1020, ConcurrentModificationException::class];
+        yield 'MySQL' => [new MySQLPlatform(), 1020, ConcurrentModificationException::class];
+        yield 'another error of MariaDB' => [new MariaDBPlatform(), 1021, DriverException::class];
+        yield 'the number on PostgreSQL' => [new PostgreSQLPlatform(), 1020, DriverException::class];
+        yield 'the number on SQLite' => [new SQLitePlatform(), 1020, DriverException::class];
+    }
+
+    /**
+     * @param class-string<Throwable> $expected
+     */
+    #[Test]
+    #[DataProvider('changedRowErrors')]
+    public function aRowThatChangedSinceTheSnapshotIsAnOvertakenWriteOnMySqlAndMariaDb(AbstractPlatform $platform, int $code, string $expected): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('HY000', $code));
+
+        $this->expectException($expected);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
     #[Test]
     public function aMissingRowHasNoRevision(): void
     {
@@ -1431,12 +1463,12 @@ final class SecretRepositoryTest extends TestCase
         self::assertNull($this->subject->findRevisionByUid(42));
     }
 
-    private function driverFailure(string $sqlState): DeadlockException
+    private function driverFailure(string $sqlState, int $code = 0): DriverException
     {
-        $driver = new class ($sqlState) extends RuntimeException implements DriverExceptionInterface {
-            public function __construct(private readonly string $state)
+        $driver = new class ($sqlState, $code) extends RuntimeException implements DriverExceptionInterface {
+            public function __construct(private readonly string $state, int $code)
             {
-                parent::__construct('driver failure');
+                parent::__construct('driver failure', $code);
             }
 
             public function getSQLState(): string
@@ -1446,7 +1478,7 @@ final class SecretRepositoryTest extends TestCase
         };
 
         // The PostgreSQL driver converts SQLSTATE 40001 to a DeadlockException.
-        return new DeadlockException($driver, null);
+        return $sqlState === '40001' ? new DeadlockException($driver, null) : new DriverException($driver, null);
     }
 
     /**

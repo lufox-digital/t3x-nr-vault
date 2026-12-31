@@ -92,7 +92,7 @@ The main service for interacting with the vault.
       :throws ValidationException: If the identifier is invalid.
       :throws AccessDeniedException: If the per-secret ACL or the operation permission refuses the write — ``secret.create`` on a new secret, ``secret.rotate`` on an existing one, and additionally ``secret.manage_policy`` when the options change the owner or the group tiers.
       :throws EncryptionException: If encryption fails.
-      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split, or in a delete that races a store, the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). Read the secret again and repeat the write.
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split, or in a delete that races a store, the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). Read the secret again and repeat the write. In a transaction of the caller, repeat the whole transaction, see :ref:`api-caller-transactions`.
 
       Operation permissions and the per-secret ACL are two independent gates.
       Holding one never implies the other, and both are asserted before the
@@ -145,6 +145,7 @@ The main service for interacting with the vault.
       :returntype: string|null
       :throws AccessDeniedException: If user lacks read permission.
       :throws SecretExpiredException: If the secret has expired.
+      :throws ConcurrentModificationException: Only in a transaction of the caller that the database ended, see :ref:`api-caller-transactions`.
 
    .. php:method:: retrieveForFrontend(string $identifier)
 
@@ -186,7 +187,7 @@ The main service for interacting with the vault.
       :param string $identifier: The secret identifier.
       :param string $reason: Optional reason for deletion (logged).
       :throws SecretNotFoundException: If secret doesn't exist, or another process deleted it since it was read.
-      :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). On the local adapter and on the transactional external paths nothing was deleted; on an external adapter a delete that races a store can remove the winner's value and put the old one back (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__).
+      :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). On the local adapter and on the transactional external paths nothing was deleted; on an external adapter a delete that races a store can remove the winner's value and put the old one back (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). In a transaction of the caller, repeat the whole transaction, see :ref:`api-caller-transactions`.
       :throws AccessDeniedException: If user lacks delete permission.
 
    .. php:method:: assertDeletable(string $identifier): void
@@ -219,7 +220,7 @@ The main service for interacting with the vault.
       :throws SecretNotFoundException: If the secret does not exist.
       :throws AccessDeniedException: If the per-secret ACL or the ``secret.rotate`` operation permission refuses it.
       :throws EncryptionException: If encryption fails.
-      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__).
+      :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). In a transaction of the caller, repeat the whole transaction, see :ref:`api-caller-transactions`.
 
    .. php:method:: setEnabled(string $identifier, bool $enabled, string $reason = ''): void
 
@@ -286,6 +287,23 @@ The main service for interacting with the vault.
       Get an HTTP client that can inject secrets into requests.
 
       :returns: A PSR-18 compatible vault-aware HTTP client.
+
+.. _api-caller-transactions:
+
+Calls inside a transaction of the caller
+----------------------------------------
+
+The local adapter refuses a write inside a database transaction that the caller
+opened, with an ``AuditWriteException``
+(:ref:`adr-050-local-mutation-transactions`). ``retrieve()`` works there, and so
+do writes through an external adapter.
+
+The database can end such a transaction, because another access changed the same
+row since the transaction read it. The call then throws
+``ConcurrentModificationException``, or ``AuditWriteException`` when this
+happened to the audit entry. On MySQL and MariaDB everything the caller wrote in
+the transaction before is gone, and a commit is refused. Do not repeat the single
+call: roll back and repeat the whole transaction.
 
 .. _api-encryption-service:
 
@@ -625,7 +643,7 @@ Clearing a vault field on the live record revokes the secret everywhere: once th
 Clearing a vault field and typing a new value before saving stores the new value as a new secret under a new identifier. The secret it replaces is deleted once TYPO3 has written all records of the save, for TCA and FlexForm vault fields alike. It is kept when the submitted identifier is not the one the record itself stores, and when any row of the table still holds it in the same field: a translation, a workspace version, or a soft-deleted record that an undelete can bring back. The delete needs the same rights as any other: without them the new value is saved, the replaced secret stays in the vault and the editor gets an error message.
 The vault hooks read the key of a record in a data map as TYPO3 does: a plain integer is the uid of an existing record, everything else creates a new one, also a string with a number in it. A new record never takes over a secret of an existing one. A submitted ``uid`` of a new record is ignored, unless an administrator forces it with ``DataHandler::$suggestedInsertUids``.
 A translation that shares a vault field with its language parent (``l10n_mode = exclude`` or ``allowLanguageSynchronization``) takes the parent's secret, also one that is entered later. Setting the parent of a new or an existing record therefore needs the right to edit the parent, whether or not it holds a secret now: the right to change the table, to edit content on its page, and access to the record and its language. This holds for TCA vault fields and for FlexForm columns with a vault field in any data structure the TCA names, and for a synchronised field also for the translation source. Without the right the pointer is not saved, the error message names it, and the other values are saved. An unchanged or an empty pointer is accepted; one that does not name exactly one record (a uid, or a table and a uid) is not saved. Localising a record needs only the rights TYPO3 asks for, and so does a copy on the page of the original. A translation copied to another page keeps its parent only with the right to edit that parent, whatever its language; otherwise the copy gets no parent and no shared secret. An import asks for the same right, except from an administrator. Who may read or change the shared secret is decided by the rights of the secret, not by the right to edit the translation. Known limit: the structures of other record types are searched as text, with the files they name as ``FILE:``; a sheet that names its file without that prefix is not found there. The structure of the parent's present type is read as TYPO3 reads it.
-The backend form of a secret submits the revision the secret had when the form was opened. The save is refused when another write changed the secret since: nothing is written, no group either, and the editor is told to reload the form. The revision also rises when TYPO3 refuses the save after this check, and with a save that changes nothing: another form that is open then is refused as well, and so is a write that has read the secret before. When a form is submitted twice, the second save reports that nothing was saved, although the first one was. When another write lands while the save is running, the typed value is not stored, and a message says that a part of the change may not hold. A save through :php:`DataHandler` without a revision is not compared. Known limits: another write that reads the secret after this check and writes before the save has ended is not refused; the fields and groups then hold what was written last, also a mix of both, so a group that was removed can keep its access. The editor gets the message in that case too, and has to check the groups. A column that another extension adds to the table submits the revision only in a form that also shows a field of this extension.
+The backend form of a secret submits the revision the secret had when the form was opened. The save is refused when another write changed the secret since: nothing is written, no group either, and the editor is told to reload the form. The revision also rises when TYPO3 refuses the save after this check, and with a save that changes nothing: another form that is open then is refused as well, and so is a write that has read the secret before. When a form is submitted twice, the second save reports that nothing was saved, although the first one was. When another write lands while the save is running, the typed value is not stored, and a message says that a part of the change may not hold. A save through :php:`DataHandler` without a revision is not compared. Another write during the save is not refused, but it changes only its own columns: a rotation, and a store that submits no options, keep the settings and the groups of the form. Known limit: when two forms, or a form and a store that submits settings or groups, are saved at the same moment, the fields and groups hold what was written last, also a mix of both, so a group that was removed can keep its access. The editor gets the message in each of these cases and has to check the groups. A column that another extension adds to the table submits the revision only in a form that also shows a field of this extension.
 A synchronised translation (``allowLanguageSynchronization``) shares the secret of the record it follows. It takes over the identifier only when the user may edit that record and may write the field. Otherwise the field keeps what it holds, and the backend shows a message. When a translation that shares the secret gets a value of its own, that becomes a new secret, which needs the right to create secrets, and the shared secret stays as it is. Clearing the field then only empties it. In a workspace such a change is refused, because publishing would apply it to the shared secret. Known limits: a save of the followed record by a user without these rights does not reach a translation that holds another secret, which keeps its value, with a message; and in a FlexForm only the right to the followed record is checked, see the next paragraph.
 A FlexForm column with a vault field in a data structure the TCA names, or in the one of the record, names only secrets of its own record. This holds for the whole value, for every form in which it is submitted, and for new and existing records: when a save would add the identifier of another secret, the column is left out, the editor gets an error message and the other values are saved. What the record holds already can be saved again. A translation may name the secrets of its parent; with ``allowLanguageSynchronization`` a save that adds them needs the right to edit the record it follows. When the kind of the record selects the data structure, a copy keeps no identifier of the original, except those of the record it follows as a translation. An undo from the history brings back no secret that the record does not hold any more. A value that is no valid FlexForm is refused too. Text that is no identifier of a secret is content. An import by an administrator and default values from the configuration are not checked.
 A listener of a vault event that throws after the change was saved does not undo it: the record keeps its new identifier or stays cleared, workspace versions are updated as for any saved change, and the editor gets a warning that the change does not have to be repeated.

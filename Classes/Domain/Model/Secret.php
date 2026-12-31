@@ -14,6 +14,7 @@ use Netresearch\NrVault\Crypto\EncryptionAlgorithm;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Exception\ValidationException;
 
+use function array_key_exists;
 use function count;
 use function intval;
 use function is_array;
@@ -32,10 +33,14 @@ final readonly class Secret
 {
     private const CRYPTO_FIELDS_LABEL = 'cryptographic fields';
 
+    /** Columns that the form of a secret or a read of it can change at any time. */
+    private const SETTINGS = ['scope_pid', 'description', 'owner_uid', 'context', 'frontend_accessible', 'expires_at', 'metadata', 'cruser_id', 'hidden', 'read_count', 'last_read_at'];
+
     /**
-     * @param int[]                $allowedGroups Backend group UIDs with READ access (read-only tier)
-     * @param int[]                $writeGroups   Backend group UIDs with WRITE access (read + write tier)
+     * @param int[]                $allowedGroups  Backend group UIDs with READ access (read-only tier)
+     * @param int[]                $writeGroups    Backend group UIDs with WRITE access (read + write tier)
      * @param array<string, mixed> $metadata
+     * @param array<string, mixed> $storedSettings Column values of the settings as the row held them when it was read
      *
      * @throws ValidationException If cryptographic fields are inconsistent
      */
@@ -70,6 +75,7 @@ final readonly class Secret
         public int $readCount = 0,
         public int $lastReadAt = 0,
         public int $revision = 0,
+        private array $storedSettings = [],
     ) {
         // Envelope-encryption fields must be consistently set or unset — a
         // partial set indicates a programming error that would produce an
@@ -498,7 +504,7 @@ final readonly class Secret
 
         $encryptedValue = $row['encrypted_value'] ?? null;
 
-        return new self(
+        $secret = new self(
             identifier: (string) ($row['identifier'] ?? ''),
             uid: isset($row['uid']) ? (int) $row['uid'] : null,
             scopePid: (int) ($row['scope_pid'] ?? 0),
@@ -529,6 +535,47 @@ final readonly class Secret
             readCount: (int) ($row['read_count'] ?? 0),
             lastReadAt: (int) ($row['last_read_at'] ?? 0),
             revision: (int) ($row['revision'] ?? 0),
+        );
+
+        return $secret->asStored();
+    }
+
+    /**
+     * The secret as its row holds it now.
+     *
+     * @internal
+     */
+    public function asStored(): self
+    {
+        return $this->cloneWith(['storedSettings' => $this->settings()]);
+    }
+
+    /**
+     * This secret, to be written over the row that $stored was read from.
+     *
+     * @internal
+     */
+    public function over(self $stored): self
+    {
+        return $this->cloneWith(['storedSettings' => $stored->storedSettings]);
+    }
+
+    /**
+     * The row for an UPDATE: without the settings that are as they were read,
+     * so a write keeps what somebody else has changed in the meantime.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>
+     */
+    public function toChangedRow(): array
+    {
+        $stored = $this->storedSettings;
+
+        return array_filter(
+            $this->toDatabaseRow(),
+            static fn (mixed $value, string $column): bool => !array_key_exists($column, $stored) || $stored[$column] !== $value,
+            ARRAY_FILTER_USE_BOTH,
         );
     }
 
@@ -584,6 +631,14 @@ final readonly class Secret
             'read_count'           => $this->readCount,
             'last_read_at'         => $this->lastReadAt,
         ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function settings(): array
+    {
+        return array_intersect_key($this->toDatabaseRow(), array_flip(self::SETTINGS));
     }
 
     /**

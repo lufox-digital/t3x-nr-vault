@@ -24,6 +24,9 @@ final class CallbackDataHandlerHook
     /** @var (Closure(): void)|null */
     public static ?Closure $beforeWrite = null;
 
+    /** @var (Closure(): void)|null after core wrote the row */
+    public static ?Closure $afterWrite = null;
+
     /** @var (Closure(): void)|null */
     public static ?Closure $beforeCommand = null;
 
@@ -46,6 +49,15 @@ final class CallbackDataHandlerHook
     {
         $callback          = self::$beforeWrite;
         self::$beforeWrite = null;
+        if ($callback instanceof Closure) {
+            $callback();
+        }
+    }
+
+    public function processDatamap_afterDatabaseOperations(): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
+    {
+        $callback         = self::$afterWrite;
+        self::$afterWrite = null;
         if ($callback instanceof Closure) {
             $callback();
         }

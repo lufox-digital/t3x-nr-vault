@@ -981,6 +981,7 @@ final class VaultRotateMasterKeyCommand extends Command
 
             $this->secretRepository->save(
                 $secret->withReEncryptedDek($reEncrypted->encryptedDek, $reEncrypted->nonce),
+                false,
             );
 
             return true;

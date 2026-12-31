@@ -20,6 +20,10 @@ use function sprintf;
  *
  * Nothing of the refused write was applied. Reading the secret again and
  * repeating the write is safe.
+ *
+ * Inside a transaction of the caller, the database can have ended that
+ * transaction with everything the caller wrote in it. The caller then has to
+ * roll back and repeat the whole transaction, not the single call.
  */
 final class ConcurrentModificationException extends VaultException
 {

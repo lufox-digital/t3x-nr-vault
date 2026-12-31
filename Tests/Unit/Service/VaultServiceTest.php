@@ -811,10 +811,8 @@ final class VaultServiceTest extends TestCase
     }
 
     #[Test]
-    public function storeManagesTheGroupTiersOnAnOrdinaryUpdate(): void
+    public function storeLeavesTheGroupTiersAloneWhenNoneAreSubmitted(): void
     {
-        // A record that already holds a value was read with its relations
-        // complete, so the tiers it carries are authoritative.
         $existing = new Secret(
             identifier: 'update',
             uid: 42,
@@ -838,7 +836,7 @@ final class VaultServiceTest extends TestCase
         $this->adapter
             ->expects(self::once())
             ->method('store')
-            ->with(self::isInstanceOf(Secret::class), true)
+            ->with(self::isInstanceOf(Secret::class), false)
             ->willReturnArgument(0);
 
         $this->subject->store('update', 'new-value');

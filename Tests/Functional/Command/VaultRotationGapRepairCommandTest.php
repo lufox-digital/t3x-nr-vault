@@ -134,7 +134,9 @@ final class VaultRotationGapRepairCommandTest extends AbstractVaultFunctionalTes
     {
         $vaultService = $this->get(VaultServiceInterface::class);
         $identifier   = $this->generateUuidV7();
-        $vaultService->store($identifier, 'refresh-token-written-in-the-gap');
+        $vaultService->store($identifier, 'refresh-token-written-in-the-gap', ['groups' => [1]]);
+        // A mark that a rewritten relation would lose.
+        $this->auditConnection()->executeStatement('UPDATE tx_nrvault_secret_begroups_mm SET sorting_foreign = 7');
         $this->switchToNewKey();
 
         self::assertFalse($this->canRetrieve($identifier), 'the gap secret is under the old key');
@@ -145,6 +147,7 @@ final class VaultRotationGapRepairCommandTest extends AbstractVaultFunctionalTes
         self::assertStringContainsString('Re-wrapped 1 secret(s)', $repair->getDisplay());
         self::assertSame('refresh-token-written-in-the-gap', $vaultService->retrieve($identifier));
         self::assertSame(1, $this->countAuditRows(AuditAction::MasterKeyRewrap->value, $identifier, true));
+        self::assertEquals(7, $this->auditConnection()->fetchOne('SELECT sorting_foreign FROM tx_nrvault_secret_begroups_mm'), 'The groups are left alone');
         self::assertTrue($this->verifyChain()->isValid());
     }
 

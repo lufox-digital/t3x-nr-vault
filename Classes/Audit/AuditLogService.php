@@ -20,6 +20,7 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\MasterKeyProviderInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
+use Netresearch\NrVault\Utility\OvertakenTransaction;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
@@ -200,6 +201,9 @@ final readonly class AuditLogService implements AuditLogServiceInterface
 
             $this->commitAuditLock($connection, $isSQLite);
         } catch (Throwable $e) {
+            // Inside a caller's transaction the row of the tip anchor can have
+            // changed since its snapshot; the rollback needs its savepoint then.
+            OvertakenTransaction::isReportedBy($e, $connection);
             $this->rollbackAuditLock($connection, $isSQLite);
 
             // Single failure contract: log() either persisted the entry or

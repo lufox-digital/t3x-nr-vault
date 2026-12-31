@@ -578,7 +578,7 @@ final class VaultRotationGapRepairCommand extends Command
                 throw new VaultException(sprintf('Secret "%s" disappeared while it was repaired.', $identifier), 4544303749);
             }
 
-            $this->secretRepository->save($this->rewrap($secret, $previousKey, $currentKey));
+            $this->secretRepository->save($this->rewrap($secret, $previousKey, $currentKey), false);
             $this->auditLogService->log(
                 $identifier,
                 AuditAction::MasterKeyRewrap->value,
