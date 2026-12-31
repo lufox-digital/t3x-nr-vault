@@ -161,13 +161,14 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
-     * @param int|null $expectedUid delete only the secret with this uid, not another one that has the identifier by now
+     * @param int|null $expectedUid      delete only the secret with this uid, not another one that has the identifier by now
+     * @param int|null $expectedRevision delete only a secret that has this revision
      */
-    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null): void
+    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null, ?int $expectedRevision = null): void
     {
         $this->mutate(
-            function () use ($identifier, $reason, $expectedUid): void {
-                $this->doDelete($identifier, $reason, $expectedUid);
+            function () use ($identifier, $reason, $expectedUid, $expectedRevision): void {
+                $this->doDelete($identifier, $reason, $expectedUid, $expectedRevision);
             },
         );
     }
@@ -1186,7 +1187,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
     }
 
-    private function doDelete(string $identifier, string $reason, ?int $expectedUid): void
+    private function doDelete(string $identifier, string $reason, ?int $expectedUid, ?int $expectedRevision): void
     {
         // Administrative lookup — a disabled secret must still be removable.
         $secret = $this->retrieveForWrite($identifier);
@@ -1201,6 +1202,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         // An adapter that can refuse a delete of a changed secret gets the
         // revision that was read; any other deletes whatever the row holds.
         $revisionRead = $this->revisionOf($secret);
+        if ($expectedRevision !== null && $revisionRead !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
         if ($this->adapter instanceof RevisionAwareDeleteInterface) {
             $this->adapter->deleteAtRevision($identifier, $revisionRead);
         } else {

@@ -32,7 +32,10 @@ use TYPO3\CMS\Workspaces\Event\AfterRecordPublishedEvent;
 use TYPO3\TestingFramework\Core\Functional\Framework\DataHandling\ActionService;
 use UnexpectedValueException;
 
+use function array_map;
 use function dirname;
+use function implode;
+use function is_scalar;
 
 /**
  * A publish that throws after the vault hooks set the fields of the version to
@@ -463,6 +466,96 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * #681 (3): another request rotates the live secret after the publish
+     * compared it and before core published the version.
+     */
+    #[Test]
+    public function aRotationDuringThePublishKeepsItsValueAndTheDraft(): void
+    {
+        [$liveUid, $versionUid, $liveId, $draftId] = $this->createStagedDraft();
+        CallbackDataHandlerHook::$beforeCommand    = fn () => $this->vaultService->rotate($liveId, 'newer-value', 'Rotated by another request');
+
+        $errors = $this->publishAndReadErrors($liveUid, $versionUid);
+
+        self::assertSame($liveId, $this->columnOf(self::TABLE, $liveUid, 'api_key'));
+        self::assertSame('newer-value', $this->vaultService->retrieve($liveId));
+        self::assertSame('draft-value', $this->vaultService->retrieve($draftId), 'The staged value is not lost');
+        self::assertStringContainsString('The secret staged for field "api_key" was not applied', $errors);
+        self::assertStringNotContainsString('-value', $errors);
+    }
+
+    /**
+     * The version of a translation shares the draft. It names the live secret
+     * afterwards, so its own publish does not bring the draft back.
+     */
+    #[Test]
+    public function aRotationDuringThePublishLeavesNoVersionWithTheDraft(): void
+    {
+        [$liveUid, $translationUid, $liveId] = $this->createTranslatedRecord();
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TRANSLATED_TABLE, $translationUid, ['title' => 'Translation of the version']);
+        $this->actionService->modifyRecord(self::TRANSLATED_TABLE, $liveUid, ['api_token' => $this->changed($liveId)]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $versionUid            = $this->versionOf(self::TRANSLATED_TABLE, $liveUid);
+        $translationVersionUid = $this->versionOf(self::TRANSLATED_TABLE, $translationUid);
+        $draftId               = $this->columnOf(self::TRANSLATED_TABLE, $versionUid, 'api_token');
+        self::assertSame($draftId, $this->columnOf(self::TRANSLATED_TABLE, $translationVersionUid, 'api_token'));
+        CallbackDataHandlerHook::$beforeCommand = fn () => $this->vaultService->rotate($liveId, 'newer-value', 'Rotated by another request');
+
+        $errors = $this->publishAndReadErrors($liveUid, $versionUid, self::TRANSLATED_TABLE);
+
+        self::assertStringContainsString('The secret staged for field "api_token" was not applied', $errors);
+        self::assertSame($liveId, $this->columnOf(self::TRANSLATED_TABLE, $translationVersionUid, 'api_token'));
+        self::assertSame('newer-value', $this->vaultService->retrieve($liveId));
+        self::assertSame('draft-value', $this->vaultService->retrieve($draftId));
+    }
+
+    /**
+     * #681 (3), for a field the workspace cleared: the live record goes on
+     * using the newer value.
+     */
+    #[Test]
+    public function aRotationDuringThePublishOfAClearKeepsTheSecretInUse(): void
+    {
+        $liveUid = $this->createRecord(self::TABLE, ['api_key' => 'live-value']);
+        $liveId  = $this->columnOf(self::TABLE, $liveUid, 'api_key');
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => ['value' => '', '_vault_identifier' => $liveId, '_vault_checksum' => '']]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        CallbackDataHandlerHook::$beforeCommand = fn () => $this->vaultService->rotate($liveId, 'newer-value', 'Rotated by another request');
+
+        $errors = $this->publishAndReadErrors($liveUid, $this->versionOf(self::TABLE, $liveUid));
+
+        self::assertSame('newer-value', $this->vaultService->retrieve($liveId));
+        self::assertSame($liveId, $this->columnOf(self::TABLE, $liveUid, 'api_key'));
+        self::assertStringContainsString('The clear staged for field "api_key" was not applied', $errors);
+        self::assertStringNotContainsString('-value', $errors);
+    }
+
+    /**
+     * Somebody also entered another secret in the live field before the clear
+     * was given up.
+     */
+    #[Test]
+    public function aLiveFieldFilledDuringThePublishOfAClearIsLeftAlone(): void
+    {
+        $liveUid = $this->createRecord(self::TABLE, ['api_key' => 'live-value']);
+        $liveId  = $this->columnOf(self::TABLE, $liveUid, 'api_key');
+        $GLOBALS['BE_USER']->setWorkspace(self::WORKSPACE);
+        $this->actionService->modifyRecord(self::TABLE, $liveUid, ['api_key' => ['value' => '', '_vault_identifier' => $liveId, '_vault_checksum' => '']]);
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $this->listen(AfterRecordPublishedEvent::class, function () use ($liveUid, $liveId): void {
+            $this->vaultService->rotate($liveId, 'newer-value', 'Rotated by another request');
+            $this->getConnectionPool()->getConnectionForTable(self::TABLE)->update(self::TABLE, ['api_key' => 'entered-since'], ['uid' => $liveUid]);
+        });
+
+        $this->publishAndReadErrors($liveUid, $this->versionOf(self::TABLE, $liveUid));
+
+        self::assertSame('entered-since', $this->columnOf(self::TABLE, $liveUid, 'api_key'));
+        self::assertSame('newer-value', $this->vaultService->retrieve($liveId));
+    }
+
+    /**
      * Core has written the live record when its event is dispatched, and the
      * row of the version holds the former live record until it is deleted. It
      * is no version any more that could get anything back.
@@ -558,6 +651,15 @@ final class FailedPublishTest extends AbstractVaultFunctionalTestCase
         } finally {
             $GLOBALS['BE_USER']->setWorkspace(0);
         }
+    }
+
+    private function publishAndReadErrors(int $liveUid, int $versionUid, string $table = self::TABLE): string
+    {
+        $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
+        $this->publish($table, $liveUid, $versionUid, $dataHandler);
+
+        /** @phpstan-ignore property.internal */
+        return implode("\n", array_map(static fn (mixed $entry): string => is_scalar($entry) ? (string) $entry : '', $dataHandler->errorLog));
     }
 
     /**

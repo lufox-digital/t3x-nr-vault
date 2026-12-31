@@ -9,7 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Hook;
 
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Netresearch\NrVault\Utility\VaultFieldResolver;
@@ -326,9 +328,13 @@ final class WorkspaceDiscardCleanup
      * Delete one discarded version's secret, or one a publish did not hand to
      * the live record, unless a row still holds it. A failure is reported and
      * logged on the DataHandler. True when the secret is gone. $excluding names
-     * the uids of rows that do not count as holders.
+     * the uids of rows that do not count as holders. With $expectedRevision only
+     * a secret that has this revision is deleted; another one is left to the
+     * caller.
      *
      * @param list<int> $excluding
+     *
+     * @throws ConcurrentModificationException when the secret has another revision than $expectedRevision
      */
     public function deleteUnlessHeld(
         DataHandler $dataHandler,
@@ -338,6 +344,7 @@ final class WorkspaceDiscardCleanup
         string $identifier,
         string $reason,
         array $excluding = [],
+        ?int $expectedRevision = null,
     ): bool {
         try {
             if ($this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier, $excluding)) {
@@ -351,10 +358,17 @@ final class WorkspaceDiscardCleanup
         }
 
         try {
-            $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, $reason), $dataHandler, $table, $versionUid, $fieldName);
+            $delete = $expectedRevision !== null && $this->vaultService instanceof VaultService
+                ? fn () => $this->vaultService->delete($identifier, $reason, null, $expectedRevision)
+                : fn () => $this->vaultService->delete($identifier, $reason);
+            $this->failureReporter->runChange($delete, $dataHandler, $table, $versionUid, $fieldName);
         } catch (SecretNotFoundException) {
             return true;
         } catch (Throwable $e) {
+            if ($expectedRevision !== null && $e instanceof ConcurrentModificationException) {
+                throw $e;
+            }
+
             $this->logFailure($dataHandler, $e, $table, $versionUid, $fieldName, $identifier, lookupFailed: false);
 
             return false;

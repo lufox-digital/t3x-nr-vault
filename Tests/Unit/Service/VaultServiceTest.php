@@ -25,6 +25,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\EncryptionException;
 use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
@@ -1556,6 +1557,19 @@ final class VaultServiceTest extends TestCase
         );
 
         $subject->rotate('legacy', 'new-value', 'Rotation');
+    }
+
+    #[Test]
+    public function aDeleteForAnotherRevisionThanTheSecretHasIsRefused(): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('toDelete')->withRevision(7));
+        $this->accessControlService->method('canDelete')->willReturn(true);
+        $this->adapter->expects(self::never())->method('delete');
+        $this->auditLogService->expects(self::never())->method('log');
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $this->subject->delete('toDelete', self::DELETE_REASON, expectedRevision: 6);
     }
 
     #[Test]
