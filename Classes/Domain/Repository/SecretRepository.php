@@ -741,7 +741,8 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     private function deleteGroupRows(int $uid): void
     {
         foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
-            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
+            $connection = $this->getMmConnection($mmTable);
+            $this->refusingSerializationFailure(static fn (): int => $connection->delete($mmTable, ['uid_local' => $uid]), 'uid ' . $uid, $connection);
         }
     }
 
@@ -794,16 +795,17 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      *
      * @template T
      *
-     * @param callable(): T $operation
+     * @param callable(): T   $operation
+     * @param Connection|null $connection the one $operation writes to, if it is not that of the secrets
      *
      * @return T
      */
-    private function refusingSerializationFailure(callable $operation, string $identifier): mixed
+    private function refusingSerializationFailure(callable $operation, string $identifier, ?Connection $connection = null): mixed
     {
         try {
             return $operation();
         } catch (DriverException $e) {
-            if (OvertakenTransaction::isReportedBy($e, $this->getConnection())) {
+            if (OvertakenTransaction::isReportedBy($e, $connection ?? $this->getConnection())) {
                 throw ConcurrentModificationException::forIdentifier($identifier, $e);
             }
 
@@ -862,10 +864,13 @@ final readonly class SecretRepository implements SecretRepositoryInterface
 
         // Update MM tables for the read-tier and write-tier groups.
         if ($persistGroupRelations) {
-            $this->refusingSerializationFailure(function () use ($secret): void {
-                $this->saveGroupsForSecret($secret, self::MM_TABLE_NAME, $secret->getAllowedGroups());
-                $this->saveGroupsForSecret($secret, self::MM_WRITE_TABLE_NAME, $secret->getWriteGroups());
-            }, $secret->getIdentifier());
+            foreach ([self::MM_TABLE_NAME => $secret->getAllowedGroups(), self::MM_WRITE_TABLE_NAME => $secret->getWriteGroups()] as $mmTable => $groups) {
+                $this->refusingSerializationFailure(
+                    fn () => $this->saveGroupsForSecret($secret, $mmTable, $groups),
+                    $secret->getIdentifier(),
+                    $this->getMmConnection($mmTable),
+                );
+            }
         }
 
         return $secret->asStored();
