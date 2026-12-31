@@ -65,7 +65,7 @@ final class AuditLogServiceTest extends TestCase
 
     private const USER_AGENT = 'curl/8';
 
-    private const RELEASE_LOCK_STATEMENT = 'SELECT RELEASE_LOCK("nr_vault_audit")';
+    private const RELEASE_LOCK_STATEMENT = 'DO RELEASE_LOCK("nr_vault_audit")';
 
     private ?AuditLogService $subject = null;
 

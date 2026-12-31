@@ -1,0 +1,1 @@
+- With the database driver `pdo_mysql`, every write to the vault failed with a database error, and so did the next database query of a request that had read a secret (since 0.5.0).
