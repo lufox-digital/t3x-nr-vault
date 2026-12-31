@@ -1827,7 +1827,7 @@ final class DataHandlerHook
         try {
             $this->failureReporter->runChange(fn () => $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft), $dataHandler, $table, $plan['liveUid'], $fieldName);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged. The staged copy stays in the vault, but no record uses it: enter the change again, then delete the copy.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged. The staged copy stays in the vault. Enter the change again, and check that no record uses the copy before you delete it.');
 
             try {
                 $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
