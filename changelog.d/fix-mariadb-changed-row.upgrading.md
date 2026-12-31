@@ -1,1 +1,0 @@
-- If you rotate secrets automatically, check after the update that the settings of your secrets are as you left them. This concerns installations before 1.15.2 (#670).

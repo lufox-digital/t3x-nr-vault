@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.15.2] - 2026-12-31
+
+### Upgrading from 1.15
+
+- If you rotate secrets automatically, check after the update that the settings of your secrets are as you left them. This concerns installations before 1.15.2 (#670).
+
+### Fixed
+
+- On MariaDB 11.6.2 or newer, a write to the vault that met another access to the same secret failed with a database error. A renewed OAuth refresh token could be lost. The next renewal then fails, and the connection has to be authorized again, unless client_credentials is set up.
+- A rotation no longer writes back what the form of the secret has just changed, for example who may read it or whether it is disabled (#670).
+- When the staged change of a secret cannot be applied after a workspace version was published, the staged copy stays in the vault. The live record does not use it.
+
+- A second run of the migration module over a migrated column leaves the migrated rows alone, also with another identifier pattern. Before, it stored the identifier of the first run as the value of a new secret and pointed the row at it. This also holds for a translation, a copied record or a workspace version that holds the identifier of another row. The record links of the secrets decide, so secrets migrated before version 1.12.0, which have none, are recognised only by the identifier of the current pattern (#610).
+- The scan (`vault:scan` and the migration module) no longer reports a migrated column as plaintext, and migrated rows no longer hide the plaintext of another row in the same column (#603).
+
+- With the database driver `pdo_mysql`, every write to the vault failed with a database error, and so did the next database query of a request that had read a secret (since 0.5.0).
+
+- The scan (`vault:scan` and the migration module) checks tables without the column `uid`. Before, it skipped them with a line in the log only, so the result looked clean.
+- The scan names the tables and columns it could not read, in a warning of `vault:scan` and on the scan page of the migration module, and no longer reports success in that case. The exit code of the command stays 0.
 ## [1.15.1] - 2026-12-29
 
 ### Changed
@@ -2614,7 +2633,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.2...HEAD
+[1.15.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.13.2...v1.14.0
