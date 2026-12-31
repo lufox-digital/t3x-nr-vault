@@ -1052,6 +1052,15 @@ The command detects:
 -  Extension configuration secrets.
 -  LocalConfiguration secrets (SMTP password, etc.).
 
+Tables without the column ``uid`` are checked too. The migration module cannot
+migrate such a table; use :ref:`vault:migrate-field <command-migrate-field>`
+with ``--uid-field``.
+
+When a table or column could not be read, the command prints a warning that
+names it (``Not checked, because reading them failed: ...``), and the migration
+module shows the same list. The scan is incomplete then, also when it found
+nothing. The exit code stays 0.
+
 .. _command-scan-severity:
 
 Severity levels

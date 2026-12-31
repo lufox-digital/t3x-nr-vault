@@ -24,6 +24,7 @@ use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
 use Netresearch\NrVault\Service\SecretDetectionService;
 use Netresearch\NrVault\Service\SecretDetectionServiceInterface;
+use Netresearch\NrVault\Service\UncheckedColumnsInterface;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\EventListenerTrait;
@@ -59,6 +60,8 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
     use EventListenerTrait;
 
     private const FIXTURE_TABLE = 'tx_nrvault_test_migration';
+
+    private const TABLE_WITHOUT_UID = 'tx_nrvault_test_no_uid';
 
     private const FIXTURE_COLUMN = 'secret_value';
 
@@ -931,6 +934,37 @@ final class MigrationControllerTest extends AbstractVaultFunctionalTestCase
 
         self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
         self::assertSame(1, $finding->plaintextCount);
+    }
+
+    /**
+     * A table without the column uid is scanned too, and nothing is reported
+     * as unchecked.
+     */
+    #[Test]
+    public function theScanChecksATableWithoutUid(): void
+    {
+        $connection    = $this->get(ConnectionPool::class)->getConnectionForTable(self::TABLE_WITHOUT_UID);
+        $schemaManager = $connection->createSchemaManager();
+        $table         = new Table(self::TABLE_WITHOUT_UID);
+        $table->addColumn('name', Types::STRING, ['length' => 50]);
+        $table->addColumn('api_secret', Types::TEXT, ['notnull' => false]);
+        $schemaManager->createTable($table);
+
+        try {
+            $connection->insert(self::TABLE_WITHOUT_UID, ['name' => 'first', 'api_secret' => 'plaintext-1']);
+            $connection->insert(self::TABLE_WITHOUT_UID, ['name' => 'second', 'api_secret' => 'plaintext-2']);
+            $connection->insert(self::TABLE_WITHOUT_UID, ['name' => 'empty', 'api_secret' => '']);
+
+            $detectionService = $this->get(SecretDetectionServiceInterface::class);
+            $finding          = $detectionService->scan()['database:' . self::TABLE_WITHOUT_UID . '.api_secret'] ?? null;
+        } finally {
+            $schemaManager->dropTable(self::TABLE_WITHOUT_UID);
+        }
+
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame([2, 2], [$finding->recordCount, $finding->plaintextCount]);
+        self::assertInstanceOf(UncheckedColumnsInterface::class, $detectionService);
+        self::assertSame([], $detectionService->getUncheckedColumns());
     }
 
     /**

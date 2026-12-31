@@ -214,6 +214,7 @@ final readonly class MigrationController
             'totalCount'     => $totalCount,
             'databaseCount'  => $databaseCount,
             'configCount'    => $configCount,
+            'unchecked'      => implode(', ', $this->detectionService->getUncheckedColumns()),
         ]);
 
         return $moduleTemplate->renderResponse('Migration/Scan');

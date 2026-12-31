@@ -22,6 +22,12 @@
             {f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.description')}
         </p>
 
+        <f:if condition="{unchecked}">
+            <f:be.infobox title="{f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.unchecked.title')}" state="1">
+                {f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.unchecked.text')} <code>{unchecked}</code>
+            </f:be.infobox>
+        </f:if>
+
         <f:if condition="{totalCount}">
             <f:then>
                 <!-- Summary Cards - TYPO3 v14 native card-container -->
@@ -153,9 +159,11 @@
                 </f:if>
             </f:then>
             <f:else>
-                <f:be.infobox title="{f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.no_secrets.title')}" state="0">
-                    {f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.no_secrets.text')}
-                </f:be.infobox>
+                <f:if condition="!{unchecked}">
+                    <f:be.infobox title="{f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.no_secrets.title')}" state="0">
+                        {f:translate(key: 'LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:migration.scan.no_secrets.text')}
+                    </f:be.infobox>
+                </f:if>
                 <div class="mt-4">
                     <f:be.link route="admin_vault_migration" class="btn btn-default">
                         <core:icon identifier="actions-arrow-left" size="small" />

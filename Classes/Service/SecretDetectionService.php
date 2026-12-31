@@ -25,6 +25,7 @@ use Psr\Log\LoggerInterface;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationExtensionNotConfiguredException;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationPathDoesNotExistException;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
+use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Restriction\EndTimeRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
@@ -45,7 +46,7 @@ use function strlen;
  * for values that appear to be unencrypted secrets based on naming patterns
  * and known API key formats.
  */
-final class SecretDetectionService implements SecretDetectionServiceInterface
+final class SecretDetectionService implements SecretDetectionServiceInterface, UncheckedColumnsInterface
 {
     /**
      * Table.column combinations that should be excluded (contain hashes, not secrets).
@@ -65,6 +66,9 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
 
     /** @var array<string, SecretFinding> */
     private array $detectedSecrets = [];
+
+    /** @var list<string> */
+    private array $uncheckedColumns = [];
 
     public function __construct(
         private readonly ConnectionPool $connectionPool,
@@ -104,6 +108,8 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
      */
     public function scanDatabaseTables(array $excludeTables = []): void
     {
+        $this->uncheckedColumns = [];
+
         $defaultExclusions = [
             'tx_nrvault_secret',
             'tx_nrvault_audit_log',
@@ -130,6 +136,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 $this->scanTable($tableName);
             }
         } catch (DbalException $e) {
+            $this->uncheckedColumns[] = 'database';
             $this->logger->warning('Secret detection: database scan failed', [
                 'error' => $e->getMessage(),
             ]);
@@ -234,6 +241,11 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
         return count($this->detectedSecrets);
     }
 
+    public function getUncheckedColumns(): array
+    {
+        return $this->uncheckedColumns;
+    }
+
     /**
      * Scan a specific table for secret columns.
      */
@@ -262,10 +274,11 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 }
 
                 if ($this->isSecretColumn($columnName)) {
-                    $this->analyzeTableColumn($tableName, $columnName);
+                    $this->analyzeTableColumn($tableName, $columnName, isset($columns['uid']));
                 }
             }
         } catch (DbalException $e) {
+            $this->uncheckedColumns[] = $tableName;
             $this->logger->warning('Secret detection: failed to scan table', [
                 'table' => $tableName,
                 'error' => $e->getMessage(),
@@ -276,7 +289,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
     /**
      * Analyze a table column for plaintext secrets.
      */
-    private function analyzeTableColumn(string $tableName, string $columnName): void
+    private function analyzeTableColumn(string $tableName, string $columnName, bool $hasUid): void
     {
         try {
             // Hidden and time-scheduled rows count, as the migration module
@@ -289,7 +302,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
 
             // Count non-empty values
             $count = $queryBuilder
-                ->count('uid')
+                ->count('*')
                 ->from($tableName)
                 ->where(
                     $queryBuilder->expr()->isNotNull($columnName),
@@ -300,7 +313,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
 
             if ($count > 0) {
                 // Check if values look encrypted (vault identifiers or encrypted blobs)
-                [$plaintextCount, $patterns] = $this->matchPattern($this->sampleRows($tableName, $columnName), $columnName);
+                [$plaintextCount, $patterns] = $this->matchPattern($this->sampleRows($tableName, $columnName, $hasUid), $columnName);
 
                 if ($plaintextCount > 0) {
                     $recordCount = is_numeric($count) ? (int) $count : 0;
@@ -316,6 +329,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 }
             }
         } catch (DbalException $e) {
+            $this->uncheckedColumns[] = $tableName . '.' . $columnName;
             $this->logger->warning('Secret detection: failed to analyze column', [
                 'table'  => $tableName,
                 'column' => $columnName,
@@ -330,14 +344,24 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
      * result: a sample full of them would hide the plaintext of another row
      * (#603).
      *
+     * The rows are read in pages by uid, each after the last row of the page
+     * before, so that no row is read twice. A table without that column
+     * has no order that is sure to be stable, so it is read at once. Its rows
+     * hold no linked identifiers, as a record link names a uid, and the read
+     * is then limited to the sample.
+     *
      * @return list<array<string, mixed>>
      */
-    private function sampleRows(string $tableName, string $columnName): array
+    private function sampleRows(string $tableName, string $columnName, bool $hasUid): array
     {
         $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($tableName, $columnName);
-        $pageSize          = $linkedIdentifiers === [] ? self::SAMPLE_SIZE : self::SAMPLE_PAGE_SIZE;
-        $samples           = [];
-        $offset            = 0;
+        $pageSize          = match (true) {
+            $linkedIdentifiers === [] => self::SAMPLE_SIZE,
+            $hasUid                   => self::SAMPLE_PAGE_SIZE,
+            default                   => null,
+        };
+        $samples = [];
+        $lastUid = null;
 
         do {
             $sampleQuery  = $this->connectionPool->getQueryBuilderForTable($tableName);
@@ -345,9 +369,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
             $restrictions->removeByType(HiddenRestriction::class);
             $restrictions->removeByType(StartTimeRestriction::class);
             $restrictions->removeByType(EndTimeRestriction::class);
-            $sampleQuery->orderBy('uid');
-            $sampleQuery->setFirstResult($offset);
-            $rows = $sampleQuery
+            $sampleQuery
                 ->select($columnName)
                 ->from($tableName)
                 ->where(
@@ -359,10 +381,16 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                     // must not hide a visible row's plaintext.
                     $sampleQuery->expr()->notLike($columnName, $sampleQuery->createNamedParameter('________-____-7___-____-____________')),
                 )
-                ->setMaxResults($pageSize)
-                ->executeQuery()
-                ->fetchAllAssociative();
+                ->setMaxResults($pageSize);
+            if ($hasUid) {
+                $sampleQuery->addSelect('uid')->orderBy('uid');
+            }
 
+            if ($lastUid !== null) {
+                $sampleQuery->andWhere($sampleQuery->expr()->gt('uid', $sampleQuery->createNamedParameter($lastUid, Connection::PARAM_INT)));
+            }
+
+            $rows = $sampleQuery->executeQuery()->fetchAllAssociative();
             foreach ($rows as $row) {
                 $value = $row[$columnName] ?? '';
                 if (!is_string($value) || !isset($linkedIdentifiers[$value])) {
@@ -370,8 +398,9 @@ final class SecretDetectionService implements SecretDetectionServiceInterface
                 }
             }
 
-            $offset += $pageSize;
-        } while (count($samples) < self::SAMPLE_SIZE && count($rows) === $pageSize);
+            $uid     = $rows === [] ? null : ($rows[count($rows) - 1]['uid'] ?? null);
+            $lastUid = is_numeric($uid) ? (int) $uid : null;
+        } while ($lastUid !== null && count($samples) < self::SAMPLE_SIZE && count($rows) === $pageSize);
 
         return array_slice($samples, 0, self::SAMPLE_SIZE);
     }

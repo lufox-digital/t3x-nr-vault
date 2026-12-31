@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Service;
 
+use Doctrine\DBAL\Exception\InvalidArgumentException as DbalInvalidArgumentException;
 use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Schema\AbstractSchemaManager;
 use Doctrine\DBAL\Schema\Column;
@@ -17,6 +18,7 @@ use Doctrine\DBAL\Types\IntegerType;
 use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Exception;
+use LogicException;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Secret\SecretRedactor;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
@@ -42,6 +44,8 @@ use TYPO3\CMS\Core\Package\PackageManager;
 
 use function array_slice;
 use function count;
+use function in_array;
+use function is_int;
 use function json_encode;
 use function sprintf;
 
@@ -432,6 +436,7 @@ final class SecretDetectionServiceTest extends TestCase
         $this->service->scanDatabaseTables();
 
         self::assertSame(0, $this->service->getDetectedSecretsCount());
+        self::assertSame(['database'], $this->service->getUncheckedColumns());
     }
 
     #[Test]
@@ -779,6 +784,7 @@ final class SecretDetectionServiceTest extends TestCase
         $this->service->scanDatabaseTables();
 
         self::assertSame(0, $this->service->getDetectedSecretsCount());
+        self::assertSame(['test_table'], $this->service->getUncheckedColumns());
     }
 
     #[Test]
@@ -1044,6 +1050,52 @@ final class SecretDetectionServiceTest extends TestCase
         self::assertSame(1, $finding->plaintextCount);
     }
 
+    /**
+     * A table without the column uid is scanned like any other.
+     */
+    #[Test]
+    public function scanTableChecksATableWithoutUid(): void
+    {
+        $this->scanColumnWithValues(['plaintext-1', 'plaintext-2'], 0, false);
+
+        $finding = $this->service->getDetectedSecretsBySeverity()['medium']['database:tx_myext_config.api_key'] ?? null;
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame([2, 2], [$finding->recordCount, $finding->plaintextCount]);
+        self::assertSame([], $this->service->getUncheckedColumns());
+    }
+
+    /**
+     * Without uid there is no order to page by, so linked identifiers are
+     * passed in a single read.
+     */
+    #[Test]
+    public function scanTableReadsPastMigratedRowsOfATableWithoutUid(): void
+    {
+        $values = array_fill(0, 150, 'api_1');
+        $this->scanColumnWithValues([...$values, 'late-plaintext'], 1, false);
+
+        $finding = $this->service->getDetectedSecretsBySeverity()['medium']['database:tx_myext_config.api_key'] ?? null;
+        self::assertInstanceOf(DatabaseSecretFinding::class, $finding);
+        self::assertSame(1, $finding->plaintextCount);
+    }
+
+    #[Test]
+    public function theNextScanForgetsWhatTheLastOneCouldNotCheck(): void
+    {
+        $connection = self::createStub(Connection::class);
+        $schema     = self::createStub(AbstractSchemaManager::class);
+        $schema->method('listTableNames')->willReturnOnConsecutiveCalls(['tx_myext_config'], []);
+        $schema->method('listTableColumns')->willThrowException(new DbalInvalidArgumentException('denied', 1798671002));
+        $connection->method('createSchemaManager')->willReturn($schema);
+        $this->connectionPool->method('getConnectionByName')->willReturn($connection);
+
+        $this->service->scanDatabaseTables();
+        self::assertSame(['tx_myext_config'], $this->service->getUncheckedColumns());
+
+        $this->service->scanDatabaseTables();
+        self::assertSame([], $this->service->getUncheckedColumns());
+    }
+
     #[Test]
     public function scanTableDoesNotReportAColumnWithOnlyMigratedRows(): void
     {
@@ -1077,6 +1129,7 @@ final class SecretDetectionServiceTest extends TestCase
         $this->service->scanDatabaseTables();
 
         self::assertSame(0, $this->service->getDetectedSecretsCount());
+        self::assertSame(['tx_myext_config.api_key'], $this->service->getUncheckedColumns());
     }
 
     #[Test]
@@ -1207,6 +1260,15 @@ final class SecretDetectionServiceTest extends TestCase
         self::assertGreaterThan(0, $firstCount); // previous scan found something
     }
 
+    private function uidColumn(): Column
+    {
+        $column = self::createStub(Column::class);
+        $column->method('getName')->willReturn('uid');
+        $column->method('getType')->willReturn(new IntegerType());
+
+        return $column;
+    }
+
     /**
      * Scan the column api_key of tx_myext_config, whose rows 1 to n hold the
      * given values. The secrets api_1 to api_<$migrated> are linked to the
@@ -1214,14 +1276,14 @@ final class SecretDetectionServiceTest extends TestCase
      *
      * @param list<string> $values
      */
-    private function scanColumnWithValues(array $values, int $migrated): void
+    private function scanColumnWithValues(array $values, int $migrated, bool $hasUid = true): void
     {
         $column = self::createStub(Column::class);
         $column->method('getName')->willReturn('api_key');
         $column->method('getType')->willReturn(new StringType());
         $schemaManager = self::createStub(AbstractSchemaManager::class);
         $schemaManager->method('listTableNames')->willReturn(['tx_myext_config']);
-        $schemaManager->method('listTableColumns')->willReturn(['api_key' => $column]);
+        $schemaManager->method('listTableColumns')->willReturn(['api_key' => $column] + ($hasUid ? ['uid' => $this->uidColumn()] : []));
         $connection = self::createStub(Connection::class);
         $connection->method('createSchemaManager')->willReturn($schemaManager);
 
@@ -1241,7 +1303,7 @@ final class SecretDetectionServiceTest extends TestCase
         $connectionPool = self::createStub(ConnectionPool::class);
         $connectionPool->method('getConnectionByName')->willReturn($connection);
         $connectionPool->method('getQueryBuilderForTable')->willReturnCallback(
-            fn (string $table): QueryBuilder => $this->queryBuilderOver($table === 'tx_nrvault_secret' ? $secrets : $rows),
+            fn (string $table): QueryBuilder => $this->queryBuilderOver($table === 'tx_nrvault_secret' ? $secrets : $rows, $hasUid),
         );
 
         $this->service = new SecretDetectionService(
@@ -1256,21 +1318,40 @@ final class SecretDetectionServiceTest extends TestCase
     }
 
     /**
-     * A query builder that counts the rows or returns the page asked for.
+     * A query builder that counts the rows or returns the page asked for. On
+     * a table without the column uid, a query that names uid fails.
      *
      * @param list<array<string, mixed>> $rows
      */
-    private function queryBuilderOver(array $rows): QueryBuilder
+    private function queryBuilderOver(array $rows, bool $hasUid = true): QueryBuilder
     {
-        $offset       = 0;
+        $after        = null;
+        $number       = 0;
         $limit        = null;
         $queryBuilder = self::createStub(QueryBuilder::class);
-        foreach (['count', 'select', 'from', 'where', 'orderBy'] as $method) {
+        foreach (['from', 'where'] as $method) {
             $queryBuilder->method($method)->willReturnSelf();
         }
 
-        $queryBuilder->method('setFirstResult')->willReturnCallback(static function (int $first) use (&$offset, $queryBuilder): QueryBuilder {
-            $offset = $first;
+        foreach (['count', 'select', 'addSelect', 'orderBy'] as $method) {
+            $queryBuilder->method($method)->willReturnCallback(static function (?string ...$columns) use ($hasUid, $queryBuilder): QueryBuilder {
+                if (!$hasUid && in_array('uid', $columns, true)) {
+                    throw new DbalInvalidArgumentException('no such column: uid', 1798671001);
+                }
+
+                return $queryBuilder;
+            });
+        }
+
+        // An offset makes the database read all earlier rows again.
+        $queryBuilder->method('setFirstResult')->willThrowException(new LogicException('The scan pages by uid.', 1798676801));
+        $queryBuilder->method('createNamedParameter')->willReturnCallback(static function (mixed $value) use (&$number): string {
+            $number = is_int($value) ? $value : $number;
+
+            return '?';
+        });
+        $queryBuilder->method('andWhere')->willReturnCallback(static function () use (&$after, &$number, $queryBuilder): QueryBuilder {
+            $after = $number;
 
             return $queryBuilder;
         });
@@ -1279,10 +1360,11 @@ final class SecretDetectionServiceTest extends TestCase
 
             return $queryBuilder;
         });
-        $queryBuilder->method('executeQuery')->willReturnCallback(function () use (&$offset, &$limit, $rows): Result {
+        $queryBuilder->method('executeQuery')->willReturnCallback(function () use (&$after, &$limit, $rows): Result {
             $result = self::createStub(Result::class);
             $result->method('fetchOne')->willReturn(count($rows));
-            $result->method('fetchAllAssociative')->willReturn(array_slice($rows, $offset, $limit));
+            $page = array_values(array_filter($rows, static fn (array $row): bool => $after === null || $row['uid'] > $after));
+            $result->method('fetchAllAssociative')->willReturn(array_slice($page, 0, $limit));
 
             return $result;
         });
