@@ -1,3 +1,0 @@
-- On MariaDB 11.6.2 or newer, a write to the vault that met another access to the same secret failed with a database error. A renewed OAuth refresh token could be lost. The next renewal then fails, and the connection has to be authorized again, unless client_credentials is set up.
-- A rotation no longer writes back what the form of the secret has just changed, for example who may read it or whether it is disabled (#670).
-- When the staged change of a secret cannot be applied after a workspace version was published, the staged copy stays in the vault. The live record does not use it.

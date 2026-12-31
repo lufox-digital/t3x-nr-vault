@@ -12,6 +12,8 @@ namespace Netresearch\NrVault\Service;
 /**
  * What a scan could not check. A scan that reports nothing is only clean when
  * this is empty too.
+ *
+ * @internal consumed by VaultScanCommand and MigrationController
  */
 interface UncheckedColumnsInterface
 {
