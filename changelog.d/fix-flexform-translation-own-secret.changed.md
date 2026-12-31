@@ -1,0 +1,1 @@
+- A change of a shared secret through a translation needs the right to edit the record that the translation follows, in addition to the right to the secret ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).

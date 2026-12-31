@@ -287,6 +287,10 @@ final class DataHandlerHook
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        foreach ($this->flexFormVaultHook->takeSharedClears($dataHandler) as $clear) {
+            $this->emptyVersionsHolding($clear['table'], $clear['column'], $clear['identifier'], $clear['uid'], $dataHandler, isShared: true, embedded: true);
+        }
+
         $this->replacedSecretCleanup->settle($dataHandler);
         $this->clearedTranslationCleanup?->settle($dataHandler);
         unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
@@ -1243,20 +1247,23 @@ final class DataHandlerHook
      * A write in a workspace changes a version only; it never reaches here. A
      * publish that clears the field does ($publishing). Where another record
      * keeps the secret ($isShared), only the versions of this one are emptied.
+     * In the XML of a FlexForm ($embedded) only the element is.
      * A failing lookup or update is logged as an error: the secret is gone
      * then, and the versions that still name it have to be emptied by hand.
      */
-    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler, bool $publishing = false, bool $isShared = false): void
+    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler, bool $publishing = false, bool $isShared = false, bool $embedded = false): void
     {
+        [$done, $held] = $isShared ? ['The field was cleared', 'its secret'] : ['The secret was deleted', 'it'];
+
         try {
             if (!$this->workspaceVersionLookup->isWorkspaceAware($table) || (!$publishing && $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0)) {
                 return;
             }
 
-            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $isShared ? [$uid] : $this->liveRecordsOf($table, $uid));
+            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $isShared ? [$uid] : $this->liveRecordsOf($table, $uid), $embedded);
             $versions = array_filter($versions, static fn (array $version): bool => !$isShared || $version['live'] === $uid);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', $done . ', but the workspace versions that held ' . $held . ' could not be emptied.');
 
             return;
         }
@@ -1275,11 +1282,12 @@ final class DataHandlerHook
                 // Matches the identifier too: a version whose field changed since
                 // it was looked up keeps its new value, and only rows the UPDATE
                 // changed are named in the notice.
-                if ($connection->update($table, [$fieldName => ''], ['uid' => $version['uid'], $fieldName => $identifier]) > 0) {
+                $value = $embedded ? str_replace('>' . $identifier . '<', '><', $version['value']) : '';
+                if ($connection->update($table, [$fieldName => $value], ['uid' => $version['uid'], $fieldName => $embedded ? $version['value'] : $identifier]) > 0) {
                     $emptied[] = $version;
                 }
             } catch (Throwable $e) {
-                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace version ' . $table . ':' . $version['uid'] . ' that held it could not be emptied.');
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', $done . ', but the workspace version ' . $table . ':' . $version['uid'] . ' that held ' . $held . ' could not be emptied.');
             }
         }
 
@@ -1290,7 +1298,7 @@ final class DataHandlerHook
         try {
             $this->announceEmptiedVersions($table, $fieldName, $emptied, $dataHandler, $isShared);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', 'The secret was deleted and the workspace versions that held it were emptied; the notice naming them could not be shown.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', $done . ' and the workspace versions that held ' . $held . ' were emptied; the notice naming them could not be shown.');
         }
     }
 

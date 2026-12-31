@@ -13,11 +13,13 @@ use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Tests\Functional\Fixtures\QueryRecorder\QueryRecordingMiddleware;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
+use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function implode;
@@ -53,6 +55,11 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users_create_permission.csv';
 
     protected bool $verifiesAuditChain = true;
+
+    /** @var array<string, mixed> */
+    protected array $configurationToUseInTestInstance = [
+        'DB' => ['Connections' => ['Default' => ['driverMiddlewares' => ['nr-vault-test-query-recorder' => ['target' => QueryRecordingMiddleware::class]]]]],
+    ];
 
     /**
      * Core hands the change of the source on to the translation that follows
@@ -310,6 +317,36 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
 
         self::assertSame('', $this->identifierOf($table, $this->versionOf($table, $parent)));
         self::assertSame($shared, $this->identifierOf($table, $this->versionOf($table, $translation)));
+        self::assertSame(['Field "' . $this->fieldOf($table) . '" was cleared. The field was also emptied in the workspace versions that still held it (workspace "Workspace", record ' . $table . ':' . $parent . '); publishing such a version publishes an empty field.'], $this->flashMessages());
+    }
+
+    /**
+     * The clear itself is saved. The editor learns which version still names
+     * the secret.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aVersionThatCannotBeEmptiedIsReported(string $table): void
+    {
+        $this->addWorkspace();
+        [$parent, $shared] = $this->parentWithSecret($table);
+        $translation       = $this->translationOf($table, $parent, 'custom');
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertSame('', $this->process([$table => [$parent => ['title' => 'Changed']]]));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $version = $this->versionOf($table, $parent);
+        QueryRecordingMiddleware::refuse('/^UPDATE\W+' . $table . '\W.* WHERE .*' . $this->fieldOf($table) . '/i');
+
+        try {
+            $errors = $this->process([$table => [$parent => $this->submitted($table, $shared, '', '')]]);
+        } finally {
+            QueryRecordingMiddleware::$refusedPattern = null;
+        }
+
+        self::assertStringContainsString('The field was cleared, but the workspace version ' . $table . ':' . $version . ' that held its secret could not be emptied.', $errors);
+        self::assertSame([], $this->flashMessages());
+        self::assertSame('', $this->identifierOf($table, $parent));
+        self::assertSame('the value', $this->valueOf($table, $translation));
     }
 
     /**
@@ -411,6 +448,19 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
         self::assertIsNumeric($uid);
 
         return (int) $uid;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function flashMessages(): array
+    {
+        $messages = [];
+        foreach ($this->get(FlashMessageService::class)->getMessageQueueByIdentifier()->getAllMessages() as $message) {
+            $messages[] = $message->getMessage();
+        }
+
+        return $messages;
     }
 
     private function fieldOf(string $table): string

@@ -80,6 +80,9 @@ final class FlexFormVaultHook
      */
     private WeakMap $pendingFlexSecrets;
 
+    /** @var WeakMap<DataHandler, list<array{table: string, uid: int, column: string, identifier: string}>> */
+    private WeakMap $sharedClears;
+
     /**
      * The XML a default-language record stored before its own write in a run,
      * per shared column. Core writes the default record first and then pushes
@@ -153,6 +156,7 @@ final class FlexFormVaultHook
         private readonly ?ClearedTranslationCleanup $clearedTranslationCleanup = null,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
+        $this->sharedClears         = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
         $this->discardedFlexSecrets = new WeakMap();
         $this->keptLiveFlexSecrets  = new WeakMap();
@@ -237,7 +241,22 @@ final class FlexFormVaultHook
     {
         $this->replacedSecretCleanup->reset($dataHandler);
         $this->clearedTranslationCleanup?->reset($dataHandler);
-        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler], $this->sharedClears[$dataHandler]);
+    }
+
+    /**
+     * The elements this data map run cleared while another record keeps their
+     * secret. {@see DataHandlerHook} empties the versions of these records, as
+     * for the vault fields of a plain column.
+     *
+     * @return list<array{table: string, uid: int, column: string, identifier: string}>
+     */
+    public function takeSharedClears(DataHandler $dataHandler): array
+    {
+        $clears = $this->sharedClears[$dataHandler] ?? [];
+        unset($this->sharedClears[$dataHandler]);
+
+        return $clears;
     }
 
     /**
@@ -2175,7 +2194,8 @@ final class FlexFormVaultHook
                     $this->collectClear($dataHandler, $table, $pending->flexField, $pending->identifier, $uid);
                 } elseif ($pending->replacedIdentifier !== '') {
                     $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
-                    $this->emptyOwnVersions($table, $uid, $pending->flexField, $pending->replacedIdentifier);
+                    $this->sharedClears[$dataHandler] ??= [];
+                    $this->sharedClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->replacedIdentifier];
                 }
             } elseif ($pending->isNew) {
                 $options = [
@@ -2228,23 +2248,6 @@ final class FlexFormVaultHook
                 'Vault Error',
                 ContextualFeedbackSeverity::ERROR,
             );
-        }
-    }
-
-    /**
-     * The record was cleared, but another one keeps the secret. A publish of a
-     * version of this record must not bring it back.
-     */
-    private function emptyOwnVersions(string $table, int $uid, string $column, string $identifier): void
-    {
-        foreach ($this->workspaceVersionLookup->versionsHolding($table, $column, $identifier, [$uid], true) as $version) {
-            if ($version['live'] === $uid) {
-                $this->connectionPool->getConnectionForTable($table)->update(
-                    $table,
-                    [$column => str_replace('>' . $identifier . '<', '><', $version['value'])],
-                    ['uid' => $version['uid'], $column => $version['value']],
-                );
-            }
         }
     }
 
