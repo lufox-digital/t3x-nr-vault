@@ -1773,8 +1773,9 @@ cli.allowed_operations
    (``vault:delete``, ``vault:cleanup-orphans``), ``master_key.rotate``
    (``vault:rotate-master-key``), ``audit.view`` (``vault:audit``,
    ``vault:audit --verify``, ``vault:audit-verify``) and
-   ``secret.manage_policy`` (``vault:store`` with changed ``--groups`` or
-   ``--metadata`` on an existing secret that holds a value). ``audit.export`` and ``vault.configure``
+   ``secret.manage_policy`` (``vault:store`` when ``--groups`` or ``--metadata``
+   changes a policy field or custom metadata of an existing secret that holds a
+   value). ``audit.export`` and ``vault.configure``
    gate the corresponding **backend** actions; ``vault:audit --export``
    asserts no operation permission of its own. They are still called out
    here, because the allowlist is the record of what the CLI actor has been

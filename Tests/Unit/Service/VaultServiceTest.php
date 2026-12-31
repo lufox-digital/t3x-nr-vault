@@ -599,6 +599,53 @@ final class VaultServiceTest extends TestCase
     }
 
     /**
+     * The database holds metadata as JSON, which knows no difference between
+     * 1.0 and 1.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('metadataProvider')]
+    public function storeComparesMetadataAsItIsStored(array $options, bool $needsManagePolicy): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42, metadata: ['weight' => 1, 'label' => '1', 'nested' => ['factor' => 2]]));
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects($needsManagePolicy ? self::never() : self::once())->method('store')->willReturnArgument(0);
+        if ($needsManagePolicy) {
+            $this->expectException(AccessDeniedException::class);
+            $this->expectExceptionMessageToContain('missing secret.manage_policy permission');
+        }
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
+    #[Test]
+    public function metadataThatJsonCannotHoldIsAChangeOfEmptyMetadata(): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42));
+        $this->adapter->expects(self::never())->method('store');
+        $this->expectException(AccessDeniedException::class);
+        $this->expectExceptionMessageToContain('missing secret.manage_policy permission');
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', ['metadata' => ['weight' => INF]]);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool}>
+     */
+    public static function metadataProvider(): iterable
+    {
+        yield 'a whole number as float' => [['metadata' => ['weight' => 1.0, 'label' => '1', 'nested' => ['factor' => 2.0]]], false];
+        yield 'a whole number as float, merged' => [['mergeMetadata' => ['weight' => 1.0]], false];
+        yield 'an object with the stored entries' => [['mergeMetadata' => ['nested' => (object) ['factor' => 2]]], false];
+        yield 'another number' => [['metadata' => ['weight' => 1.5, 'label' => '1', 'nested' => ['factor' => 2]]], true];
+        yield 'another number, merged' => [['mergeMetadata' => ['weight' => 1.5]], true];
+        yield 'a text instead of the number' => [['mergeMetadata' => ['weight' => '1']], true];
+        yield 'a number instead of the text' => [['mergeMetadata' => ['label' => 1]], true];
+        yield 'a value that JSON cannot hold' => [['mergeMetadata' => ['weight' => INF]], true];
+    }
+
+    /**
      * OAuthTokenManager only logs a refresh token that it cannot store, so a
      * missing permission would stay unnoticed until the next renewal fails.
      */

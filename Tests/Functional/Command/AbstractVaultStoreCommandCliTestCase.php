@@ -28,6 +28,8 @@ abstract class AbstractVaultStoreCommandCliTestCase extends AbstractVaultFunctio
 {
     protected ?string $backendUserFixture = __DIR__ . '/../Fixtures/Users/be_users.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     /**
      * Creates a secret with group 1 as the CLI user, then runs
      * `vault:store <id> --groups 3` over it.

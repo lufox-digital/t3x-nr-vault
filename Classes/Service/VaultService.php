@@ -493,8 +493,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $groupsChange = $submittedGroups !== $existingGroups;
         }
 
-        $metadata         = $optional['metadata'];
-        $existingMetadata = $existing->getMetadata();
+        $metadata         = $this->metadataAsStored($optional['metadata']);
+        $existingMetadata = $this->metadataAsStored($existing->getMetadata());
         ksort($metadata);
         ksort($existingMetadata);
 
@@ -510,6 +510,22 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
 
         $this->assertOperationGranted(VaultPermission::SecretManagePolicy, $identifier, 'Policy change');
+    }
+
+    /**
+     * The metadata as a later read returns it: the row holds JSON, where 1.0
+     * is the integer 1. What JSON cannot hold stays as it is, so it counts as
+     * a change.
+     *
+     * @param array<string, mixed> $metadata
+     *
+     * @return array<string, mixed>
+     */
+    private function metadataAsStored(array $metadata): array
+    {
+        $json = json_encode($metadata);
+
+        return is_string($json) ? Secret::fromDatabaseRow(['metadata' => $json])->getMetadata() : $metadata;
     }
 
     /**
