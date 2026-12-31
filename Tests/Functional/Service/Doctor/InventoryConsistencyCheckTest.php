@@ -9,12 +9,14 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Service\Doctor;
 
+use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Configuration\SecurityProfile;
 use Netresearch\NrVault\Service\Doctor\Check\InventoryConsistencyCheck;
 use Netresearch\NrVault\Service\Doctor\DoctorContext;
 use Netresearch\NrVault\Service\Doctor\Finding;
 use Netresearch\NrVault\Service\Doctor\FindingSeverity;
+use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -159,13 +161,29 @@ final class InventoryConsistencyCheckTest extends AbstractVaultFunctionalTestCas
     }
 
     /**
+     * The API takes a list as metadata and reads it back completely.
+     */
+    #[Test]
+    public function aListStoredThroughTheApiPasses(): void
+    {
+        $this->importCSVDataSet(__DIR__ . '/../../Hook/Fixtures/be_users.csv');
+        $this->setUpBackendUser(1);
+        $service = $this->get(VaultServiceInterface::class);
+        $service->store('list_metadata', 'value', ['metadata' => ['a', 'b']]);
+
+        self::assertSame(['a', 'b'], $this->get(VaultAdapterInterface::class)->retrieve('list_metadata')?->getMetadata());
+        $finding = $this->finding($this->inventoryFindings(), 'inventory.unreadable_metadata');
+        self::assertSame(FindingSeverity::Pass, $finding->severity);
+    }
+
+    /**
      * The report names the record, not the credential and not the content.
      */
     #[Test]
     public function metadataThatTheVaultCannotReadIsReportedByUid(): void
     {
         $uids = [];
-        foreach (['{"note":"hidden-note","weight":1e999}', '{"note":"hidden-note"', '42', '["hidden-note"]'] as $index => $metadata) {
+        foreach (['{"note":"hidden-note","weight":1e999}', '{"note":"hidden-note"', '42', '"hidden-note"'] as $index => $metadata) {
             $uids[] = $this->storeSecret('unreadable_' . $index, metadata: $metadata);
         }
 

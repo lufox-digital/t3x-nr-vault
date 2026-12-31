@@ -1739,7 +1739,7 @@ final class SecretTcaHook
     {
         $submitted = $fieldArray['metadata'] ?? '';
         $text      = is_scalar($submitted) ? str_replace("\r\n", "\n", trim((string) $submitted)) : null;
-        if ($text !== null && SecretMetadataJson::isReadable($text)) {
+        if ($text !== null && SecretMetadataJson::isReadableObject($text)) {
             return true;
         }
 

@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Utility;
 use Netresearch\NrVault\Exception\ValidationException;
 use stdClass;
 
+use function is_array;
 use function is_string;
 use function sprintf;
 
@@ -53,19 +54,30 @@ final class SecretMetadataJson
     }
 
     /**
-     * Does the column text hold named entries that the vault can read and
-     * write back? The vault writes "[]" for empty metadata.
+     * Does the vault read the column text completely, and can it write it back?
+     * Any other text reads as empty metadata.
      */
     public static function isReadable(string $text): bool
     {
         $text = trim($text);
-        if ($text === '' || $text === '[]') {
+        if ($text === '') {
             return true;
         }
 
-        $metadata = json_decode($text);
+        $metadata = json_decode($text, true);
 
-        return $metadata instanceof stdClass && self::readableJson((array) $metadata) !== null;
+        return is_array($metadata) && self::readableJson($metadata) !== null;
+    }
+
+    /**
+     * The stricter rule of the record form: a readable JSON object. The vault
+     * writes "[]" for empty metadata, so the form takes that too.
+     */
+    public static function isReadableObject(string $text): bool
+    {
+        $text = trim($text);
+
+        return self::isReadable($text) && ($text === '' || $text === '[]' || json_decode($text) instanceof stdClass);
     }
 
     /**

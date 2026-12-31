@@ -209,7 +209,7 @@ final readonly class InventoryConsistencyCheck implements ReadinessCheckInterfac
                 $listed,
                 $more > 0 ? sprintf(' and %d more', $more) : '',
             ),
-            risk: 'Metadata that is no JSON object reads as empty, and an entry such as 1e999 cannot be '
+            risk: 'Metadata that is neither a JSON object nor a JSON list reads as empty, and an entry such as 1e999 cannot be '
                 . 'written back. The link to the record that uses the secret can be part of it, so the '
                 . 'orphan cleanup does not see such a secret.',
             remediation: 'Open the records (table tx_nrvault_secret) by their uid in the backend and correct '

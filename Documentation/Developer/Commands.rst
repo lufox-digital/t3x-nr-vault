@@ -1902,10 +1902,11 @@ inventory.orphan_permissions
    restore procedure covers it with a non-admin read check.
 
 inventory.unreadable_metadata
-   The metadata of every secret is a JSON object that the vault can read and
-   write back. Warning with the count and the uids of up to 20 records
-   otherwise. No identifier and no content appears in the finding. Such metadata
-   reads as empty, so the orphan cleanup does not see the link to the record.
+   The vault can read the metadata of every secret and write it back. Warning
+   with the count and the uids of up to 20 records otherwise. No identifier and
+   no content appears in the finding. Text that is neither a JSON object nor a
+   JSON list reads as empty, so the orphan cleanup does not see the link to the
+   record. An entry such as ``1e999`` can be read, but not written back.
    Correct the field *Custom Metadata* of the record in the backend.
 
 environment.production_context
