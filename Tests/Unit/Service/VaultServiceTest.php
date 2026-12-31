@@ -2536,7 +2536,7 @@ final class VaultServiceTest extends TestCase
         } finally {
             // The second (compensating) store is the original $existing, at
             // the revision the first store wrote, or the registry refuses it.
-            self::assertEquals($existing->withRevision(1), $storeArgs[1] ?? null);
+            self::assertEquals($existing->withRevision(1)->asStored(), ($storeArgs[1] ?? null)?->asStored());
         }
     }
 

@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Tests\Functional\Service;
 use Closure;
 use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
+use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
@@ -44,6 +45,8 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
     private const IDENTIFIER = 'taken_back';
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
+
+    protected bool $verifiesAuditChain = true;
 
     /**
      * @return iterable<string, array{string}>
@@ -80,9 +83,29 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
     public function submittedGroupsAreTakenBack(): void
     {
         $before = $this->storeWithGroups([1, 2]);
-        $vault  = $this->vault(static function (): void {});
+        $vault  = $this->vault(static fn (): null => null);
 
         $this->assertTakenBack($before, [1, 2], static fn () => $vault->store(self::IDENTIFIER, 'synthetic-after', ['groups' => [3]]));
+    }
+
+    /**
+     * An adapter that cannot report its write returns the entity it was given.
+     */
+    #[Test]
+    public function submittedSettingsAreTakenBackWhateverTheAdapterReturns(): void
+    {
+        $repository = $this->get(SecretRepositoryInterface::class);
+        $adapter    = self::createStub(VaultAdapterInterface::class);
+        $adapter->method('retrieveIncludingDisabled')->willReturnCallback($repository->findByIdentifierIncludingDisabled(...));
+        $adapter->method('store')->willReturnCallback(static function (Secret $secret, bool $persistGroupRelations = true) use ($repository): Secret {
+            $repository->save($secret, $persistGroupRelations);
+
+            return $secret;
+        });
+        $this->vault(adapter: $adapter)->store(self::IDENTIFIER, 'synthetic-before', ['description' => 'before', 'owner' => 1]);
+        $vault = $this->vault(static fn (): null => null, $adapter);
+
+        $this->assertTakenBack($this->secret(), [], static fn () => $vault->store(self::IDENTIFIER, 'synthetic-after', ['description' => 'after', 'owner' => 2]));
     }
 
     /**
@@ -101,7 +124,10 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
 
         self::assertInstanceOf(AuditWriteException::class, $failure);
         $after = $this->secret();
-        self::assertSame($before->getVersion(), $after->getVersion());
+        self::assertSame(
+            [$before->getDescription(), $before->getOwnerUid(), $before->getValueChecksum(), $before->getLastRotatedAt(), $before->getVersion()],
+            [$after->getDescription(), $after->getOwnerUid(), $after->getValueChecksum(), $after->getLastRotatedAt(), $after->getVersion()],
+        );
         self::assertGreaterThan($before->getRevision() + 1, $after->getRevision(), 'Written and taken back');
         self::assertSame($groups, $after->getAllowedGroups());
         $column = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->select(['allowed_groups'], 'tx_nrvault_secret', ['uid' => $before->getUid()])->fetchOne();
@@ -127,9 +153,9 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * @param (Closure(): void)|null $afterTheRead runs between the read and the write, whose audit entry then fails; without it the audit entry is written
+     * @param (Closure(): mixed)|null $afterTheRead runs between the read and the write, whose audit entry then fails; without it the audit entry is written
      */
-    private function vault(?Closure $afterTheRead = null): VaultService
+    private function vault(?Closure $afterTheRead = null, ?VaultAdapterInterface $adapter = null): VaultService
     {
         $audit = $this->get(AuditLogServiceInterface::class);
         if ($afterTheRead instanceof Closure) {
@@ -153,7 +179,7 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
         $configuration = $this->get(ExtensionConfigurationInterface::class);
 
         return new VaultService(
-            new HashiCorpAdapter(
+            $adapter ?? new HashiCorpAdapter(
                 $this->get(LocalEncryptionAdapter::class),
                 new FileKvStore($this->instancePath . '/kv-taken-back.json', 'success'),
                 $configuration,

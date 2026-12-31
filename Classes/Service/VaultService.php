@@ -1126,7 +1126,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                             // The row is at the revision this store wrote; a
                             // write that came after it is not overwritten. The
                             // groups go back only if this store wrote them.
-                            $this->adapter->store($existing->over($secretEntity)->withRevision($revisionAfterStore), isset($options['groups']));
+                            $this->adapter->store($existing->over($secretEntity->asStored())->withRevision($revisionAfterStore), isset($options['groups']));
                             if ($this->adapter instanceof CreateCompensatingAdapterInterface) {
                                 $this->adapter->releaseStore($identifier);
                             }
