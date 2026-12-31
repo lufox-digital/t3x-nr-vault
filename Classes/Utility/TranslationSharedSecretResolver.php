@@ -156,6 +156,45 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
+     * Whether a record that is not soft-deleted holds this identifier and does
+     * not share it by its relation to $uid: neither the record and its parent,
+     * nor the translations and the versions of these. A former translation
+     * keeps the identifier of the parent it had, for example.
+     *
+     * The parent counts only when the submitted pointer names it too: a save
+     * that ends the relation, or starts another one, shares nothing.
+     *
+     * @param array<string, mixed> $fieldArray
+     * @param bool                 $embedded   the column is a FlexForm, whose XML holds the identifier
+     */
+    public function isHeldByUnrelatedRecord(string $table, string $column, string $identifier, int $uid, array $fieldArray, bool $embedded = false): bool
+    {
+        $parentField = $this->vaultFieldResolver->getTranslationParentField($table);
+        if ($parentField === null || $uid <= 0) {
+            return false;
+        }
+
+        /** @var array<string, array{ctrl?: array{versioningWS?: mixed}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $aware   = (bool) ($tca[$table]['ctrl']['versioningWS'] ?? false);
+        $default = $this->resolveParentUid($table, $uid, []);
+        if ($default <= 0 || $default !== $this->resolveParentUid($table, $uid, $fieldArray)) {
+            $live    = $aware ? $this->readColumn($table, $uid, 't3ver_oid') : null;
+            $default = is_numeric($live) && (int) $live > 0 ? (int) $live : $uid;
+        }
+
+        $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
+        $queryBuilder->andWhere($embedded
+            ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+            : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)));
+        foreach (['uid', $parentField, ...($aware ? ['t3ver_oid'] : [])] as $relation) {
+            $queryBuilder->andWhere($queryBuilder->expr()->neq($relation, $queryBuilder->createNamedParameter($default, Connection::PARAM_INT)));
+        }
+
+        return $this->hasRow($queryBuilder);
+    }
+
+    /**
      * Does any row of the table, soft-deleted rows and workspace versions
      * included, hold this identifier as the whole value of $column — the shape
      * a TCA vault field stores it in?

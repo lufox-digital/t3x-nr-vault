@@ -185,6 +185,52 @@ final readonly class WorkspaceVersionLookup
     }
 
     /**
+     * The translations of a record that hold this identifier in one workspace,
+     * 0 for the live rows: as the whole value of $column, or with $embedded
+     * inside the XML of a FlexForm. Soft-deleted rows are included, as one can
+     * come back from the recycler. A failing lookup throws.
+     *
+     * @return list<array{uid: int, live: int, value: string}> the row, the live record of a version (else 0), and what the column holds
+     */
+    public function translationsHolding(string $table, string $column, string $identifier, int $parentUid, int $workspace, bool $embedded): array
+    {
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        if ($pointer === '' || $parentUid <= 0) {
+            return [];
+        }
+
+        $aware        = $this->isWorkspaceAware($table);
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder
+            ->select('uid', $column, ...($aware ? ['t3ver_oid'] : []))
+            ->from($table)
+            ->where(
+                $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                $embedded
+                    ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+                    : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+            )
+            ->orderBy('uid');
+        if ($aware) {
+            $queryBuilder->andWhere($queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)));
+        }
+
+        $translations = [];
+        foreach ($queryBuilder->executeQuery()->fetchAllAssociative() as $row) {
+            $translations[] = [
+                'uid'   => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
+                'live'  => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+                'value' => is_string($row[$column] ?? null) ? $row[$column] : '',
+            ];
+        }
+
+        return $translations;
+    }
+
+    /**
      * Does a delete command for this row, in the DataHandler user's
      * workspace, make core keep the live record behind a delete placeholder?
      * The rule follows `DataHandler::deleteAction()`: a live row always does;

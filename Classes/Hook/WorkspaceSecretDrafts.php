@@ -300,6 +300,36 @@ final readonly class WorkspaceSecretDrafts
     }
 
     /**
+     * Whether the draft recorded for this field holds the value the live
+     * secret has now. Both are read under the publish scope, as for applying
+     * the draft; the vault keeps nothing else that tells two equal values.
+     */
+    public function draftEqualsLive(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): bool
+    {
+        if (!$this->isRecordedAs($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $draftIdentifier)) {
+            return false;
+        }
+
+        return $this->publishScope->run([$liveIdentifier, $draftIdentifier], function () use ($liveIdentifier, $draftIdentifier): bool {
+            $live  = null;
+            $draft = null;
+
+            try {
+                $live  = $this->vaultService->retrieve($liveIdentifier);
+                $draft = $this->vaultService->retrieve($draftIdentifier);
+
+                return $live !== null && $draft !== null && hash_equals($live, $draft);
+            } finally {
+                foreach ([&$live, &$draft] as &$value) {
+                    if ($value !== null) {
+                        sodium_memzero($value);
+                    }
+                }
+            }
+        });
+    }
+
+    /**
      * Rotate the live secret in place to the draft's value. Identifier,
      * owner, groups, expiry, description and record link stay. The draft is
      * left in place: it is deleted once the versions that held it are
@@ -313,7 +343,7 @@ final readonly class WorkspaceSecretDrafts
      */
     public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): void
     {
-        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier || $this->stagedOver($table, $liveUid, $fieldName, $workspace) !== $liveIdentifier || $this->liveValueOf($table, $liveUid, $fieldName) !== $liveIdentifier) {
+        if (!$this->isRecordedAs($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $draftIdentifier)) {
             throw AccessDeniedException::forIdentifier($liveIdentifier, 'no staged change recorded for this field');
         }
 
@@ -445,6 +475,18 @@ final readonly class WorkspaceSecretDrafts
         }
 
         return $this->secretRepository->sharesConnection($connection) && $this->auditLogService->sharesConnection($connection);
+    }
+
+    /**
+     * Did the workspace record exactly this draft for the field of this
+     * version, over the live secret the live row still holds?
+     */
+    private function isRecordedAs(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): bool
+    {
+        return $draftIdentifier !== ''
+            && $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) === $draftIdentifier
+            && $this->stagedOver($table, $liveUid, $fieldName, $workspace) === $liveIdentifier
+            && $this->liveValueOf($table, $liveUid, $fieldName) === $liveIdentifier;
     }
 
     /**
