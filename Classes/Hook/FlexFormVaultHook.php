@@ -19,6 +19,8 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\RecordId;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
+use RecursiveArrayIterator;
+use RecursiveIteratorIterator;
 use RuntimeException;
 use Throwable;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
@@ -47,6 +49,7 @@ use function is_array;
 use function is_int;
 use function is_numeric;
 use function is_string;
+use function iterator_to_array;
 use function sprintf;
 use function strval;
 
@@ -1586,12 +1589,15 @@ final class FlexFormVaultHook
             }
         }
 
-        // A secret that an unrelated record holds too, such as the one of a
-        // former translation, is neither rotated nor deleted from here.
+        // A secret that the record shares with one that does not take the
+        // change over, such as a former translation or the parent of a
+        // translation with a state of its own, is neither rotated nor deleted
+        // from here.
         $changesExisting = $updatesExisting && ($secretValue !== '' || $originalChecksum === '');
 
         try {
-            $sharesSecret = $changesExisting && $this->translationSharedSecretResolver->isHeldByUnrelatedRecord($table, $flexFieldName, $existingIdentifier, RecordId::uidOf($id), $recordRow, embedded: true);
+            $holds        = fn (int $followedUid): bool => $this->holdsSecret($table, $flexFieldName, $followedUid, $existingIdentifier, $dataHandler);
+            $sharesSecret = $changesExisting && $this->translationSharedSecretResolver->isSharedWithUnchangedRecord($table, $flexFieldName, $existingIdentifier, RecordId::uidOf($id), $recordRow, $dataHandler, $holds, embedded: true);
         } catch (Throwable $e) {
             $fieldData['vDEF'] = $existingIdentifier;
             if ($dataHandler instanceof DataHandler) {
@@ -1682,6 +1688,26 @@ final class FlexFormVaultHook
 
             $fieldData['vDEF'] = '';
         }
+    }
+
+    /**
+     * Does the FlexForm of the record hold this secret, in the live row or in
+     * its version, or did the record submit it in this run? A clear of it has
+     * emptied its element by now.
+     */
+    private function holdsSecret(string $table, string $column, int $uid, string $identifier, ?DataHandler $dataHandler): bool
+    {
+        /** @phpstan-ignore property.internal */
+        $submitted = $dataHandler?->datamap[$table][$uid][$column] ?? null;
+        if (is_array($submitted) && in_array($identifier, iterator_to_array(new RecursiveIteratorIterator(new RecursiveArrayIterator($submitted)), false), true)) {
+            return true;
+        }
+
+        $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
+        $version   = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true)[$column] ?? null;
+
+        return str_contains((string) $this->translationSharedSecretResolver->readColumn($table, $uid, $column), $identifier)
+            || (is_string($version) && str_contains($version, $identifier));
     }
 
     /**

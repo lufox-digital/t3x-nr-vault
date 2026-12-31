@@ -11,12 +11,18 @@ use TYPO3\CMS\Core\Information\Typo3Version;
 
 /*
  * Test-only record table with a FlexForm column that translations can follow
- * (allowLanguageSynchronization). The element "apiKey" is a vault field, for
- * records of the kind "plain" an ordinary element. A record can have children
- * of the same table.
+ * (allowLanguageSynchronization). The elements "apiKey" and "otherKey" and the
+ * "token" of an "endpoints" section item are vault fields, for records of the
+ * kind "plain" ordinary elements. A record can have children of the same table.
  */
 $structure = static fn (string $renderType): string => '<T3DataStructure><sheets><sDEF><ROOT><type>array</type><el>
     <apiKey><label>API key</label><config><type>input</type>' . $renderType . '</config></apiKey>
+    <otherKey><label>Other key</label><config><type>input</type>' . $renderType . '</config></otherKey>
+    <endpoints><title>Endpoints</title><type>array</type><section>1</section><el>
+        <endpoint><title>Endpoint</title><type>array</type><el>
+            <token><label>Token</label><config><type>input</type>' . $renderType . '</config></token>
+        </el></endpoint>
+    </el></endpoints>
     <note><label>Note</label><config><type>input</type></config></note>
     <compact><label>Compact</label><config><type>input</type><eval>nospace</eval></config></compact>
 </el></ROOT></sDEF></sheets></T3DataStructure>';

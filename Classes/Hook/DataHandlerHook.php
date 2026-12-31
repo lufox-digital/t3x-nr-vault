@@ -2524,23 +2524,11 @@ final class DataHandlerHook
             $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
             // A publish changes the secret of the live record, whatever draft the
             // version holds.
-            $live     = $workspace > 0 ? $this->liveRecordOf($table, $fieldName, (int) $id)['value'] : '';
-            $isShared = $this->translationSharedSecretResolver->isHeldByUnrelatedRecord($table, $fieldName, $live !== '' ? $live : $identifier, (int) $id, $fieldArray);
-            /** @phpstan-ignore property.internal */
-            $records  = $dataHandler->datamap[$table] ?? null;
-            $followed = !$isShared && $this->vaultFieldResolver->isSynchronisedColumn($table, $fieldName) ? $this->translationSharedSecretResolver->parentAndSource($table, $id, []) : [];
-            foreach ($followed as $followedUid) {
-                $record = is_array($records) ? $records[$followedUid] ?? null : null;
-                if (is_array($record) && ($record[$fieldName] ?? null) === $fieldArray[$fieldName]) {
-                    return $pending;
-                }
-
-                // A clear of the other record in this run has emptied its field by now.
-                $isShared = $isShared
-                    || ($this->submittedIdentifiers[$dataHandler][$table][$followedUid][$fieldName] ?? null) === $identifier
-                    || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followedUid, 0), $this->storedValueOf($table, $fieldName, $followedUid, $workspace)], true);
-            }
-
+            $live = $workspace > 0 ? $this->liveRecordOf($table, $fieldName, (int) $id)['value'] : '';
+            // A clear of the other record in this run has emptied its field by now.
+            $holds = fn (int $followedUid): bool => ($this->submittedIdentifiers[$dataHandler][$table][$followedUid][$fieldName] ?? null) === $identifier
+                || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followedUid, 0), $this->storedValueOf($table, $fieldName, $followedUid, $workspace)], true);
+            $isShared = $this->translationSharedSecretResolver->isSharedWithUnchangedRecord($table, $fieldName, $live !== '' ? $live : $identifier, (int) $id, $fieldArray, $dataHandler, $holds);
             if (!$isShared || !$this->isStoredIdentifier($table, $fieldName, $identifier, $id, $dataHandler)) {
                 return $pending;
             }
