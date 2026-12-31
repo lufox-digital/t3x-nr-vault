@@ -25,6 +25,7 @@ use Psr\Log\LoggerInterface;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationExtensionNotConfiguredException;
 use TYPO3\CMS\Core\Configuration\Exception\ExtensionConfigurationPathDoesNotExistException;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
+use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Restriction\EndTimeRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
@@ -343,7 +344,8 @@ final class SecretDetectionService implements SecretDetectionServiceInterface, U
      * result: a sample full of them would hide the plaintext of another row
      * (#603).
      *
-     * The rows are read in pages ordered by uid. A table without that column
+     * The rows are read in pages by uid, each after the last row of the page
+     * before, so that no row is read twice. A table without that column
      * has no order that is sure to be stable, so it is read at once. Its rows
      * hold no linked identifiers, as a record link names a uid, and the read
      * is then limited to the sample.
@@ -359,7 +361,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface, U
             default                   => null,
         };
         $samples = [];
-        $offset  = 0;
+        $lastUid = null;
 
         do {
             $sampleQuery  = $this->connectionPool->getQueryBuilderForTable($tableName);
@@ -367,12 +369,7 @@ final class SecretDetectionService implements SecretDetectionServiceInterface, U
             $restrictions->removeByType(HiddenRestriction::class);
             $restrictions->removeByType(StartTimeRestriction::class);
             $restrictions->removeByType(EndTimeRestriction::class);
-            if ($hasUid) {
-                $sampleQuery->orderBy('uid');
-                $sampleQuery->setFirstResult($offset);
-            }
-
-            $rows = $sampleQuery
+            $sampleQuery
                 ->select($columnName)
                 ->from($tableName)
                 ->where(
@@ -384,10 +381,16 @@ final class SecretDetectionService implements SecretDetectionServiceInterface, U
                     // must not hide a visible row's plaintext.
                     $sampleQuery->expr()->notLike($columnName, $sampleQuery->createNamedParameter('________-____-7___-____-____________')),
                 )
-                ->setMaxResults($pageSize)
-                ->executeQuery()
-                ->fetchAllAssociative();
+                ->setMaxResults($pageSize);
+            if ($hasUid) {
+                $sampleQuery->addSelect('uid')->orderBy('uid');
+            }
 
+            if ($lastUid !== null) {
+                $sampleQuery->andWhere($sampleQuery->expr()->gt('uid', $sampleQuery->createNamedParameter($lastUid, Connection::PARAM_INT)));
+            }
+
+            $rows = $sampleQuery->executeQuery()->fetchAllAssociative();
             foreach ($rows as $row) {
                 $value = $row[$columnName] ?? '';
                 if (!is_string($value) || !isset($linkedIdentifiers[$value])) {
@@ -395,8 +398,9 @@ final class SecretDetectionService implements SecretDetectionServiceInterface, U
                 }
             }
 
-            $offset += count($rows);
-        } while ($hasUid && count($samples) < self::SAMPLE_SIZE && count($rows) === $pageSize);
+            $uid     = $rows === [] ? null : ($rows[count($rows) - 1]['uid'] ?? null);
+            $lastUid = is_numeric($uid) ? (int) $uid : null;
+        } while ($lastUid !== null && count($samples) < self::SAMPLE_SIZE && count($rows) === $pageSize);
 
         return array_slice($samples, 0, self::SAMPLE_SIZE);
     }

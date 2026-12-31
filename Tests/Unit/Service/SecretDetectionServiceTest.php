@@ -18,6 +18,7 @@ use Doctrine\DBAL\Types\IntegerType;
 use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\TextType;
 use Exception;
+use LogicException;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Secret\SecretRedactor;
 use Netresearch\NrVault\Service\Detection\DatabaseSecretFinding;
@@ -44,6 +45,7 @@ use TYPO3\CMS\Core\Package\PackageManager;
 use function array_slice;
 use function count;
 use function in_array;
+use function is_int;
 use function json_encode;
 use function sprintf;
 
@@ -1323,14 +1325,15 @@ final class SecretDetectionServiceTest extends TestCase
      */
     private function queryBuilderOver(array $rows, bool $hasUid = true): QueryBuilder
     {
-        $offset       = 0;
+        $after        = null;
+        $number       = 0;
         $limit        = null;
         $queryBuilder = self::createStub(QueryBuilder::class);
         foreach (['from', 'where'] as $method) {
             $queryBuilder->method($method)->willReturnSelf();
         }
 
-        foreach (['count', 'select', 'orderBy'] as $method) {
+        foreach (['count', 'select', 'addSelect', 'orderBy'] as $method) {
             $queryBuilder->method($method)->willReturnCallback(static function (?string ...$columns) use ($hasUid, $queryBuilder): QueryBuilder {
                 if (!$hasUid && in_array('uid', $columns, true)) {
                     throw new DbalInvalidArgumentException('no such column: uid', 1798671001);
@@ -1340,8 +1343,15 @@ final class SecretDetectionServiceTest extends TestCase
             });
         }
 
-        $queryBuilder->method('setFirstResult')->willReturnCallback(static function (int $first) use (&$offset, $queryBuilder): QueryBuilder {
-            $offset = $first;
+        // An offset makes the database read all earlier rows again.
+        $queryBuilder->method('setFirstResult')->willThrowException(new LogicException('The scan pages by uid.', 1798676801));
+        $queryBuilder->method('createNamedParameter')->willReturnCallback(static function (mixed $value) use (&$number): string {
+            $number = is_int($value) ? $value : $number;
+
+            return '?';
+        });
+        $queryBuilder->method('andWhere')->willReturnCallback(static function () use (&$after, &$number, $queryBuilder): QueryBuilder {
+            $after = $number;
 
             return $queryBuilder;
         });
@@ -1350,10 +1360,11 @@ final class SecretDetectionServiceTest extends TestCase
 
             return $queryBuilder;
         });
-        $queryBuilder->method('executeQuery')->willReturnCallback(function () use (&$offset, &$limit, $rows): Result {
+        $queryBuilder->method('executeQuery')->willReturnCallback(function () use (&$after, &$limit, $rows): Result {
             $result = self::createStub(Result::class);
             $result->method('fetchOne')->willReturn(count($rows));
-            $result->method('fetchAllAssociative')->willReturn(array_slice($rows, $offset, $limit));
+            $page = array_values(array_filter($rows, static fn (array $row): bool => $after === null || $row['uid'] > $after));
+            $result->method('fetchAllAssociative')->willReturn(array_slice($page, 0, $limit));
 
             return $result;
         });
