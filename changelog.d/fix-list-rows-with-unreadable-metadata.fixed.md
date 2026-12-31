@@ -1,0 +1,1 @@
+- One record with a value that JSON cannot hold no longer stops `vault:list --format=json` and `vault:audit --format=json`. The secret is listed with `"metadata": null`, the audit entry names the changed values in the new key `unprintable`, and the error output names both.

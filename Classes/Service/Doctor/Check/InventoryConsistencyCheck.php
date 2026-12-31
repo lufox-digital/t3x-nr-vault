@@ -16,8 +16,13 @@ use Netresearch\NrVault\Service\Doctor\DocsLink;
 use Netresearch\NrVault\Service\Doctor\DoctorContext;
 use Netresearch\NrVault\Service\Doctor\Finding;
 use Netresearch\NrVault\Service\Doctor\ReadinessCheckInterface;
+use Netresearch\NrVault\Utility\SecretMetadataJson;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 
+use function array_slice;
+use function count;
+use function implode;
+use function is_string;
 use function sprintf;
 
 /**
@@ -48,8 +53,12 @@ use function sprintf;
  *   remediation instead, because the documented restore procedure is what
  *   prevents it.
  *
+ * A third check reads the metadata of each secret: text that the vault cannot
+ * read counts as empty, so the link to the record that uses the secret is lost.
+ *
  * No identifier appears in a finding. The JSON report travels into CI logs, and
- * an identifier names a credential; the counts are what an operator acts on.
+ * an identifier names a credential; the counts are what an operator acts on. The
+ * records to repair are named by their uid.
  */
 final readonly class InventoryConsistencyCheck implements ReadinessCheckInterface
 {
@@ -66,6 +75,9 @@ final readonly class InventoryConsistencyCheck implements ReadinessCheckInterfac
         'tx_nrvault_secret_begroups_mm',
         'tx_nrvault_secret_writegroups_mm',
     ];
+
+    /** How many records a finding names. */
+    private const MAX_LISTED_UIDS = 20;
 
     public function __construct(
         private ConnectionPool $connectionPool,
@@ -89,6 +101,7 @@ final readonly class InventoryConsistencyCheck implements ReadinessCheckInterfac
         return [
             $this->checkSecretsTheAuditLogRemembers(),
             $this->checkPermissionRowsPointingAtNothing(),
+            $this->checkUnreadableMetadata(),
         ];
     }
 
@@ -165,6 +178,71 @@ final readonly class InventoryConsistencyCheck implements ReadinessCheckInterfac
             docsUrl: DocsLink::BACKUP_AND_RESTORE,
             details: ['orphanCount' => $orphans],
         );
+    }
+
+    private function checkUnreadableMetadata(): Finding
+    {
+        $id = 'inventory.unreadable_metadata';
+
+        try {
+            $uids = $this->uidsWithUnreadableMetadata();
+        } catch (DbalException $throwable) {
+            return $this->unreadable($id, 'the metadata of the secrets with the form the vault reads', $throwable);
+        }
+
+        if ($uids === []) {
+            return Finding::pass(
+                id: $id,
+                summary: 'The metadata of every stored secret can be read.',
+                details: ['unreadableCount' => 0],
+            );
+        }
+
+        $listed = implode(', ', array_slice($uids, 0, self::MAX_LISTED_UIDS));
+        $more   = count($uids) - self::MAX_LISTED_UIDS;
+
+        return Finding::warning(
+            id: $id,
+            summary: sprintf(
+                '%d secret record(s) hold metadata that the vault cannot read: uid %s%s.',
+                count($uids),
+                $listed,
+                $more > 0 ? sprintf(' and %d more', $more) : '',
+            ),
+            risk: 'Metadata that is no JSON object reads as empty, and an entry such as 1e999 cannot be '
+                . 'written back. The link to the record that uses the secret can be part of it, so the '
+                . 'orphan cleanup does not see such a secret.',
+            remediation: 'Open the records (table tx_nrvault_secret) by their uid in the backend and correct '
+                . 'the field "Custom Metadata" to a JSON object, then run vault:doctor again.',
+            docsUrl: DocsLink::COMMANDS,
+            details: ['unreadableCount' => count($uids), 'uids' => $listed],
+        );
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function uidsWithUnreadableMetadata(): array
+    {
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable(self::SECRET_TABLE);
+        $queryBuilder->getRestrictions()->removeAll();
+
+        $rows = $queryBuilder
+            ->select('uid', 'metadata')
+            ->from(self::SECRET_TABLE)
+            ->where($queryBuilder->expr()->eq('deleted', 0))
+            ->orderBy('uid')
+            ->executeQuery()
+            ->iterateAssociative();
+
+        $uids = [];
+        foreach ($rows as $row) {
+            if (is_string($row['metadata']) && !SecretMetadataJson::isReadable($row['metadata'])) {
+                $uids[] = is_numeric($row['uid']) ? (int) $row['uid'] : 0;
+            }
+        }
+
+        return $uids;
     }
 
     /**

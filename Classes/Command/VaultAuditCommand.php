@@ -29,6 +29,7 @@ use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\TechnicalActorContextInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Utility\CsvFormulaSanitizer;
+use Netresearch\NrVault\Utility\JsonPrintableRow;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -41,6 +42,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 
 use function assert;
 use function count;
+use function implode;
 use function in_array;
 use function is_array;
 use function is_int;
@@ -341,7 +343,7 @@ final class VaultAuditCommand extends Command
 
             // Output to console
             match ($format) {
-                'json'  => $output->writeln(json_encode($entries, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW),
+                'json'  => $this->outputJson($io, $output, $entries),
                 'csv'   => $this->outputCsv($output, $entries),
                 default => $this->outputTable($io, $entries),
             };
@@ -599,6 +601,33 @@ final class VaultAuditCommand extends Command
             $io->error('Failed to reset the audit chain tip anchor: ' . $e->getMessage());
 
             return false;
+        }
+    }
+
+    /**
+     * An entry with a value that JSON cannot hold stays in the list and names
+     * the changed values in "unprintable".
+     *
+     * @param array<int, AuditLogEntry> $entries
+     */
+    private function outputJson(SymfonyStyle $io, OutputInterface $output, array $entries): void
+    {
+        $data        = [];
+        $unprintable = [];
+        foreach ($entries as $entry) {
+            [$row, $names] = JsonPrintableRow::from($entry->jsonSerialize());
+            if ($names !== []) {
+                $row['unprintable'] = $names;
+                $unprintable[]      = sprintf('uid %d (%s)', $entry->uid, implode(', ', $names));
+            }
+
+            $data[] = $row;
+        }
+
+        $output->writeln(json_encode($data, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
+
+        if ($unprintable !== []) {
+            $io->getErrorStyle()->warning('Not printed in full, because JSON cannot hold a value: ' . implode(', ', $unprintable) . '.');
         }
     }
 

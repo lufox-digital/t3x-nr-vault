@@ -14,6 +14,7 @@ use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\CsvFormulaSanitizer;
+use Netresearch\NrVault\Utility\JsonPrintableRow;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -23,6 +24,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 use function array_slice;
 use function count;
+use function implode;
 use function in_array;
 use function is_string;
 use function sprintf;
@@ -94,7 +96,7 @@ final class VaultListCommand extends Command
             }
 
             match ($format) {
-                'json'  => $this->outputJson($output, $secrets),
+                'json'  => $this->outputJson($io, $output, $secrets),
                 'csv'   => $this->outputCsv($output, $secrets),
                 default => $this->outputTable($io, $secrets),
             };
@@ -115,13 +117,22 @@ final class VaultListCommand extends Command
     /**
      * @param list<SecretMetadata> $secrets
      */
-    private function outputJson(OutputInterface $output, array $secrets): void
+    private function outputJson(SymfonyStyle $io, OutputInterface $output, array $secrets): void
     {
-        $data = array_map(
-            static fn (SecretMetadata $secret): array => $secret->toArray(),
-            $secrets,
-        );
+        $data        = [];
+        $unprintable = [];
+        foreach ($secrets as $secret) {
+            [$data[], $names] = JsonPrintableRow::from($secret->toArray());
+            if ($names !== []) {
+                $unprintable[] = sprintf('%s (%s)', $secret->identifier, implode(', ', $names));
+            }
+        }
+
         $output->writeln(json_encode($data, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
+
+        if ($unprintable !== []) {
+            $io->getErrorStyle()->warning('Not printed in full, because JSON cannot hold a value: ' . implode(', ', $unprintable) . '.');
+        }
     }
 
     /**

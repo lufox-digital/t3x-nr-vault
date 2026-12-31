@@ -143,6 +143,58 @@ final class InventoryConsistencyCheckTest extends AbstractVaultFunctionalTestCas
         self::assertSame(3, $finding->details['orphanCount'] ?? null);
     }
 
+    #[Test]
+    public function metadataThatTheVaultCanReadPasses(): void
+    {
+        foreach (['', '[]', '{}', '{"note":"x"}'] as $index => $metadata) {
+            $this->storeSecret('readable_' . $index, metadata: $metadata);
+        }
+
+        $this->storeSecret('archived', deleted: 1, metadata: 'broken');
+
+        $finding = $this->finding($this->inventoryFindings(), 'inventory.unreadable_metadata');
+
+        self::assertSame(FindingSeverity::Pass, $finding->severity);
+        self::assertSame(0, $finding->details['unreadableCount'] ?? null);
+    }
+
+    /**
+     * The report names the record, not the credential and not the content.
+     */
+    #[Test]
+    public function metadataThatTheVaultCannotReadIsReportedByUid(): void
+    {
+        $uids = [];
+        foreach (['{"note":"hidden-note","weight":1e999}', '{"note":"hidden-note"', '42', '["hidden-note"]'] as $index => $metadata) {
+            $uids[] = $this->storeSecret('unreadable_' . $index, metadata: $metadata);
+        }
+
+        $this->storeSecret('readable', metadata: '{"note":"x"}');
+
+        $finding = $this->finding($this->inventoryFindings(), 'inventory.unreadable_metadata');
+
+        self::assertSame(FindingSeverity::Warning, $finding->severity);
+        self::assertSame(4, $finding->details['unreadableCount'] ?? null);
+        self::assertStringContainsString('uid ' . implode(', ', $uids), $finding->summary);
+        $report = json_encode($finding->toArray(), JSON_THROW_ON_ERROR);
+        self::assertStringNotContainsString('hidden-note', $report);
+        self::assertStringNotContainsString('unreadable_0', $report);
+    }
+
+    #[Test]
+    public function aLongListOfRecordsIsCut(): void
+    {
+        $uids = [];
+        for ($i = 0; $i < 22; ++$i) {
+            $uids[] = $this->storeSecret('unreadable_' . $i, metadata: 'broken');
+        }
+
+        $finding = $this->finding($this->inventoryFindings(), 'inventory.unreadable_metadata');
+
+        self::assertSame(22, $finding->details['unreadableCount'] ?? null);
+        self::assertStringContainsString('uid ' . implode(', ', array_slice($uids, 0, 20)) . ' and 2 more', $finding->summary);
+    }
+
     /**
      * @return list<Finding>
      */
@@ -170,13 +222,14 @@ final class InventoryConsistencyCheckTest extends AbstractVaultFunctionalTestCas
         ))));
     }
 
-    private function storeSecret(string $identifier, int $deleted = 0): int
+    private function storeSecret(string $identifier, int $deleted = 0, string $metadata = ''): int
     {
         $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::SECRET_TABLE);
         $connection->insert(self::SECRET_TABLE, [
             'pid'        => 0,
             'identifier' => $identifier,
             'deleted'    => $deleted,
+            'metadata'   => $metadata,
         ]);
 
         return (int) $connection->lastInsertId();

@@ -17,7 +17,6 @@ use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\MutationNotificationException;
-use Netresearch\NrVault\Exception\ValidationException;
 use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
@@ -26,7 +25,6 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\RecordId;
 use Netresearch\NrVault\Utility\SecretMetadataJson;
-use stdClass;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Database\Connection;
@@ -1741,7 +1739,7 @@ final class SecretTcaHook
     {
         $submitted = $fieldArray['metadata'] ?? '';
         $text      = is_scalar($submitted) ? str_replace("\r\n", "\n", trim((string) $submitted)) : null;
-        if ($text === '' || $text === '[]') {
+        if ($text !== null && SecretMetadataJson::isReadable($text)) {
             return true;
         }
 
@@ -1750,17 +1748,6 @@ final class SecretTcaHook
             $stored = $uid === 0 ? null : ($this->readRecord($uid, ['metadata'])['metadata'] ?? null);
             if (is_string($stored) && $text === str_replace("\r\n", "\n", trim($stored))) {
                 return true;
-            }
-
-            $metadata = json_decode($text);
-            if ($metadata instanceof stdClass) {
-                try {
-                    SecretMetadataJson::encode((array) $metadata);
-
-                    return true;
-                } catch (ValidationException) {
-                    // Refused below like any other text that cannot be kept.
-                }
             }
         }
 
