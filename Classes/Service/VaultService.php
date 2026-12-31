@@ -1120,12 +1120,13 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($existing, $identifier, $revisionAfterStore, $secretEntity): void {
+                    function () use ($existing, $identifier, $options, $revisionAfterStore, $secretEntity): void {
                         if ($existing instanceof Secret) {
                             // Update: restore the prior encrypted envelope/version.
                             // The row is at the revision this store wrote; a
-                            // write that came after it is not overwritten.
-                            $this->adapter->store($existing->over($secretEntity)->withRevision($revisionAfterStore));
+                            // write that came after it is not overwritten. The
+                            // groups go back only if this store wrote them.
+                            $this->adapter->store($existing->over($secretEntity)->withRevision($revisionAfterStore), isset($options['groups']));
                             if ($this->adapter instanceof CreateCompensatingAdapterInterface) {
                                 $this->adapter->releaseStore($identifier);
                             }
@@ -1295,8 +1296,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 $this->compensateAuditFailure(
                     $identifier,
                     function () use ($previousSecret, $revisionAfterRotation): void {
-                        // The row is at the revision the rotation left.
-                        $this->adapter->store($previousSecret->withRevision($revisionAfterRotation));
+                        // The row is at the revision the rotation left. It
+                        // did not write the groups.
+                        $this->adapter->store($previousSecret->withRevision($revisionAfterRotation), false);
                     },
                     $auditException,
                 );
