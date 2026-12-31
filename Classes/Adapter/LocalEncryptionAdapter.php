@@ -260,6 +260,16 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
     }
 
     /**
+     * @internal see SecretRepository::lockRows()
+     */
+    public function lockRows(string $identifier): void
+    {
+        if ($this->secretRepository instanceof SecretRepository) {
+            $this->secretRepository->lockRows($identifier);
+        }
+    }
+
+    /**
      * @internal a registry write whose commit the external adapter can own
      */
     public function standaloneWriteConnection(): ?Connection

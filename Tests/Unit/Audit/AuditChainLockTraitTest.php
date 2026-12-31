@@ -138,7 +138,7 @@ final class AuditChainLockTraitTest extends TestCase
         $connection->method('beginTransaction')->willThrowException(new RuntimeException('deadlock', 1750000010));
         $connection->expects(self::once())
             ->method('executeStatement')
-            ->with('SELECT RELEASE_LOCK("nr_vault_audit")');
+            ->with('DO RELEASE_LOCK("nr_vault_audit")');
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessageToContain('deadlock');
@@ -374,7 +374,7 @@ final class AuditChainLockTraitTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $connection->expects(self::once())
             ->method('executeStatement')
-            ->with('SELECT RELEASE_LOCK("nr_vault_audit")');
+            ->with('DO RELEASE_LOCK("nr_vault_audit")');
 
         $this->subject->release($connection, false);
     }

@@ -96,9 +96,10 @@ interface VaultServiceInterface
      *
      * @return string|null The secret value, or null if not found
      *
-     * @throws AccessDeniedException  If current user lacks permission
-     * @throws EncryptionException    If decryption fails
-     * @throws SecretExpiredException If secret has expired
+     * @throws AccessDeniedException           If current user lacks permission
+     * @throws EncryptionException             If decryption fails
+     * @throws SecretExpiredException          If secret has expired
+     * @throws ConcurrentModificationException If the database ended the transaction of the caller, who has to repeat the whole transaction
      */
     public function retrieve(string $identifier): ?string;
 

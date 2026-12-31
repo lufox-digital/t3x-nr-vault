@@ -663,7 +663,8 @@ Netresearch\NrVault\Domain\Dto\VaultUsageStats (class)
   property readonly windowDays: int
 
 Netresearch\NrVault\Domain\Model\Secret (class)
-  constructor(string $identifier, ?int $uid = …, int $scopePid = …, string $description = …, ?string $encryptedValue = …, string $encryptedDek = …, string $dekNonce = …, string $valueNonce = …, int $encryptionVersion = …, string $encryptionAlgorithm = …, string $valueChecksum = …, int $ownerUid = …, array $allowedGroups = …, array $writeGroups = …, string $context = …, bool $frontendAccessible = …, int $version = …, int $expiresAt = …, int $lastRotatedAt = …, array $metadata = …, string $adapter = …, string $externalReference = …, int $tstamp = …, int $crdate = …, int $cruserId = …, bool $deleted = …, bool $hidden = …, int $readCount = …, int $lastReadAt = …, int $revision = …)
+  constructor(string $identifier, ?int $uid = …, int $scopePid = …, string $description = …, ?string $encryptedValue = …, string $encryptedDek = …, string $dekNonce = …, string $valueNonce = …, int $encryptionVersion = …, string $encryptionAlgorithm = …, string $valueChecksum = …, int $ownerUid = …, array $allowedGroups = …, array $writeGroups = …, string $context = …, bool $frontendAccessible = …, int $version = …, int $expiresAt = …, int $lastRotatedAt = …, array $metadata = …, string $adapter = …, string $externalReference = …, int $tstamp = …, int $crdate = …, int $cruserId = …, bool $deleted = …, bool $hidden = …, int $readCount = …, int $lastReadAt = …, int $revision = …, array $storedSettings = …)
+  method asStored(): self
   method cloneWithGroups(array $allowedGroups): self
   method cloneWithWriteGroups(array $writeGroups): self
   method getAdapter(): string
@@ -697,7 +698,9 @@ Netresearch\NrVault\Domain\Model\Secret (class)
   method isExpired(): bool
   method isFrontendAccessible(): bool
   method isHidden(): bool
+  method over(self $stored): self
   method static fromDatabaseRow(array $row, array $allowedGroups = …, array $writeGroups = …): self
+  method toChangedRow(): array
   method toDatabaseRow(): array
   method withAccess(int $ownerUid, array $allowedGroups, array $writeGroups, bool $frontendAccessible): self
   method withEnvelope(string $encryptedValue, string $encryptedDek, string $dekNonce, string $valueNonce, string $valueChecksum, int $encryptionVersion, string $encryptionAlgorithm): self

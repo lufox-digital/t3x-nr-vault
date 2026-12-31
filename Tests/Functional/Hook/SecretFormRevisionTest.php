@@ -9,6 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Crypto\EncryptedData;
+use Netresearch\NrVault\Domain\Model\Secret;
+use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Form\FieldWizard\VaultSecretRevision;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -76,6 +79,7 @@ final class SecretFormRevisionTest extends AbstractVaultFunctionalTestCase
     {
         CallbackDataHandlerHook::$beforeCheck = null;
         CallbackDataHandlerHook::$beforeWrite = null;
+        CallbackDataHandlerHook::$afterWrite  = null;
         parent::tearDown();
     }
 
@@ -116,6 +120,48 @@ final class SecretFormRevisionTest extends AbstractVaultFunctionalTestCase
         self::assertSame(['changed', [702, 703], 'typed value'], [$state['row']['description'], $state['groups'], $state['value']]);
         self::assertStringContainsString(self::CHANGED, $this->save($this->uid, ['description' => 'again', 'opened_revision' => (string) $opened]), 'The same form is saved once');
         self::assertSame($state, $this->state());
+    }
+
+    /**
+     * Also with a write that read the secret before the form was saved.
+     */
+    #[Test]
+    #[DataProvider('savesOfAForm')]
+    public function anotherWriteKeepsWhatTheFormHasJustChanged(bool $withRevision): void
+    {
+        $repository = $this->get(SecretRepositoryInterface::class);
+        $read       = null;
+        // Also in front of the vault hooks: only the callback behind them reads.
+        $configuration = $GLOBALS['TYPO3_CONF_VARS'];
+        self::assertIsArray($configuration);
+        $path                       = 'SC_OPTIONS|t3lib/class.t3lib_tcemain.php|processDatamapClass';
+        $hooks                      = ArrayUtility::getValueByPath($configuration, $path, '|');
+        $GLOBALS['TYPO3_CONF_VARS'] = ArrayUtility::setValueByPath($configuration, $path, ['nr_vault_test_first' => CallbackDataHandlerHook::class] + (is_array($hooks) ? $hooks : []), '|');
+
+        CallbackDataHandlerHook::$beforeWrite = static function () use ($repository, &$read): void {
+            CallbackDataHandlerHook::$beforeWrite = static function () use ($repository, &$read): void {
+                $read = $repository->findByIdentifierIncludingDisabled('form_secret');
+            };
+        };
+        CallbackDataHandlerHook::$afterWrite = static function () use ($repository, &$read): void {
+            self::assertInstanceOf(Secret::class, $read);
+            self::assertSame('first', $read->getDescription());
+            $repository->save($read->withValueRotation(new EncryptedData('other', 'other-dek', 'n1', 'n2', 'other-checksum'), 1), false);
+        };
+
+        $this->save($this->uid, ['description' => 'changed', 'allowed_groups' => '702'] + ($withRevision ? ['opened_revision' => (string) $this->revision()] : []));
+
+        $secret = $repository->findByIdentifierIncludingDisabled('form_secret');
+        self::assertSame(['changed', [702], 'other-checksum'], [$secret?->getDescription(), $secret?->getAllowedGroups(), $secret?->getValueChecksum()]);
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function savesOfAForm(): iterable
+    {
+        yield 'with the revision' => [true];
+        yield 'without a revision' => [false];
     }
 
     /**

@@ -191,7 +191,9 @@ trait AuditChainLockTrait
             return;
         }
 
-        $connection->executeStatement('SELECT RELEASE_LOCK("nr_vault_audit")');
+        // DO returns no result. The driver pdo_mysql refuses the next query
+        // while the result of a SELECT is open.
+        $connection->executeStatement('DO RELEASE_LOCK("nr_vault_audit")');
     }
 
     private function isPostgreSqlAuditConnection(Connection $connection): bool

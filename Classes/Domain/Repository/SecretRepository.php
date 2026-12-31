@@ -17,6 +17,7 @@ use Netresearch\NrVault\Domain\Dto\SecretFilters;
 use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
+use Netresearch\NrVault\Utility\OvertakenTransaction;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
@@ -181,7 +182,6 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     public function findRevisionByUid(int $uid): ?int
     {
         $connection = $this->getConnection();
-        $platform   = $connection->getDatabasePlatform();
 
         // A locking read. Inside a caller-owned REPEATABLE READ transaction a
         // plain SELECT answers from the snapshot taken at the first read, so
@@ -196,7 +196,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         // Raw SQL by design: the QueryBuilder cannot express the platform-specific
         // lock clause (nor the atomic increment in advance()), which is the scoped
         // exception the coding guidelines allow for.
-        $lock     = $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform ? ' FOR UPDATE' : '';
+        $lock     = $this->hasRowLocks() ? ' FOR UPDATE' : '';
         $revision = $this->refusingSerializationFailure(
             static fn (): mixed => $connection->fetchOne(
                 'SELECT revision FROM ' . self::TABLE_NAME . ' WHERE uid = ?' . $lock,
@@ -207,6 +207,37 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         );
 
         return is_numeric($revision) ? (int) $revision : null;
+    }
+
+    /**
+     * Lock the rows of an identifier, also a deleted one that a delete
+     * replaces, until the transaction of the caller ends.
+     *
+     * It has to be the first read of that transaction. A plain read before it
+     * takes the snapshot, and a row that changed since then is refused by
+     * MariaDB with innodb_snapshot_isolation and by PostgreSQL in REPEATABLE
+     * READ, also when only the read counter changed. SQLite has no row locks:
+     * there the transaction of a vault write holds the write lock of the
+     * database.
+     *
+     * @internal
+     *
+     * @throws ConcurrentModificationException
+     */
+    public function lockRows(string $identifier): void
+    {
+        if (!$this->hasRowLocks()) {
+            return;
+        }
+
+        $connection = $this->getConnection();
+        $this->refusingSerializationFailure(
+            static fn (): array => $connection->fetchFirstColumn(
+                'SELECT uid FROM ' . self::TABLE_NAME . ' WHERE identifier = ? FOR UPDATE',
+                [$identifier],
+            ),
+            $identifier,
+        );
     }
 
     public function exists(string $identifier): bool
@@ -334,7 +365,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
         // identifier, so this delete replaces the row of the earlier one. One
         // transaction: a refused delete leaves the earlier row in place.
         $this->refusingSerializationFailure(
-            fn () => $this->getConnection()->transactional(function () use ($superseded, $uid, $secret): void {
+            fn () => $this->getConnection()->transactional(fn () => $this->refusingSerializationFailure(function () use ($superseded, $uid, $secret): void {
                 foreach ($superseded as $supersededUid) {
                     $this->getConnection()->delete(self::TABLE_NAME, ['uid' => $supersededUid, 'deleted' => 1]);
                 }
@@ -345,7 +376,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
                 foreach ($superseded as $supersededUid) {
                     $this->deleteGroupRows($supersededUid);
                 }
-            }),
+            }, $secret->getIdentifier())),
             $secret->getIdentifier(),
         );
     }
@@ -638,10 +669,14 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function incrementReadCount(int $uid): void
     {
-        $this->getConnection()->executeStatement(
-            'UPDATE ' . self::TABLE_NAME . ' SET read_count = read_count + 1, last_read_at = ? WHERE uid = ?',
-            [time(), $uid],
-            [Connection::PARAM_INT, Connection::PARAM_INT],
+        $connection = $this->getConnection();
+        $this->refusingSerializationFailure(
+            static fn (): int|string => $connection->executeStatement(
+                'UPDATE ' . self::TABLE_NAME . ' SET read_count = read_count + 1, last_read_at = ? WHERE uid = ?',
+                [time(), $uid],
+                [Connection::PARAM_INT, Connection::PARAM_INT],
+            ),
+            'uid ' . $uid,
         );
     }
 
@@ -706,7 +741,8 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     private function deleteGroupRows(int $uid): void
     {
         foreach ([self::MM_TABLE_NAME, self::MM_WRITE_TABLE_NAME] as $mmTable) {
-            $this->getMmConnection($mmTable)->delete($mmTable, ['uid_local' => $uid]);
+            $connection = $this->getMmConnection($mmTable);
+            $this->refusingSerializationFailure(static fn (): int => $connection->delete($mmTable, ['uid_local' => $uid]), 'uid ' . $uid, $connection);
         }
     }
 
@@ -752,24 +788,24 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     }
 
     /**
-     * A PostgreSQL REPEATABLE READ transaction that touches a row another
-     * transaction committed since its snapshot fails with SQLSTATE 40001. That is
-     * the same overtaken write the revision check reports, so it surfaces as the
-     * same exception instead of a driver error (a deadlock on MySQL shares the
-     * state and is retryable the same way).
+     * A database that refuses to write a row, because another transaction has
+     * changed it since the snapshot of this one, reports the same overtaken
+     * write as the revision check. It surfaces as the same exception instead of
+     * a driver error.
      *
      * @template T
      *
-     * @param callable(): T $operation
+     * @param callable(): T   $operation
+     * @param Connection|null $connection the one $operation writes to, if it is not that of the secrets
      *
      * @return T
      */
-    private function refusingSerializationFailure(callable $operation, string $identifier): mixed
+    private function refusingSerializationFailure(callable $operation, string $identifier, ?Connection $connection = null): mixed
     {
         try {
             return $operation();
         } catch (DriverException $e) {
-            if ($e->getSQLState() === '40001') {
+            if (OvertakenTransaction::isReportedBy($e, $connection ?? $this->getConnection())) {
                 throw ConcurrentModificationException::forIdentifier($identifier, $e);
             }
 
@@ -780,7 +816,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
     private function write(Secret $secret, bool $persistGroupRelations, bool $refuseTakenIdentifier): Secret
     {
         $connection = $this->getConnection();
-        $data       = $secret->toDatabaseRow();
+        $data       = $secret->getUid() === null ? $secret->toDatabaseRow() : $secret->toChangedRow();
 
         if (!$persistGroupRelations) {
             unset($data['allowed_groups'], $data['write_groups']);
@@ -828,11 +864,16 @@ final readonly class SecretRepository implements SecretRepositoryInterface
 
         // Update MM tables for the read-tier and write-tier groups.
         if ($persistGroupRelations) {
-            $this->saveGroupsForSecret($secret, self::MM_TABLE_NAME, $secret->getAllowedGroups());
-            $this->saveGroupsForSecret($secret, self::MM_WRITE_TABLE_NAME, $secret->getWriteGroups());
+            foreach ([self::MM_TABLE_NAME => $secret->getAllowedGroups(), self::MM_WRITE_TABLE_NAME => $secret->getWriteGroups()] as $mmTable => $groups) {
+                $this->refusingSerializationFailure(
+                    fn () => $this->saveGroupsForSecret($secret, $mmTable, $groups),
+                    $secret->getIdentifier(),
+                    $this->getMmConnection($mmTable),
+                );
+            }
         }
 
-        return $secret;
+        return $secret->asStored();
     }
 
     /**
@@ -968,6 +1009,13 @@ final readonly class SecretRepository implements SecretRepositoryInterface
                 'sorting_foreign' => 0,
             ]);
         }
+    }
+
+    private function hasRowLocks(): bool
+    {
+        $platform = $this->getConnection()->getDatabasePlatform();
+
+        return $platform instanceof AbstractMySQLPlatform || $platform instanceof PostgreSQLPlatform;
     }
 
     private function getConnection(): Connection

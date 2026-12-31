@@ -725,15 +725,17 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
 
     /**
      * Where the apply fails (the live secret cannot be rotated), the staged
-     * copy is deleted with its record and the live record keeps its identifier.
+     * copy stays in the vault, its record is dropped and the live record keeps
+     * its identifier and its value.
      */
     #[Test]
-    public function aFailedApplyDeletesTheStagedCopy(): void
+    public function aFailedApplyKeepsTheStagedCopy(): void
     {
         $actionService                   = new ActionService();
         $vaultService                    = $this->get(VaultServiceInterface::class);
-        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, 'live-' . bin2hex(random_bytes(8)));
-        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $vaultService->retrieve($liveId) ?? '')]);
+        $liveValue                       = 'live-' . bin2hex(random_bytes(8));
+        [$liveUid, $versionUid, $liveId] = $this->createSharingVersion($actionService, $liveValue);
+        $actionService->modifyRecord(self::TABLE, $versionUid, ['api_key' => $this->changedValue('draft-' . bin2hex(random_bytes(8)), $liveId, $liveValue)]);
         $draftId = $this->fieldOf($versionUid);
         self::assertTrue($vaultService->exists($draftId));
         $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')->update('tx_nrvault_secret', ['encrypted_value' => 'corrupted'], ['identifier' => $draftId]);
@@ -741,8 +743,10 @@ final class WorkspaceVersionVaultSecretTest extends AbstractVaultFunctionalTestC
         $actionService->publishRecord(self::TABLE, $liveUid);
         $GLOBALS['BE_USER']->setWorkspace(0);
 
-        self::assertFalse($vaultService->exists($draftId), 'The staged copy is deleted');
+        self::assertTrue($vaultService->exists($draftId), 'The staged copy stays');
         self::assertNull($this->recordedFor($liveUid), 'Its record is dropped');
+        self::assertSame($liveId, $this->fieldOf($liveUid));
+        self::assertSame($liveValue, $vaultService->retrieve($liveId));
     }
 
     /**

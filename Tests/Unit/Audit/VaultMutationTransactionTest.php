@@ -409,7 +409,7 @@ final class VaultMutationTransactionTest extends TestCase
         $connection
             ->expects(self::once())
             ->method('executeStatement')
-            ->with('SELECT RELEASE_LOCK("nr_vault_audit")')
+            ->with('DO RELEASE_LOCK("nr_vault_audit")')
             ->willReturnCallback(
                 static function () use (&$active, &$locked): int {
                     self::assertFalse($active);

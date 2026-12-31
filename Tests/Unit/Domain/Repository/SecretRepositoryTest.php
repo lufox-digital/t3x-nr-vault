@@ -27,8 +27,10 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use RuntimeException;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\Expression\ExpressionBuilder;
@@ -56,6 +58,8 @@ final class SecretRepositoryTest extends TestCase
     private const EXPR_EQ = 'field = ?';
 
     private const EXPR_IN = 'field IN (?)';
+
+    private const SERIALIZATION_FAILURE = '40001';
 
     private SecretRepository $subject;
 
@@ -1386,11 +1390,13 @@ final class SecretRepositoryTest extends TestCase
      * PostgreSQL transactions and is not reproduced by the functional suite.).
      */
     #[Test]
-    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(): void
+    #[TestWith([self::SERIALIZATION_FAILURE])]
+    #[TestWith(['40P01'])]
+    public function aSerializationFailureOfTheLockingReadIsAnOvertakenWrite(string $sqlState): void
     {
         $connection = $this->useStrictConnectionMock();
         $connection->method('getDatabasePlatform')->willReturn(new PostgreSQLPlatform());
-        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('40001'));
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure($sqlState));
 
         $this->expectException(ConcurrentModificationException::class);
 
@@ -1401,7 +1407,7 @@ final class SecretRepositoryTest extends TestCase
     public function aSerializationFailureOfTheConditionalUpdateIsAnOvertakenWrite(): void
     {
         $connection = $this->useStrictConnectionMock();
-        $connection->expects(self::once())->method('update')->willThrowException($this->driverFailure('40001'));
+        $connection->expects(self::once())->method('update')->willThrowException($this->driverFailure(self::SERIALIZATION_FAILURE));
         $connection->expects(self::never())->method('insert');
 
         $this->expectException(ConcurrentModificationException::class);
@@ -1421,6 +1427,78 @@ final class SecretRepositoryTest extends TestCase
         $this->subject->findRevisionByUid(42);
     }
 
+    /**
+     * @return iterable<string, array{AbstractPlatform, int, class-string<Throwable>}>
+     */
+    public static function changedRowErrors(): iterable
+    {
+        yield 'MariaDB' => [new MariaDBPlatform(), 1020, ConcurrentModificationException::class];
+        yield 'MySQL' => [new MySQLPlatform(), 1020, ConcurrentModificationException::class];
+        yield 'another error of MariaDB' => [new MariaDBPlatform(), 1021, DriverException::class];
+        yield 'the number on PostgreSQL' => [new PostgreSQLPlatform(), 1020, DriverException::class];
+        yield 'the number on SQLite' => [new SQLitePlatform(), 1020, DriverException::class];
+    }
+
+    /**
+     * @param class-string<Throwable> $expected
+     */
+    #[Test]
+    #[DataProvider('changedRowErrors')]
+    public function aRowThatChangedSinceTheSnapshotIsAnOvertakenWriteOnMySqlAndMariaDb(AbstractPlatform $platform, int $code, string $expected): void
+    {
+        $connection = $this->useStrictConnectionMock();
+        $connection->method('getDatabasePlatform')->willReturn($platform);
+        $connection->expects(self::once())->method('fetchOne')->willThrowException($this->driverFailure('HY000', $code));
+
+        $this->expectException($expected);
+
+        $this->subject->findRevisionByUid(42);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function writesOfSeveralTables(): iterable
+    {
+        yield 'save, secret' => ['tx_nrvault_secret', false];
+        yield 'save, read tier' => ['tx_nrvault_secret_begroups_mm', false];
+        yield 'save, write tier' => ['tx_nrvault_secret_writegroups_mm', false];
+        yield 'removal of the group rows, read tier' => ['tx_nrvault_secret_begroups_mm', true];
+        yield 'removal of the group rows, write tier' => ['tx_nrvault_secret_writegroups_mm', true];
+    }
+
+    /**
+     * Each of the three tables can lie on a connection of its own.
+     */
+    #[Test]
+    #[DataProvider('writesOfSeveralTables')]
+    public function onlyTheTransactionOfTheOvertakenConnectionIsReplaced(string $overtaken, bool $discard): void
+    {
+        $connections = [];
+        foreach (['tx_nrvault_secret', 'tx_nrvault_secret_begroups_mm', 'tx_nrvault_secret_writegroups_mm'] as $table) {
+            $connection = $this->createMock(Connection::class);
+            $connection->method('getDatabasePlatform')->willReturn(new MariaDBPlatform());
+            $connection->method('isTransactionActive')->willReturn(true);
+            $connection->expects($table === $overtaken ? self::once() : self::never())->method('setRollbackOnly');
+            foreach (['update', 'delete'] as $write) {
+                $table === $overtaken
+                    ? $connection->method($write)->willThrowException($this->driverFailure('HY000', 1020))
+                    : $connection->method($write)->willReturn(1);
+            }
+
+            $connections[$table] = $connection;
+        }
+
+        $pool = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturnCallback(static fn (string $table): Connection => $connections[$table]);
+        $subject = new SecretRepository($pool);
+        $secret  = $this->newEncryptedSecret('overtaken', uid: 42);
+
+        $this->expectException(ConcurrentModificationException::class);
+
+        $discard ? $subject->discardNew($secret) : $subject->save($secret);
+    }
+
     #[Test]
     public function aMissingRowHasNoRevision(): void
     {
@@ -1431,12 +1509,12 @@ final class SecretRepositoryTest extends TestCase
         self::assertNull($this->subject->findRevisionByUid(42));
     }
 
-    private function driverFailure(string $sqlState): DeadlockException
+    private function driverFailure(string $sqlState, int $code = 0): DriverException
     {
-        $driver = new class ($sqlState) extends RuntimeException implements DriverExceptionInterface {
-            public function __construct(private readonly string $state)
+        $driver = new class ($sqlState, $code) extends RuntimeException implements DriverExceptionInterface {
+            public function __construct(private readonly string $state, int $code)
             {
-                parent::__construct('driver failure');
+                parent::__construct('driver failure', $code);
             }
 
             public function getSQLState(): string
@@ -1446,7 +1524,7 @@ final class SecretRepositoryTest extends TestCase
         };
 
         // The PostgreSQL driver converts SQLSTATE 40001 to a DeadlockException.
-        return new DeadlockException($driver, null);
+        return $sqlState === self::SERIALIZATION_FAILURE ? new DeadlockException($driver, null) : new DriverException($driver, null);
     }
 
     /**

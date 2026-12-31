@@ -565,7 +565,7 @@ final class VaultRotateMasterKeyCommandTest extends TestCase
             ->method('save')
             ->with(self::callback(static fn (Secret $s): bool => $s->getIdentifier() === 'test-secret'
                 && $s->getEncryptedDek() === 'new-encrypted-dek'
-                && $s->getDekNonce() === 'new-nonce'))
+                && $s->getDekNonce() === 'new-nonce'), false)
             ->willReturnArgument(0);
 
         $exitCode = $this->commandTester->execute([

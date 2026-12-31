@@ -604,7 +604,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     ): Secret {
         $optional = $this->collectOptionalFields($options, $existing);
 
-        return new Secret(
+        $secret = new Secret(
             identifier: $identifier,
             uid: $existing?->getUid(),
             scopePid: $optional['scopePid'],
@@ -650,6 +650,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // read at (#576): a store that was overtaken is refused.
             revision: $this->revisionOf($existing),
         );
+
+        return $existing instanceof Secret ? $secret->over($existing) : $secret;
     }
 
     /**
@@ -1023,7 +1025,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // identifier (UNIQUE KEY identifier/deleted), so classifying this
             // write against the restricted read would call it a creation and
             // fail on the constraint instead of updating the record.
-            $existing = $createOnly ? null : $this->adapter->retrieveIncludingDisabled($identifier);
+            $existing = $createOnly ? null : $this->retrieveForWrite($identifier);
 
             $this->assertWritePermission($identifier, $existing);
 
@@ -1084,22 +1086,18 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // has uid=null on create, the adapter returns the uid-bearing
             // instance from the repository's INSERT.
             //
-            // The group tiers of $secretEntity are authoritative for this
-            // write EXCEPT on the FormEngine completion path — a record that
-            // already exists but holds no value. There DataHandler has
-            // inserted the row and defers its MM writes until after the hook
-            // that calls us has returned, so the read behind $existing saw no
-            // relations for a record that is about to have several. Writing
-            // that back zeroes the count columns while the relation rows land
-            // moments later, leaving a row that claims no groups and grants
-            // some. A caller that submitted `groups` states the tiers itself
-            // and keeps ownership of them.
+            // The group tiers are written with a new row, and where the caller
+            // submitted `groups` and so states them. Any other write leaves them
+            // alone, because $existing only carries what was read: on the
+            // FormEngine completion path DataHandler has inserted the row and
+            // defers its MM writes until after the hook that calls us has
+            // returned, and an edit in the form writes them before the row.
             $revisionSent = $secretEntity->getRevision();
             $secretEntity = $createOnly
                 ? $this->createInAdapter($secretEntity)
                 : $this->adapter->store(
                     $secretEntity,
-                    !$isCreation || !$existing instanceof Secret || isset($options['groups']),
+                    !$existing instanceof Secret || isset($options['groups']),
                 );
 
             // What the compensation below restores at: the revision this write
@@ -1122,12 +1120,13 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             } catch (AuditWriteException $auditException) {
                 $this->compensateAuditFailure(
                     $identifier,
-                    function () use ($existing, $identifier, $revisionAfterStore): void {
+                    function () use ($existing, $identifier, $options, $revisionAfterStore, $secretEntity): void {
                         if ($existing instanceof Secret) {
                             // Update: restore the prior encrypted envelope/version.
                             // The row is at the revision this store wrote; a
-                            // write that came after it is not overwritten.
-                            $this->adapter->store($existing->withRevision($revisionAfterStore));
+                            // write that came after it is not overwritten. The
+                            // groups go back only if this store wrote them.
+                            $this->adapter->store($existing->over($secretEntity->asStored())->withRevision($revisionAfterStore), isset($options['groups']));
                             if ($this->adapter instanceof CreateCompensatingAdapterInterface) {
                                 $this->adapter->releaseStore($identifier);
                             }
@@ -1160,7 +1159,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     private function doDelete(string $identifier, string $reason, ?int $expectedUid): void
     {
         // Administrative lookup — a disabled secret must still be removable.
-        $secret = $this->adapter->retrieveIncludingDisabled($identifier);
+        $secret = $this->retrieveForWrite($identifier);
         if (!$secret instanceof Secret || ($expectedUid !== null && $secret->getUid() !== $expectedUid)) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
@@ -1195,8 +1194,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 function () use ($secret, $revisionRead): void {
                     // The delete advanced the revision once, from the revision
                     // that was read. If somebody wrote since, the row refuses
-                    // the restore.
-                    $this->adapter->store($secret->withRevision($revisionRead + 1));
+                    // the restore. The group rows survive a delete; if a custom
+                    // adapter removed them, the secret grants less, never more.
+                    $this->adapter->store($secret->withRevision($revisionRead + 1), false);
                 },
                 $auditException,
             );
@@ -1221,7 +1221,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     ): void {
         // Administrative lookup — a disabled secret must still be rotatable,
         // and a credential taken out of service is a likely rotation target.
-        $secret = $this->adapter->retrieveIncludingDisabled($identifier);
+        $secret = $this->retrieveForWrite($identifier);
         if (!$secret instanceof Secret) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
@@ -1277,7 +1277,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             // entity at the revision it wrote, which the compensation below
             // and the rotated event need.
             $revisionSent = $secret->getRevision();
-            $secret       = $this->adapter->store($secret);
+            $secret       = $this->adapter->store($secret, false);
 
             $revisionAfterRotation = $this->revisionProduced($revisionSent, $secret);
 
@@ -1297,8 +1297,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 $this->compensateAuditFailure(
                     $identifier,
                     function () use ($previousSecret, $revisionAfterRotation): void {
-                        // The row is at the revision the rotation left.
-                        $this->adapter->store($previousSecret->withRevision($revisionAfterRotation));
+                        // The row is at the revision the rotation left. It
+                        // did not write the groups.
+                        $this->adapter->store($previousSecret->withRevision($revisionAfterRotation), false);
                     },
                     $auditException,
                 );
@@ -1327,7 +1328,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         // The disabled-visible lookup: a secret that is already disabled must
         // remain reachable, or disabling would be a one-way door — the record
         // would vanish from every query that could re-enable it.
-        $secret = $this->adapter->retrieveIncludingDisabled($identifier);
+        $secret = $this->retrieveForWrite($identifier);
         if (!$secret instanceof Secret) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
@@ -1405,6 +1406,19 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 $auditException,
             );
         }
+    }
+
+    /**
+     * The secret as a write needs it: nobody else changes its row until the
+     * transaction of the write ends.
+     */
+    private function retrieveForWrite(string $identifier): ?Secret
+    {
+        if ($this->adapter instanceof LocalEncryptionAdapter && $this->mutationTransaction?->isActive() === true) {
+            $this->adapter->lockRows($identifier);
+        }
+
+        return $this->adapter->retrieveIncludingDisabled($identifier);
     }
 
     /**
