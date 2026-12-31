@@ -584,8 +584,10 @@ final class FlexFormDuplicationVaultSecretTest extends AbstractVaultFunctionalTe
         ]]]]]]]]], []);
         $dataHandler->process_datamap();
 
-        // Between the runs both records come to hold another secret.
+        // Between the runs both records come to hold another secret, which its
+        // record gives up.
         $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $connection->update('tt_content', ['pi_flexform' => ''], ['uid' => $otherUid]);
         foreach ([$uid, $translationUid] as $recordUid) {
             $xml = $connection->fetchOne('SELECT pi_flexform FROM tt_content WHERE uid = ?', [$recordUid]);
             self::assertIsString($xml);
