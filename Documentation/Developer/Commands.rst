@@ -231,7 +231,11 @@ Options
    An empty pattern selects no secrets.
 
 --format=FORMAT
-   Output format: table (default), json, csv. No short form.
+   Output format: table (default), json, csv. No short form. With ``json`` the
+   standard output holds one JSON list, ``[]`` when there are no secrets; an
+   error gives an object with the key ``error`` instead and exit code 1. With
+   ``csv`` it always starts with the header line; an error goes to the error
+   output, the standard output stays empty, and the exit code is 1.
 
 --limit=N, -l N
    Maximum number of results (default: 100).
@@ -388,8 +392,15 @@ Options
    fewer than the selection holds, unless ``--allow-partial`` is given.
 
 --format=FORMAT, -f FORMAT
-   Output format: ``table`` (default), ``json``, ``csv``. ``--export`` writes
-   ``json`` unless ``csv`` is given.
+   Output format of the listing: ``table`` (default), ``json``, ``csv``. With
+   ``json`` the standard output holds one JSON list, ``[]`` when no entry
+   matches; an error gives an object with the key ``error`` instead and exit
+   code 1. With ``csv`` it always starts with the header line; an error goes to
+   the error output, the standard output stays empty, and the exit code is 1.
+   ``--export`` writes ``json`` to its file unless ``csv`` is given. The messages
+   of ``--export``, ``--verify``, ``--verify-export`` and ``--reset-anchor`` are
+   text in every format; for a verification result as JSON use
+   :ref:`command-audit-verify` with ``--format=json``.
 
 --verify
    Verify hash chain integrity instead of listing entries. The output includes
@@ -1032,7 +1043,8 @@ Options
 -------
 
 --format=FORMAT, -f FORMAT
-   Output format: table (default), json, or summary.
+   Output format: table (default), json, or summary. See
+   :ref:`command-scan-json`.
 
 --exclude=TABLES, -e TABLES
    Comma-separated list of tables to exclude (supports wildcards).
@@ -1063,6 +1075,19 @@ When a table or column could not be read, the command prints a warning that
 names it (``Not checked, because reading them failed: ...``), and the migration
 module shows the same list. The scan is incomplete then, also when it found
 nothing. The exit code stays 0.
+
+.. _command-scan-json:
+
+JSON output
+-----------
+
+With ``--format=json`` the standard output holds one JSON object, also when the
+scan found nothing. It has one key per severity that ``--severity`` lets
+through, with the findings of that severity, and the key ``unchecked``: a list
+of the tables and columns that could not be read. A scan is clean only when all
+of them are empty. The warning about unchecked columns goes to the error output.
+``--database-only`` together with ``--config-only`` gives an object with the key
+``error`` and exit code 1.
 
 .. _command-scan-severity:
 

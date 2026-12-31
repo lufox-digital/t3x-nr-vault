@@ -20,6 +20,7 @@ use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
+use RuntimeException;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -177,6 +178,22 @@ final class VaultAuditAnchorCommandTest extends TestCase
         self::assertIsString($payload['error']);
         self::assertStringContainsString('vault.configure', $payload['error']);
         self::assertArrayNotHasKey('anchor', $payload);
+    }
+
+    /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAnErrorWithConsoleMarkupUnchanged(): void
+    {
+        $this->anchorService->method('capture')->willThrowException(new RuntimeException('\<info>x</info>'));
+
+        self::assertSame(Command::FAILURE, $this->commandTester->execute(['--format' => 'json']));
+        self::assertSame(
+            ['error' => 'Could not read the audit chain tip: \<info>x</info>'],
+            json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR),
+        );
     }
 
     /**

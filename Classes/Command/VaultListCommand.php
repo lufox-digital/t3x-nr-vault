@@ -22,6 +22,7 @@ use Symfony\Component\Console\Style\SymfonyStyle;
 
 use function array_slice;
 use function count;
+use function in_array;
 use function is_string;
 use function sprintf;
 
@@ -85,7 +86,7 @@ final class VaultListCommand extends Command
                 $secrets = array_slice($secrets, 0, $limit);
             }
 
-            if ($secrets === []) {
+            if ($secrets === [] && !in_array($format, ['json', 'csv'], true)) {
                 $io->info('No secrets found');
 
                 return Command::SUCCESS;
@@ -99,7 +100,12 @@ final class VaultListCommand extends Command
 
             return Command::SUCCESS;
         } catch (VaultException $e) {
-            $io->error($e->getMessage());
+            // CSV has no place for an error: the standard output stays empty.
+            match ($format) {
+                'json'  => $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW),
+                'csv'   => $io->getErrorStyle()->error($e->getMessage()),
+                default => $io->error($e->getMessage()),
+            };
 
             return Command::FAILURE;
         }
@@ -114,7 +120,7 @@ final class VaultListCommand extends Command
             static fn (SecretMetadata $secret): array => $secret->toArray(),
             $secrets,
         );
-        $output->writeln(json_encode($data, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        $output->writeln(json_encode($data, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
     }
 
     /**
@@ -160,7 +166,7 @@ final class VaultListCommand extends Command
                 date(self::DATE_FORMAT_LONG, $secret->updatedAt),
                 $secret->readCount,
                 $secret->lastReadAt !== null ? date(self::DATE_FORMAT_LONG, $secret->lastReadAt) : '',
-            ));
+            ), OutputInterface::OUTPUT_RAW);
         }
     }
 }

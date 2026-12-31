@@ -195,6 +195,56 @@ final class VaultScanCommandTest extends TestCase
         self::assertSame('MAIL/smtp_password', $finding['path']);
     }
 
+    /**
+     * The standard output holds one JSON document and nothing else.
+     *
+     * @param array<string, array<string, DatabaseSecretFinding>> $findings
+     * @param list<string>                                        $unchecked
+     * @param array<string, mixed>                                $expected
+     */
+    #[Test]
+    #[DataProvider('jsonDocumentProvider')]
+    public function printsOneJsonDocument(array $findings, array $unchecked, array $expected, string $errorOutput): void
+    {
+        $service = self::createStubForIntersectionOfInterfaces([SecretDetectionServiceInterface::class, UncheckedColumnsInterface::class]);
+        $service->method('getDetectedSecretsBySeverity')->willReturn($findings);
+        $service->method('getUncheckedColumns')->willReturn($unchecked);
+
+        $tester   = new CommandTester(new VaultScanCommand($service));
+        $exitCode = $tester->execute(['--format' => 'json', '--severity' => 'high'], ['capture_stderr_separately' => true]);
+
+        self::assertSame(0, $exitCode);
+        self::assertSame($expected, json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame($errorOutput, trim((string) preg_replace('/\s+/', ' ', $tester->getErrorOutput())));
+    }
+
+    /**
+     * @return iterable<string, array{array<string, array<string, DatabaseSecretFinding>>, list<string>, array<string, mixed>, string}>
+     */
+    public static function jsonDocumentProvider(): iterable
+    {
+        $finding = new DatabaseSecretFinding('tx_c', 'token', 2, 1, Severity::High);
+        $nothing = ['critical' => [], 'high' => [], 'medium' => [], 'low' => []];
+        $found   = ['high' => [$finding->getKey() => $finding]] + $nothing;
+        $high    = [$finding->getKey() => ['source' => 'database', 'table' => 'tx_c', 'column' => 'token', 'count' => 2, 'plaintextCount' => 1, 'severity' => 'high', 'patterns' => []]];
+        $warning = '[WARNING] Not checked, because reading them failed: tx_a, tx_b.api_key. The log names the reason.';
+
+        yield 'found' => [$found, [], ['high' => $high, 'critical' => [], 'unchecked' => []], ''];
+        yield 'nothing found' => [$nothing, [], ['critical' => [], 'high' => [], 'unchecked' => []], ''];
+        yield 'found, incomplete' => [$found, ['tx_a', 'tx_b.api_key'], ['high' => $high, 'critical' => [], 'unchecked' => ['tx_a', 'tx_b.api_key']], $warning];
+        yield 'nothing found, incomplete' => [$nothing, ['tx_a', 'tx_b.api_key'], ['critical' => [], 'high' => [], 'unchecked' => ['tx_a', 'tx_b.api_key']], $warning];
+    }
+
+    #[Test]
+    public function printsARefusedOptionPairAsJson(): void
+    {
+        $exitCode = $this->commandTester->execute(['--format' => 'json', '--database-only' => true, '--config-only' => true], ['capture_stderr_separately' => true]);
+
+        self::assertSame(1, $exitCode);
+        self::assertSame(['error' => 'Cannot use both --database-only and --config-only'], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+    }
+
     #[Test]
     public function outputsSummaryFormat(): void
     {

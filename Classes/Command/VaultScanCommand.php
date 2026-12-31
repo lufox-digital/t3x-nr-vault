@@ -133,15 +133,20 @@ final class VaultScanCommand extends Command
         $databaseOnly   = $input->getOption('database-only');
         $configOnly     = $input->getOption('config-only');
 
+        $json = $format === 'json';
+
         if ($databaseOnly && $configOnly) {
-            $io->error('Cannot use both --database-only and --config-only');
+            $message = 'Cannot use both --database-only and --config-only';
+            $json ? $this->outputJson($output, ['error' => $message]) : $io->error($message);
 
             return Command::FAILURE;
         }
 
-        $io->title('Vault Secret Scanner');
-        $io->text('Scanning for potential plaintext secrets...');
-        $io->newLine();
+        if (!$json) {
+            $io->title('Vault Secret Scanner');
+            $io->text('Scanning for potential plaintext secrets...');
+            $io->newLine();
+        }
 
         // Perform scan based on options
         if ($databaseOnly) {
@@ -159,6 +164,13 @@ final class VaultScanCommand extends Command
 
         $unchecked = $this->detectionService instanceof UncheckedColumnsInterface ? $this->detectionService->getUncheckedColumns() : [];
 
+        if ($json) {
+            $this->outputJson($output, $filteredSecrets + ['unchecked' => $unchecked]);
+            $this->warnAboutUnchecked($io->getErrorStyle(), $unchecked);
+
+            return Command::SUCCESS;
+        }
+
         if ($totalCount === 0) {
             if ($unchecked === []) {
                 $io->success('No potential plaintext secrets detected.');
@@ -171,7 +183,6 @@ final class VaultScanCommand extends Command
         }
 
         match ($format) {
-            'json'    => $this->outputJson($output, $filteredSecrets),
             'summary' => $this->outputSummary($io, $secrets),
             default   => $this->outputTable($io, $filteredSecrets),
         };
@@ -243,13 +254,13 @@ final class VaultScanCommand extends Command
     }
 
     /**
-     * Output secrets as JSON.
+     * The one JSON document on the standard output.
      *
-     * @param array<string, array<string, SecretFinding>> $secrets
+     * @param array<string, mixed> $document
      */
-    private function outputJson(OutputInterface $output, array $secrets): void
+    private function outputJson(OutputInterface $output, array $document): void
     {
-        $output->writeln(json_encode($secrets, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        $output->writeln(json_encode($document, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
     }
 
     /**

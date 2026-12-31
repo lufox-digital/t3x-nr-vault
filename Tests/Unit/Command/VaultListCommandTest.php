@@ -214,6 +214,54 @@ final class VaultListCommandTest extends TestCase
     }
 
     #[Test]
+    public function printsAnEmptyListInAMachineFormat(): void
+    {
+        $this->vaultService->method('list')->willReturn([]);
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame([], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame("identifier,owner_uid,created,updated,read_count,last_read\n", $this->commandTester->getDisplay(true));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * CSV has no place for an error, so the standard output stays empty.
+     */
+    #[Test]
+    public function keepsAnErrorOutOfTheMachineFormat(): void
+    {
+        $this->vaultService->method('list')->willThrowException(new VaultException('Test error'));
+
+        self::assertSame(1, $this->commandTester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame(['error' => 'Test error'], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+
+        self::assertSame(1, $this->commandTester->execute(['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame('', $this->commandTester->getDisplay());
+        self::assertStringContainsString('Test error', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAValueWithConsoleMarkupUnchanged(): void
+    {
+        $this->vaultService->method('list')->willReturn([
+            new SecretMetadata(identifier: 'a', ownerUid: 1, createdAt: 1, updatedAt: 1, readCount: 0, lastReadAt: null, description: '\<info>x</info>', version: 1),
+        ]);
+
+        $this->commandTester->execute(['--format' => 'json']);
+
+        self::assertStringContainsString('"description": "\\\\<info>x<\/info>"', $this->commandTester->getDisplay());
+        self::assertJson($this->commandTester->getDisplay());
+    }
+
+    #[Test]
     public function escapesSpecialCharactersInCsv(): void
     {
         $secrets = [

@@ -124,7 +124,7 @@ final class VaultDoctorCommand extends Command
         }
 
         if ($json) {
-            $output->writeln(json_encode($report->toArray(), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+            $output->writeln(json_encode($report->toArray(), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
             return $report->exitCode();
         }
@@ -151,7 +151,7 @@ final class VaultDoctorCommand extends Command
             $output->writeln(json_encode(
                 ['error' => $message, 'exitCode' => Command::INVALID],
                 JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR,
-            ));
+            ), OutputInterface::OUTPUT_RAW);
 
             return;
         }
@@ -165,7 +165,7 @@ final class VaultDoctorCommand extends Command
             $output->writeln(json_encode(
                 ['error' => $e->getMessage(), 'exitCode' => 2],
                 JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR,
-            ));
+            ), OutputInterface::OUTPUT_RAW);
 
             return;
         }
