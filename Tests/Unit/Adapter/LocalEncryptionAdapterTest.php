@@ -218,6 +218,27 @@ final class LocalEncryptionAdapterTest extends TestCase
     }
 
     #[Test]
+    public function deleteAtRevisionDeletesOnlyTheRowThatWasRead(): void
+    {
+        $repository = $this->createMock(SecretRepositoryInterface::class);
+        $repository->method('findByIdentifierIncludingDisabled')->willReturn(new Secret(identifier: 'created_again', uid: 8));
+        // Once: by the second call.
+        $repository->expects(self::once())->method('delete')->with(self::callback(static fn (Secret $secret): bool => $secret->getUid() === 8));
+
+        $adapter   = new LocalEncryptionAdapter($repository);
+        $isRefused = false;
+
+        try {
+            $adapter->deleteAtRevision('created_again', 0, 7);
+        } catch (SecretNotFoundException) {
+            $isRefused = true;
+        }
+
+        self::assertTrue($isRefused, 'The secret that was read is gone.');
+        $adapter->deleteAtRevision('created_again', 0, 8);
+    }
+
+    #[Test]
     public function existsDelegatesToRepository(): void
     {
         $repository = $this->createMock(SecretRepositoryInterface::class);

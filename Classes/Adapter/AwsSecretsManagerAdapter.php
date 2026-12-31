@@ -191,9 +191,12 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->removeAtRevision($identifier, null);
     }
 
-    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    /**
+     * @param int|null $expectedUid the row the caller read: a secret created again under the identifier starts at revision 0 too
+     */
+    public function deleteAtRevision(string $identifier, int $expectedRevision, ?int $expectedUid = null): void
     {
-        $this->removeAtRevision($identifier, $expectedRevision);
+        $this->removeAtRevision($identifier, $expectedRevision, $expectedUid);
     }
 
     public function exists(string $identifier): bool
@@ -226,14 +229,14 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
         $this->registry->incrementReadCount($uid);
     }
 
-    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
+    private function removeAtRevision(string $identifier, ?int $expectedRevision, ?int $expectedUid = null): void
     {
         $row = $this->registry->retrieveIncludingDisabled($identifier);
         $this->assertNotBoundElsewhere($row);
 
         // Before anything in AWS is touched. The row delete below compares the
         // revision read here, so the check holds until the row is written.
-        $expectedRevision = $this->assertRevisionRead($identifier, $row, $expectedRevision);
+        $expectedRevision = $this->assertRevisionRead($identifier, $row, $expectedRevision, $expectedUid);
 
         $previous = null;
         $kept     = false;
@@ -254,20 +257,21 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
 
     /**
      * A missing row (the lookup skips soft-deleted rows) is the `already gone`
-     * case; a row at another revision is a stale read.
+     * case, and so is another row under the identifier; a row at another
+     * revision is a stale read.
      *
      * @return int|null The revision the row delete compares: the expected one, or the row's own
      *
      * @throws SecretNotFoundException
      * @throws ConcurrentModificationException
      */
-    private function assertRevisionRead(string $identifier, ?Secret $row, ?int $expectedRevision): ?int
+    private function assertRevisionRead(string $identifier, ?Secret $row, ?int $expectedRevision, ?int $expectedUid): ?int
     {
         if ($expectedRevision === null) {
             return $row instanceof Secret ? $row->getRevision() : null;
         }
 
-        if (!$row instanceof Secret) {
+        if (!$row instanceof Secret || ($expectedUid !== null && $row->getUid() !== $expectedUid)) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
 
@@ -313,7 +317,7 @@ final readonly class AwsSecretsManagerAdapter implements CreateCompensatingAdapt
             if ($expectedRevision === null) {
                 $this->registry->delete($identifier);
             } else {
-                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+                $this->registry->deleteAtRevision($identifier, $expectedRevision, $uid);
             }
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.

@@ -162,13 +162,16 @@ final readonly class LocalEncryptionAdapter implements CreateOnlyAdapterInterfac
         }
     }
 
-    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    /**
+     * @param int|null $expectedUid the row the caller read: a secret created again under the identifier starts at revision 0 too
+     */
+    public function deleteAtRevision(string $identifier, int $expectedRevision, ?int $expectedUid = null): void
     {
         // The lookup skips soft-deleted rows: a null here means the row is gone
         // or another process deleted it since the caller read it, and a delete
         // that did nothing must not be audited as one.
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($identifier);
-        if (!$secret instanceof Secret) {
+        if (!$secret instanceof Secret || ($expectedUid !== null && $secret->getUid() !== $expectedUid)) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
 

@@ -231,9 +231,12 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         $this->removeAtRevision($identifier, null);
     }
 
-    public function deleteAtRevision(string $identifier, int $expectedRevision): void
+    /**
+     * @param int|null $expectedUid the row the caller read: a secret created again under the identifier starts at revision 0 too
+     */
+    public function deleteAtRevision(string $identifier, int $expectedRevision, ?int $expectedUid = null): void
     {
-        $this->removeAtRevision($identifier, $expectedRevision);
+        $this->removeAtRevision($identifier, $expectedRevision, $expectedUid);
     }
 
     public function exists(string $identifier): bool
@@ -340,7 +343,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         }
     }
 
-    private function removeAtRevision(string $identifier, ?int $expectedRevision): void
+    private function removeAtRevision(string $identifier, ?int $expectedRevision, ?int $expectedUid = null): void
     {
         $row = $this->registry->retrieveIncludingDisabled($identifier);
         $this->assertNotBoundElsewhere($row);
@@ -348,8 +351,9 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
         // Before anything in Vault is touched. The row delete below compares
         // the revision read here, so the check holds until the row is written.
         // A missing row (the lookup skips soft-deleted rows) is the `already gone`
-        // case; a row at another revision is a stale read.
-        if ($expectedRevision !== null && !$row instanceof Secret) {
+        // case, and so is another row under the identifier; a row at another
+        // revision is a stale read.
+        if ($expectedRevision !== null && (!$row instanceof Secret || ($expectedUid !== null && $row->getUid() !== $expectedUid))) {
             throw SecretNotFoundException::forIdentifier($identifier);
         }
 
@@ -370,7 +374,7 @@ final readonly class HashiCorpAdapter implements CreateCompensatingAdapterInterf
             if ($expectedRevision === null) {
                 $this->registry->delete($identifier);
             } else {
-                $this->registry->deleteAtRevision($identifier, $expectedRevision);
+                $this->registry->deleteAtRevision($identifier, $expectedRevision, $row?->getUid());
             }
         } catch (Throwable $e) {
             // The row stays, so the value it points at must stay too.

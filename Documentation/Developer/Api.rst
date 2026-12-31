@@ -186,7 +186,7 @@ The main service for interacting with the vault.
 
       :param string $identifier: The secret identifier.
       :param string $reason: Optional reason for deletion (logged).
-      :throws SecretNotFoundException: If secret doesn't exist, or another process deleted it since it was read.
+      :throws SecretNotFoundException: If secret doesn't exist, or another process deleted it since it was read. A secret that was created again under the identifier meanwhile stays; a custom adapter compares the revision at most, and both secrets can have the same one.
       :throws ConcurrentModificationException: If another write changed the secret after it was read here (code ``1797544803``). On the local adapter and on the transactional external paths nothing was deleted; on an external adapter a delete that races a store can remove the winner's value and put the old one back (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). In a transaction of the caller, repeat the whole transaction, see :ref:`api-caller-transactions`.
       :throws AccessDeniedException: If user lacks delete permission.
 
@@ -818,7 +818,10 @@ The client ID, client secret and optional refresh token are Vault identifiers.
 to ``tokenEndpoint``. Requested ``scopes`` become a space-separated ``scope``
 field; ``additionalParams`` adds deployment-specific fields such as ``audience``.
 For the refresh grant, the form carries ``grant_type=refresh_token`` and the
-retrieved ``refresh_token``.
+retrieved ``refresh_token``. A refresh token in the response is stored in place
+of the one that was sent. When another write changes the stored token at that
+moment, the store is repeated only while the vault still holds the token that
+was sent; a token of a parallel refresh stays, with a warning in the log.
 
 :php:`OAuthTokenManager::getAccessToken()` returns the access-token string and
 caches the token within that manager instance. Responses without ``expires_in``

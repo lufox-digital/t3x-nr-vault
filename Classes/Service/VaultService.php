@@ -10,8 +10,10 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Service;
 
 use DateTimeInterface;
+use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
+use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
@@ -1200,13 +1202,16 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         $hashBefore = $secret->getValueChecksum();
 
         // An adapter that can refuse a delete of a changed secret gets the
-        // revision that was read; any other deletes whatever the row holds.
+        // revision that was read, and one of our own the row as well; any other
+        // deletes whatever the row holds.
         $revisionRead = $this->revisionOf($secret);
         if ($expectedRevision !== null && $revisionRead !== $expectedRevision) {
             throw ConcurrentModificationException::forIdentifier($identifier);
         }
 
-        if ($this->adapter instanceof RevisionAwareDeleteInterface) {
+        if ($this->adapter instanceof LocalEncryptionAdapter || $this->adapter instanceof HashiCorpAdapter || $this->adapter instanceof AwsSecretsManagerAdapter) {
+            $this->adapter->deleteAtRevision($identifier, $revisionRead, $secret->getUid());
+        } elseif ($this->adapter instanceof RevisionAwareDeleteInterface) {
             $this->adapter->deleteAtRevision($identifier, $revisionRead);
         } else {
             $this->adapter->delete($identifier);
