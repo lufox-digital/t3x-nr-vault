@@ -10,8 +10,12 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Functional\Service;
 
 use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Audit\AuditLogService;
+use Netresearch\NrVault\Audit\VaultMutationTransaction;
+use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PDO;
@@ -29,6 +33,10 @@ use TYPO3\CMS\Core\Utility\ArrayUtility;
  * driver itself, so it runs in every job with one of these databases.
  */
 #[CoversClass(AuditLogService::class)]
+#[CoversClass(LocalEncryptionAdapter::class)]
+#[CoversClass(SecretRepository::class)]
+#[CoversClass(VaultMutationTransaction::class)]
+#[CoversClass(VaultService::class)]
 #[RequiresPhpExtension('pdo_mysql')]
 final class PdoMysqlDriverTest extends AbstractVaultFunctionalTestCase
 {
@@ -37,6 +45,8 @@ final class PdoMysqlDriverTest extends AbstractVaultFunctionalTestCase
     private const IDENTIFIER = 'pdo_mysql_secret';
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
+
+    protected bool $verifiesAuditChain = true;
 
     private string $configuredDriver = '';
 

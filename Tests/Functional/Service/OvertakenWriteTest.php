@@ -69,6 +69,8 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
 {
     private const TABLE = 'tx_nrvault_secret';
 
+    private const DELETE_AGAIN = 'delete again';
+
     /** What a retrieve() of the secret writes. */
     private const READ = 'UPDATE tx_nrvault_secret SET read_count = read_count + 1 WHERE identifier = ? AND deleted = 0';
 
@@ -76,6 +78,8 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
     private const WRITE = 'UPDATE tx_nrvault_secret SET revision = revision + 1 WHERE identifier = ? AND deleted = 0';
 
     protected ?string $backendUserFixture = __DIR__ . '/Fixtures/be_users.csv';
+
+    protected bool $verifiesAuditChain = true;
 
     private DbalConnection $otherSession;
 
@@ -115,7 +119,7 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
         yield 'store' => ['store'];
         yield 'rotate' => ['rotate'];
         yield 'delete' => ['delete'];
-        yield 'delete that replaces the row of an earlier delete' => ['delete again'];
+        yield 'delete that replaces the row of an earlier delete' => [self::DELETE_AGAIN];
         yield 'disable' => ['disable'];
         yield 'enable' => ['enable'];
     }
@@ -129,7 +133,7 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
     public function aWriteIsDoneWhileAnotherSessionUsesTheSecret(string $operation): void
     {
         $plain = $this->get(VaultServiceInterface::class);
-        if ($operation === 'delete again') {
+        if ($operation === self::DELETE_AGAIN) {
             $plain->store('overtaken_secret', 'synthetic-earlier');
             $plain->delete('overtaken_secret');
         }
@@ -144,7 +148,7 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
             [self::READ, ['overtaken_secret']],
             [self::WRITE, ['overtaken_secret']],
         );
-        if ($operation === 'delete again') {
+        if ($operation === self::DELETE_AGAIN) {
             $vault = $this->vaultMeeting(
                 [self::READ, ['overtaken_secret']],
                 ['UPDATE tx_nrvault_secret SET read_count = read_count + 1 WHERE identifier = ? AND deleted = 1', ['overtaken_secret']],
@@ -152,12 +156,12 @@ final class OvertakenWriteTest extends AbstractVaultFunctionalTestCase
         }
 
         $failure = $this->failureOf(static fn () => match ($operation) {
-            'store'                  => $vault->store('overtaken_secret', 'synthetic-after'),
-            'rotate'                 => $vault->rotate('overtaken_secret', 'synthetic-after'),
-            'delete', 'delete again' => $vault->delete('overtaken_secret'),
-            'disable'                => $vault->setEnabled('overtaken_secret', false),
-            'enable'                 => $vault->setEnabled('overtaken_secret', true),
-            default                  => self::fail('Unknown operation'),
+            'store'                      => $vault->store('overtaken_secret', 'synthetic-after'),
+            'rotate'                     => $vault->rotate('overtaken_secret', 'synthetic-after'),
+            'delete', self::DELETE_AGAIN => $vault->delete('overtaken_secret'),
+            'disable'                    => $vault->setEnabled('overtaken_secret', false),
+            'enable'                     => $vault->setEnabled('overtaken_secret', true),
+            default                      => self::fail('Unknown operation'),
         });
 
         self::assertNull($failure);

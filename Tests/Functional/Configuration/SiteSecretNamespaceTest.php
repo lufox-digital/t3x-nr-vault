@@ -9,9 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Configuration;
 
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
-use mysqli;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
 use Netresearch\NrVault\Audit\AuditAction;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -317,11 +317,7 @@ final class SiteSecretNamespaceTest extends AbstractVaultFunctionalTestCase
         $alias      = $this
             ->get(VaultAdapterInterface::class)
             ->retrieveIncludingDisabled('site:Main:api_key');
-        if (getenv('typo3DatabaseDriver') === 'mysqli') {
-            self::assertInstanceOf(
-                mysqli::class,
-                $connection->getNativeConnection(),
-            );
+        if ($connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
             self::assertInstanceOf(Secret::class, $alias);
             self::assertSame('site:main:api_key', $alias->getIdentifier());
             foreach (['store', 'rotate'] as $operation) {
