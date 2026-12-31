@@ -1817,7 +1817,8 @@ final class DataHandlerHook
      * takes the draft's value, the versions that still hold the draft follow
      * the live secret, and the draft is deleted. Where the live secret cannot
      * be rotated it stays as it is and the error names the field; the staged
-     * change has to be entered again.
+     * change has to be entered again. The draft then stays in the vault, because
+     * its value is kept nowhere else.
      *
      * @param array{live: string, liveUid: int, workspace: int} $plan
      */
@@ -1826,14 +1827,12 @@ final class DataHandlerHook
         try {
             $this->failureReporter->runChange(fn () => $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft), $dataHandler, $table, $plan['liveUid'], $fieldName);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged and the staged copy is deleted; the change has to be entered again.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged. The staged copy stays in the vault, but no record uses it: enter the change again, then delete the copy.');
 
             try {
-                $this->deleteStagedCopy($dataHandler, $table, $versionUid, $fieldName, $draft, $plan);
-            } catch (SecretNotFoundException) {
-                // Already gone.
-            } catch (Throwable $cleanup) {
-                $this->logVaultLookupFailure($dataHandler, $cleanup, $table, $plan['liveUid'], 'workspace_draft_cleanup', 'The staged copy for field "' . $fieldName . '" could not be deleted after the apply failed; it stays in the vault and has to be deleted by hand.');
+                $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
+            } catch (Throwable $lookup) {
+                $this->logVaultLookupFailure($dataHandler, $lookup, $table, $plan['liveUid'], 'workspace_draft_cleanup', 'Another version can still hold the staged copy for field "' . $fieldName . '".');
             }
 
             return;
