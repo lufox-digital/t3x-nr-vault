@@ -1,2 +1,2 @@
 - The scan (`vault:scan` and the migration module) checks tables without the column `uid`. Before, it skipped them with a line in the log only, so the result looked clean.
-- The scan names the tables and columns it could not read, in a warning of `vault:scan` and on the scan page of the migration module, and no longer reports success in that case. `UncheckedColumnsInterface` (`Netresearch\NrVault\Service`) returns this list.
+- The scan names the tables and columns it could not read, in a warning of `vault:scan` and on the scan page of the migration module, and no longer reports success in that case.
