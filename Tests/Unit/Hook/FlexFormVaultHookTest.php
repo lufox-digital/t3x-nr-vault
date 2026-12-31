@@ -15,9 +15,11 @@ use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -128,6 +130,11 @@ final class FlexFormVaultHookTest extends TestCase
             new WorkspaceVersionLookup($this->connectionPool),
             $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
             new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
+            new SharedSecretDecision(
+                $resolver,
+                new WorkspaceVersionLookup($this->connectionPool),
+                new LanguageParentHook($this->tcaSchemaFactory, $this->flexFormTools, new VaultFailureReporter(self::createStub(LoggerInterface::class))),
+            ),
         );
     }
 

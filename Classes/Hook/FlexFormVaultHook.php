@@ -19,8 +19,6 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\RecordId;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
-use RecursiveArrayIterator;
-use RecursiveIteratorIterator;
 use RuntimeException;
 use Throwable;
 use TYPO3\CMS\Core\Configuration\FlexForm\FlexFormTools;
@@ -49,7 +47,6 @@ use function is_array;
 use function is_int;
 use function is_numeric;
 use function is_string;
-use function iterator_to_array;
 use function sprintf;
 use function strval;
 
@@ -152,6 +149,7 @@ final class FlexFormVaultHook
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
         private readonly PreparedVersionRows $preparedVersionRows,
+        private readonly SharedSecretDecision $sharedSecretDecision,
         private readonly ?ClearedTranslationCleanup $clearedTranslationCleanup = null,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
@@ -1419,6 +1417,7 @@ final class FlexFormVaultHook
                     $dataHandler,
                     static fn (): ?string => $liveAt([...$keyPath, 'vDEF']),
                     $recordRow,
+                    fn (int $uid): string => $this->valueAtPath($this->storedFlexArray($table, $uid, $flexFieldName, $dataHandler) ?? [], array_map(strval(...), [...$keyPath, 'vDEF'])),
                 );
             },
         );
@@ -1526,6 +1525,7 @@ final class FlexFormVaultHook
      * @param Closure(): ?string   $storedIdentifier the identifier the record stores at this position, null when unreadable
      * @param Closure(): ?string   $liveIdentifier   the identifier the live record stores at this position, empty when it has none, null when unreadable
      * @param array<string, mixed> $recordRow        the record with the submitted values
+     * @param Closure(int): string $identifierOf     the identifier another record stores at this position
      */
     private function processVaultSecretValue(
         array &$fieldData,
@@ -1538,6 +1538,7 @@ final class FlexFormVaultHook
         ?DataHandler $dataHandler = null,
         ?Closure $liveIdentifier = null,
         array $recordRow = [],
+        ?Closure $identifierOf = null,
     ): void {
         $value = $fieldData['vDEF'] ?? '';
 
@@ -1596,8 +1597,21 @@ final class FlexFormVaultHook
         $changesExisting = $updatesExisting && ($secretValue !== '' || $originalChecksum === '');
 
         try {
-            $holds        = fn (int $followedUid): bool => $this->holdsSecret($table, $flexFieldName, $followedUid, $existingIdentifier, $dataHandler);
-            $sharesSecret = $changesExisting && $this->translationSharedSecretResolver->isSharedWithUnchangedRecord($table, $flexFieldName, $existingIdentifier, RecordId::uidOf($id), $recordRow, $dataHandler, $holds, embedded: true);
+            // Also a clear with a new value, which names the secret it replaces.
+            if ($dataHandler instanceof DataHandler && $existingIdentifier !== '' && ($secretValue !== '' || $originalChecksum === '')
+                && $this->sharedSecretDecision->isHandedOnWithoutRight($table, $flexFieldName, RecordId::uidOf($id), $recordRow, $dataHandler)
+            ) {
+                $fieldData['vDEF'] = $storedIdentifier() ?? '';
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, sprintf(SharedSecretDecision::LEFT_OUT, $fieldPath));
+
+                return;
+            }
+
+            $sharesSecret = $changesExisting && $dataHandler instanceof DataHandler
+                && $this->sharedSecretDecision->reachesAnotherRecord($table, $flexFieldName, $existingIdentifier, RecordId::uidOf($id), $recordRow, $dataHandler, $secretValue === '', true);
+            $followed = $sharesSecret && $secretValue !== '' ? $this->sharedSecretDecision->followedChange($table, $flexFieldName, RecordId::uidOf($id), $recordRow, $dataHandler) : 0;
+            $taken    = $followed > 0 && $identifierOf instanceof Closure ? $identifierOf($followed) : '';
         } catch (Throwable $e) {
             $fieldData['vDEF'] = $existingIdentifier;
             if ($dataHandler instanceof DataHandler) {
@@ -1629,6 +1643,14 @@ final class FlexFormVaultHook
             // be changed in the live workspace (#604). A new secret, where the
             // live record has none, is stored for the version.
             if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $existingIdentifier, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
+            // The record it follows got a secret of its own: the two share it.
+            if ($dataHandler instanceof DataHandler && $taken !== '' && $taken !== $existingIdentifier) {
+                $this->replacedSecretCleanup->collect($dataHandler, $table, RecordId::uidOf($id), $flexFieldName, $existingIdentifier, true);
+                $fieldData['vDEF'] = $taken;
+
                 return;
             }
 
@@ -1675,39 +1697,19 @@ final class FlexFormVaultHook
                 return;
             }
 
-            if (!$sharesSecret) {
-                $this->queueSecret($dataHandler, $table, $id, FlexFormPendingSecret::createUpdate(
-                    $flexFieldName,
-                    $sheetName,
-                    $fieldPath,
-                    '',
-                    $existingIdentifier,
-                    '',
-                ));
-            }
+            $this->queueSecret($dataHandler, $table, $id, new FlexFormPendingSecret(
+                $flexFieldName,
+                $sheetName,
+                $fieldPath,
+                '',
+                $sharesSecret ? '' : $existingIdentifier,
+                '',
+                false,
+                $sharesSecret ? $existingIdentifier : '',
+            ));
 
             $fieldData['vDEF'] = '';
         }
-    }
-
-    /**
-     * Does the FlexForm of the record hold this secret, in the live row or in
-     * its version, or did the record submit it in this run? A clear of it has
-     * emptied its element by now.
-     */
-    private function holdsSecret(string $table, string $column, int $uid, string $identifier, ?DataHandler $dataHandler): bool
-    {
-        /** @phpstan-ignore property.internal */
-        $submitted = $dataHandler?->datamap[$table][$uid][$column] ?? null;
-        if (is_array($submitted) && in_array($identifier, iterator_to_array(new RecursiveIteratorIterator(new RecursiveArrayIterator($submitted)), false), true)) {
-            return true;
-        }
-
-        $workspace = $dataHandler instanceof DataHandler ? $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) : 0;
-        $version   = $this->workspaceVersionLookup->versionOf($table, $uid, $workspace, true)[$column] ?? null;
-
-        return str_contains((string) $this->translationSharedSecretResolver->readColumn($table, $uid, $column), $identifier)
-            || (is_string($version) && str_contains($version, $identifier));
     }
 
     /**
@@ -2171,6 +2173,9 @@ final class FlexFormVaultHook
                     }
 
                     $this->collectClear($dataHandler, $table, $pending->flexField, $pending->identifier, $uid);
+                } elseif ($pending->replacedIdentifier !== '') {
+                    $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
+                    $this->emptyOwnVersions($table, $uid, $pending->flexField, $pending->replacedIdentifier);
                 }
             } elseif ($pending->isNew) {
                 $options = [
@@ -2223,6 +2228,23 @@ final class FlexFormVaultHook
                 'Vault Error',
                 ContextualFeedbackSeverity::ERROR,
             );
+        }
+    }
+
+    /**
+     * The record was cleared, but another one keeps the secret. A publish of a
+     * version of this record must not bring it back.
+     */
+    private function emptyOwnVersions(string $table, int $uid, string $column, string $identifier): void
+    {
+        foreach ($this->workspaceVersionLookup->versionsHolding($table, $column, $identifier, [$uid], true) as $version) {
+            if ($version['live'] === $uid) {
+                $this->connectionPool->getConnectionForTable($table)->update(
+                    $table,
+                    [$column => str_replace('>' . $identifier . '<', '><', $version['value'])],
+                    ['uid' => $version['uid'], $column => $version['value']],
+                );
+            }
         }
     }
 

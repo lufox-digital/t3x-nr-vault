@@ -9,11 +9,9 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Utility;
 
-use Closure;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
-use TYPO3\CMS\Core\DataHandling\DataHandler;
 
 use function is_array;
 use function is_string;
@@ -198,39 +196,23 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
-     * Would a change of this secret by $uid reach a record that does not take
-     * the change over? That is an unrelated record that holds it, or the
-     * parent or source of a synchronised column whose state is one of its own.
-     * The change of a followed record, which core hands on unchanged, is meant
-     * for the secret the two share.
+     * What a synchronised column of the record follows, as core stores it: its
+     * "parent", its "source", or nothing with a "custom" value of its own. Core
+     * takes a missing state for "parent". Null for any other column.
      *
-     * @param array<string, mixed> $fieldArray the submitted values, $column among them as the form sent it
-     * @param Closure(int): bool   $holds      whether the parent or source holds the secret, or did when the run started
-     * @param bool                 $embedded   the column is a FlexForm, whose XML holds the identifier
+     * @param mixed $states the value of l10n_state, as JSON or as an array; the stored one when it is null
      */
-    public function isSharedWithUnchangedRecord(string $table, string $column, string $identifier, int $uid, array $fieldArray, ?DataHandler $dataHandler, Closure $holds, bool $embedded = false): bool
+    public function stateOf(string $table, string $column, int $uid, mixed $states = null): ?string
     {
-        if ($this->isHeldByUnrelatedRecord($table, $column, $identifier, $uid, $fieldArray, $embedded)) {
-            return true;
-        }
-
         if (!$this->vaultFieldResolver->isSynchronisedColumn($table, $column)) {
-            return false;
+            return null;
         }
 
-        /** @phpstan-ignore property.internal */
-        $records  = $dataHandler?->datamap[$table] ?? null;
-        $isShared = false;
-        foreach ($this->parentAndSource($table, $uid, []) as $followedUid) {
-            $record = is_array($records) ? $records[$followedUid] ?? null : null;
-            if (is_array($record) && ($record[$column] ?? null) === $fieldArray[$column]) {
-                return false;
-            }
+        $states ??= $this->readColumn($table, $uid, 'l10n_state');
+        $states = is_string($states) ? json_decode($states, true) : $states;
+        $state  = is_array($states) ? $states[$column] ?? null : null;
 
-            $isShared = $isShared || $holds($followedUid);
-        }
-
-        return $isShared;
+        return $state === 'custom' || $state === 'source' ? $state : 'parent';
     }
 
     /**

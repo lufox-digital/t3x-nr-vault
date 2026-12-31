@@ -18,9 +18,11 @@ use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -1029,6 +1031,11 @@ final class FlexFormDeletePreflightTest extends TestCase
             new WorkspaceVersionLookup($this->connectionPool),
             $this->cleanupOfReplacedSecrets($this->vault, $logger),
             new PreparedVersionRows($this->connectionPool, $logger, self::createStub(SecretRepositoryInterface::class)),
+            new SharedSecretDecision(
+                $resolver,
+                new WorkspaceVersionLookup($this->connectionPool),
+                new LanguageParentHook($this->tcaSchemaFactory, $flexFormTools ?? $this->vaultSecretFlexTools(), new VaultFailureReporter($logger)),
+            ),
         );
     }
 }

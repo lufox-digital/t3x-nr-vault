@@ -181,9 +181,8 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * A clear deletes the secret, so a translation that does not follow any
-     * more but still holds it is emptied too. One with a secret of its own is
-     * not touched.
+     * A clear deletes the secret, so a translation in the recycler that still
+     * holds it is emptied too. One with a secret of its own is not touched.
      */
     #[Test]
     #[DataProvider('synchronisedTables')]
@@ -195,6 +194,9 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
         $sharingToo            = $this->rowHolding($table, $parent, $parent);
         $independent           = $this->rowHolding($table, $other, $parent);
         $field                 = $this->fieldOf($table);
+        foreach ([$sharing, $sharingToo] as $uid) {
+            $this->getConnectionPool()->getConnectionForTable($table)->update($table, ['deleted' => 1], ['uid' => $uid]);
+        }
 
         $this->change($table, $parent, $identifier, '', '');
 
@@ -215,8 +217,9 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * In a workspace only its versions change. The clear of the translation is
-     * published with its own version.
+     * The translation follows its parent, but the editor may not edit it, so
+     * core does not hand the clear on. In a workspace only its versions change.
+     * The clear of the translation is published with its own version.
      */
     #[Test]
     #[DataProvider('heldInTheWorkspace')]
@@ -224,7 +227,8 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
     {
         $this->addWorkspace();
         [$parent, $identifier] = $this->recordWithSecret(self::SYNCHRONISED);
-        $translation           = $this->rowHolding(self::SYNCHRONISED, $parent, $parent);
+        $translation           = $this->rowHolding(self::SYNCHRONISED, $parent, $parent, '{"api_token":"parent"}');
+        $this->allowEditorToChange($parent, $identifier);
         $GLOBALS['BE_USER']->setWorkspace(1);
         self::assertSame('', $this->process([self::SYNCHRONISED => [$translation => ['title' => 'Changed']]]));
         $version = $this->versionOf($translation);
@@ -235,13 +239,13 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
             $this->getConnectionPool()->getConnectionForTable(self::SYNCHRONISED)->update(self::SYNCHRONISED, ['api_token' => $held], ['uid' => $version]);
         }
 
-        self::assertSame('', $this->process([self::SYNCHRONISED => [$parent => ['api_token' => $this->submitted($held, '', '')]]]));
+        $messages = $this->clearAsEditor($parent, $held);
 
         self::assertSame('', $this->identifierOf(self::SYNCHRONISED, $version));
         self::assertSame($identifier, $this->identifierOf(self::SYNCHRONISED, $translation), 'The live translation is not touched');
         self::assertSame('the value', $this->get(VaultServiceInterface::class)->retrieve($identifier));
         self::assertSame(!$draft, $this->get(VaultServiceInterface::class)->exists($held), 'The draft is deleted');
-        self::assertStringContainsString('emptied in 1 translation(s)', $this->flashMessages());
+        self::assertStringContainsString('emptied in 1 translation(s)', $messages);
 
         self::assertSame('', $this->publish($parent, $translation));
 
@@ -258,7 +262,8 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
     {
         $this->addWorkspace();
         [$parent, $identifier] = $this->recordWithSecret(self::SYNCHRONISED);
-        $translation           = $this->rowHolding(self::SYNCHRONISED, $parent, $parent);
+        $translation           = $this->rowHolding(self::SYNCHRONISED, $parent, $parent, '{"api_token":"parent"}');
+        $this->allowEditorToChange($parent, $identifier);
         $GLOBALS['BE_USER']->setWorkspace(1);
         self::assertSame('', $this->process([self::SYNCHRONISED => [$translation => ['title' => 'Changed'], $parent => ['api_token' => $this->submitted($identifier, 'draft', 'checksum')]]]));
         $parentVersion = $this->versionOf($parent);
@@ -266,7 +271,7 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
         $this->getConnectionPool()->getConnectionForTable(self::SYNCHRONISED)->update(self::SYNCHRONISED, ['api_token' => $draft], ['uid' => $this->versionOf($translation)]);
         $holder = $this->rowHolding(self::SYNCHRONISED, $parentVersion, $translation);
 
-        self::assertSame('', $this->process([self::SYNCHRONISED => [$parent => ['api_token' => $this->submitted($draft, '', '')]]]));
+        $this->clearAsEditor($parent, $draft);
 
         self::assertSame('', $this->identifierOf(self::SYNCHRONISED, $this->versionOf($translation)));
         self::assertSame($draft, $this->identifierOf(self::SYNCHRONISED, $holder));
@@ -283,12 +288,13 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
         $this->addWorkspace();
         [$parent, $identifier] = $this->recordWithSecret(self::SYNCHRONISED);
         [$other, $ownSecret]   = $this->recordWithSecret(self::SYNCHRONISED);
-        $translation           = $this->rowHolding(self::SYNCHRONISED, $other, $parent);
+        $translation           = $this->rowHolding(self::SYNCHRONISED, $other, $parent, '{"api_token":"parent"}');
+        $this->allowEditorToChange($parent, $identifier);
         $GLOBALS['BE_USER']->setWorkspace(1);
         self::assertSame('', $this->process([self::SYNCHRONISED => [$translation => ['title' => 'Changed']]]));
         $this->getConnectionPool()->getConnectionForTable(self::SYNCHRONISED)->update(self::SYNCHRONISED, ['api_token' => $identifier], ['uid' => $this->versionOf($translation)]);
 
-        self::assertSame('', $this->process([self::SYNCHRONISED => [$parent => ['api_token' => $this->submitted($identifier, '', '')]]]));
+        $this->clearAsEditor($parent, $identifier);
 
         self::assertSame($identifier, $this->identifierOf(self::SYNCHRONISED, $this->versionOf($translation)));
         self::assertSame('', $this->publish($parent, $translation));
@@ -354,6 +360,33 @@ final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
     private function isFlex(string $table): bool
     {
         return $table === self::SYNCHRONISED_FLEX || $table === self::EXCLUDED_FLEX;
+    }
+
+    /**
+     * User 4 may change the secret and edit the parent, on page 1, but not its
+     * translations at the root.
+     */
+    private function allowEditorToChange(int $parent, string $identifier): void
+    {
+        $pool = $this->getConnectionPool();
+        $pool->getConnectionForTable('be_groups')->update('be_groups', ['tables_modify' => self::SYNCHRONISED, 'non_exclude_fields' => self::SYNCHRONISED . ':api_token', 'custom_options' => 'tx_nrvault:secret.rotate,tx_nrvault:secret.delete'], ['uid' => 31]);
+        $pool->getConnectionForTable('sys_workspace')->update('sys_workspace', ['adminusers' => 'be_users_4'], ['uid' => 1]);
+        $pool->getConnectionForTable('tx_nrvault_secret')->update('tx_nrvault_secret', ['owner_uid' => 4], ['identifier' => $identifier]);
+        $pool->getConnectionForTable(self::SYNCHRONISED)->update(self::SYNCHRONISED, ['pid' => 1], ['uid' => $parent]);
+    }
+
+    /**
+     * @return string the messages for the editor
+     */
+    private function clearAsEditor(int $parent, string $identifier): string
+    {
+        $this->setUpBackendUser(4);
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertStringContainsString('without permission', $this->process([self::SYNCHRONISED => [$parent => ['api_token' => $this->submitted($identifier, '', '')]]]), 'Core refuses the translation');
+        $messages = $this->flashMessages();
+        $this->setUpBackendUser(1);
+
+        return $messages;
     }
 
     private function addWorkspace(): void

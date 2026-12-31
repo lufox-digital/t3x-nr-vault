@@ -129,7 +129,7 @@ final readonly class WorkspaceVersionLookup
 
     /**
      * The workspace versions of $table that hold this identifier as the whole
-     * value of $column: every version core creates copies its live row, so it
+     * value of $column, or with $embedded inside the XML of a FlexForm: every version core creates copies its live row, so it
      * shares the live identifier until its own field is written. Soft-deleted
      * versions are included. A table without workspace support has none. A
      * failing lookup throws.
@@ -141,9 +141,9 @@ final readonly class WorkspaceVersionLookup
      *
      * @param list<int> $liveUids the live records whose versions are meant
      *
-     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid
+     * @return list<array{uid: int, workspace: int, live: int, value: string}> the version, its workspace, its live uid and what the column holds
      */
-    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids): array
+    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids, bool $embedded = false): array
     {
         if (!$this->isWorkspaceAware($table) || $liveUids === []) {
             return [];
@@ -161,11 +161,13 @@ final readonly class WorkspaceVersionLookup
         }
 
         $rows = $queryBuilder
-            ->select('uid', 't3ver_wsid', 't3ver_oid')
+            ->select('uid', 't3ver_wsid', 't3ver_oid', $column)
             ->from($table)
             ->where(
                 $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
-                $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+                $embedded
+                    ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+                    : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
                 $queryBuilder->expr()->or(...$ofRecord),
             )
             ->orderBy('uid')
@@ -178,6 +180,7 @@ final readonly class WorkspaceVersionLookup
                 'uid'       => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
                 'workspace' => is_numeric($row['t3ver_wsid'] ?? null) ? (int) $row['t3ver_wsid'] : 0,
                 'live'      => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+                'value'     => is_string($row[$column] ?? null) ? $row[$column] : '',
             ];
         }
 

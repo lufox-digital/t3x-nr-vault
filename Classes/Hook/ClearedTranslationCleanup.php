@@ -87,7 +87,9 @@ final class ClearedTranslationCleanup
 
             try {
                 foreach ($this->workspaceVersionLookup->translationsHolding($clear['table'], $clear['field'], $clear['identifier'], $clear['parent'], $clear['workspace'], $clear['embedded']) as $translation) {
-                    $emptied += $this->emptyTranslation($clear, $translation);
+                    $keepsIt = $this->translationSharedSecretResolver->stateOf($clear['table'], $clear['field'], $translation['uid']) === 'custom'
+                        && $this->translationSharedSecretResolver->isRecordLive($clear['table'], $translation['uid']);
+                    $emptied += $keepsIt ? 0 : $this->emptyTranslation($clear, $translation);
                 }
 
                 if ($emptied > 0 && $clear['staged'] !== null && $clear['identifier'] !== $clear['staged']['live']) {

@@ -1,4 +1,4 @@
-- A translation with a state of its own for a FlexForm column gets a secret of
-  its own when one of its vault fields changes, and an empty field for a clear.
-  The parent keeps its value, as it does for a TCA vault field
+- A translation with a state of its own keeps its value when the parent is
+  cleared, and a change in a translation does not touch the value of the parent.
+  The same holds for a former translation and its former parent
   ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).
