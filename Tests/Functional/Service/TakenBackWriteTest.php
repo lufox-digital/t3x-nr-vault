@@ -48,17 +48,18 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
     /**
      * @return iterable<string, array{string}>
      */
-    public static function writesOfTheValue(): iterable
+    public static function writesWithoutGroups(): iterable
     {
         yield 'store' => ['store'];
         yield 'rotate' => ['rotate'];
+        yield 'delete' => ['delete'];
     }
 
     /**
      * The write did not touch the groups, so taking it back does not either.
      */
     #[Test]
-    #[DataProvider('writesOfTheValue')]
+    #[DataProvider('writesWithoutGroups')]
     public function theGroupsThatTheFormHasJustChangedStay(string $operation): void
     {
         $before = $this->storeWithGroups([1, 2]);
@@ -68,9 +69,11 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
             $connection->update('tx_nrvault_secret', ['allowed_groups' => 1], ['uid' => $before->getUid()]);
         });
 
-        $this->assertTakenBack($before, [1], static fn () => $operation === 'rotate'
-            ? $vault->rotate(self::IDENTIFIER, 'synthetic-after')
-            : $vault->store(self::IDENTIFIER, 'synthetic-after'));
+        $this->assertTakenBack($before, [1], static fn () => match ($operation) {
+            'store'  => $vault->store(self::IDENTIFIER, 'synthetic-after'),
+            'rotate' => $vault->rotate(self::IDENTIFIER, 'synthetic-after'),
+            default  => $vault->delete(self::IDENTIFIER, 'synthetic'),
+        });
     }
 
     #[Test]
@@ -124,23 +127,27 @@ final class TakenBackWriteTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * @param (Closure(): void)|null $beforeTheAuditFails without it the audit entry is written
+     * @param (Closure(): void)|null $afterTheRead runs between the read and the write, whose audit entry then fails; without it the audit entry is written
      */
-    private function vault(?Closure $beforeTheAuditFails = null): VaultService
+    private function vault(?Closure $afterTheRead = null): VaultService
     {
         $audit = $this->get(AuditLogServiceInterface::class);
-        if ($beforeTheAuditFails instanceof Closure) {
+        if ($afterTheRead instanceof Closure) {
             $audit = self::createStub(AuditLogServiceInterface::class);
-            $audit->method('log')->willReturnCallback(static function () use ($beforeTheAuditFails): never {
-                $beforeTheAuditFails();
-
-                throw new AuditWriteException('refused', 7718406925);
-            });
+            $audit->method('log')->willThrowException(new AuditWriteException('refused', 7718406925));
         }
 
         $access = self::createStub(AccessControlServiceInterface::class);
-        foreach (['canRead', 'canWrite', 'canCreate', 'isGranted'] as $right) {
+        foreach (['canRead', 'canCreate', 'isGranted'] as $right) {
             $access->method($right)->willReturn(true);
+        }
+
+        foreach (['canWrite', 'canDelete'] as $right) {
+            $access->method($right)->willReturnCallback(static function () use ($afterTheRead): bool {
+                $afterTheRead?->__invoke();
+
+                return true;
+            });
         }
 
         $configuration = $this->get(ExtensionConfigurationInterface::class);

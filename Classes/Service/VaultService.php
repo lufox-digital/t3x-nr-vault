@@ -1194,8 +1194,9 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
                 function () use ($secret, $revisionRead): void {
                     // The delete advanced the revision once, from the revision
                     // that was read. If somebody wrote since, the row refuses
-                    // the restore.
-                    $this->adapter->store($secret->withRevision($revisionRead + 1));
+                    // the restore. The group rows survive a delete; if a custom
+                    // adapter removed them, the secret grants less, never more.
+                    $this->adapter->store($secret->withRevision($revisionRead + 1), false);
                 },
                 $auditException,
             );
