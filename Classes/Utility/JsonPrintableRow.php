@@ -40,16 +40,16 @@ final class JsonPrintableRow
     }
 
     /**
-     * The value in an array of its own, or null when JSON cannot hold it at the
-     * depth it has in the list.
+     * The value in an array of its own, or null when JSON cannot hold it below
+     * the levels around it: at most an object, its list and the row.
      *
      * @return array<mixed>|null
      */
     private static function readBack(mixed $value, int $flags): ?array
     {
-        $json = json_encode([[$value]], $flags);
+        $json = json_encode([[[$value]]], $flags);
         $list = $json === false ? null : json_decode($json, true);
 
-        return is_array($list) && is_array($list[0] ?? null) ? $list[0] : null;
+        return is_array($list) && is_array($list[0] ?? null) && is_array($list[0][0] ?? null) ? $list[0][0] : null;
     }
 }

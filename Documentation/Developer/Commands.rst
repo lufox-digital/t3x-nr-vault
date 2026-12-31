@@ -403,8 +403,10 @@ Options
    code 1. An entry with a value that JSON cannot hold has the additional key
    ``unprintable`` with the names of these values: text that is not UTF-8 gets
    the replacement character, any other value is ``null``. The error output
-   names the ``uid`` of the entry; the exit code stays 0. With ``csv`` it always starts with the header line; an error goes to
-   the error output, the standard output stays empty, and the exit code is 1.
+   names the ``uid`` of the entry; the exit code stays 0. The JSON downloads of
+   the audit module use the same key. With ``csv`` it always starts with the
+   header line; an error goes to the error output, the standard output stays
+   empty, and the exit code is 1.
    ``--export`` writes ``json`` to its file unless ``csv`` is given. The messages
    of ``--export``, ``--verify``, ``--verify-export`` and ``--reset-anchor`` are
    text in every format; for a verification result as JSON use

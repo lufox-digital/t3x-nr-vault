@@ -249,6 +249,36 @@ final class AuditControllerVerifyChainTest extends AbstractVaultFunctionalTestCa
         self::assertSame(['HASH_MISMATCH'], $evidence['report']['reasonCodes'] ?? null);
     }
 
+    /**
+     * An entry with values that JSON cannot hold stays in the file and says
+     * which values are changed; the others are written as they are.
+     */
+    #[Test]
+    public function anEntryWithUnprintableValuesDoesNotBreakTheJsonDownloads(): void
+    {
+        $this->writeEntries(4);
+        $connection = $this->getConnectionPool()->getConnectionForTable(AuditLogService::TABLE_NAME);
+        $connection->update(AuditLogService::TABLE_NAME, ['actor_username' => "caf\xe9", 'context' => '{"weight":1e999}'], ['uid' => 2]);
+        // PHP reads this context in a list, but not one level deeper in the evidence.
+        $connection->update(AuditLogService::TABLE_NAME, ['context' => str_repeat('{"a":', 509) . '1' . str_repeat('}', 509)], ['uid' => 3]);
+        $this->actAs(1);
+        $controller = $this->get(AuditController::class);
+
+        $export   = json_decode($this->body($controller->exportAction($this->request('export'))), true, 512, JSON_THROW_ON_ERROR);
+        $evidence = json_decode($this->body($controller->evidenceAction($this->request('evidence'))), true, 512, JSON_THROW_ON_ERROR);
+
+        self::assertIsArray($evidence);
+        foreach ([$export, $evidence['rows']] as $rows) {
+            self::assertIsArray($rows);
+            self::assertCount(4, $rows);
+            self::assertSame("caf\u{FFFD}", array_column($rows, 'actorUsername', 'uid')[2]);
+            self::assertNull(array_column($rows, 'context', 'uid')[2]);
+            $unprintable = array_column($rows, 'unprintable', 'uid');
+            ksort($unprintable);
+            self::assertSame([2 => ['actorUsername', 'context'], 3 => ['context']], $unprintable);
+        }
+    }
+
     private function actAs(int $uid): void
     {
         $this->actingUid = $uid;
