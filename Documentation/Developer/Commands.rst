@@ -35,7 +35,9 @@ Options
    Overwrite existing master key (dangerous - existing secrets become unrecoverable!).
 
 --env, -e
-   Output key as environment variable format instead of file.
+   Output key as environment variable format instead of file. The standard
+   output holds the ``export`` line alone; the notes and an error go to the
+   error output.
 
 .. _command-init-example:
 
@@ -187,7 +189,8 @@ Options
    This command asserts ``secret.reveal``. For the unattributed CLI actor that
    means ``allowCliAccess`` must be on **and** ``secret.reveal`` must be in
    :confval:`ext-nrvault-cliAllowedOperations`, which excludes it by default.
-   Without both, the command exits 1. Prefer a named technical actor
+   Without both, the command exits 1. An error goes to the error output, and
+   the standard output stays empty. Prefer a named technical actor
    (:ref:`developer-technical-actor-context`) over widening the allowlist.
 
 .. _command-retrieve-example:

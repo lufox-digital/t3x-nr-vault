@@ -1,3 +1,4 @@
 - `vault:scan --format=json` prints one JSON document on the standard output and nothing else, also when it found nothing. The new key `unchecked` lists the tables and columns that the scan could not read; the warning about them goes to the error output.
 - `vault:list` and the listing of `vault:audit` print an empty list (`json`) or the header line alone (`csv`) when there is nothing to list, and `{"error": …}` when a listing with `--format=json` fails. With `--format=csv` an error goes to the error output.
 - The JSON output of all vault commands and the CSV listings keep values that contain console markup, such as `<info>`, or a backslash in front of `<`. Before, the markup was dropped, and the backslash made the JSON invalid.
+- `vault:retrieve` prints its errors, and `vault:init --env` its notes and errors, on the error output. A script that captures the standard output gets the secret or the `export` line alone, or nothing after an error.
