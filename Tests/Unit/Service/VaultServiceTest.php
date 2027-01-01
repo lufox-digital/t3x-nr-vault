@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Unit\Service;
 
 use DateTimeImmutable;
+use GuzzleHttp\Psr7\Response;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
 use Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface;
@@ -30,11 +31,15 @@ use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Exception\SecretExpiredException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\ValidationException;
+use Netresearch\NrVault\Http\OAuth\OAuthConfig;
+use Netresearch\NrVault\Http\OAuth\OAuthTokenManager;
+use Netresearch\NrVault\Http\SecureHttpClientFactory;
 use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
 use Netresearch\NrVault\Http\VaultHttpClientInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Service\VaultService;
+use Netresearch\NrVault\Tests\Unit\Fixtures\AlwaysPublicDnsResolver;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -42,6 +47,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\EventDispatcher\EventDispatcherInterface;
+use Psr\Http\Client\ClientInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 
@@ -506,6 +512,174 @@ final class VaultServiceTest extends TestCase
             ->willReturnArgument(0);
 
         $subject->store('opGateNoPolicy', 'new-value');
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function changedPolicyFieldProvider(): iterable
+    {
+        yield 'context' => [['context' => 'staging']];
+        yield 'context cleared' => [['context' => '']];
+        yield 'expiry moved' => [['expiresAt' => 1900000001]];
+        yield 'expiry removed' => [['expiresAt' => 0]];
+        yield 'expiry as date' => [['expiresAt' => new DateTimeImmutable('@1900000001')]];
+        yield 'page scope' => [['scopePid' => 12]];
+        yield 'metadata replaced' => [['metadata' => ['source' => 'tca_field', 'table' => 'pages', 'field' => 'x', 'uid' => 8]]];
+        yield 'metadata emptied' => [['metadata' => []]];
+        yield 'metadata entry merged' => [['mergeMetadata' => ['uid' => 8]]];
+        yield 'metadata entry added' => [['mergeMetadata' => ['note' => 'new']]];
+    }
+
+    /**
+     * The record form lets only holders of secret.manage_policy change these
+     * fields (SecretTcaHook, PRIVILEGED_GROUP_COLUMNS and
+     * PRIVILEGED_VALUE_COLUMNS); store() asks the same.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('changedPolicyFieldProvider')]
+    public function storeDeniesAPolicyFieldChangeWithoutManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->adapter->expects(self::never())->method('store');
+
+        $this->auditLogService
+            ->expects(self::once())
+            ->method('log')
+            ->with('policyFields', 'access_denied', false, 'Policy change denied: missing secret.manage_policy permission');
+
+        $this->expectException(AccessDeniedException::class);
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('changedPolicyFieldProvider')]
+    public function storeChangesPolicyFieldsWithManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
+
+        $this->serviceGranting(VaultPermission::SecretRotate, VaultPermission::SecretManagePolicy)
+            ->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>}>
+     */
+    public static function unchangedPolicyFieldProvider(): iterable
+    {
+        yield 'same context' => [['context' => 'payment']];
+        yield 'same expiry' => [['expiresAt' => 1900000000]];
+        yield 'same expiry as text, from vault:store' => [['expiresAt' => '1900000000']];
+        yield 'same page scope' => [['scopePid' => 0]];
+        yield 'same metadata in another order' => [['metadata' => ['uid' => 7, 'field' => 'x', 'table' => 'pages', 'source' => 'tca_field']]];
+        yield 'merged entry with the stored value' => [['mergeMetadata' => ['uid' => 7]]];
+        yield 'description, which is no policy field' => [['description' => 'new text']];
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('unchangedPolicyFieldProvider')]
+    public function storeWithUnchangedPolicyFieldsNeedsNoManagePolicy(array $options): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * The database holds metadata as JSON, which knows no difference between
+     * 1.0 and 1.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('metadataProvider')]
+    public function storeComparesMetadataAsItIsStored(array $options, bool $needsManagePolicy): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42, metadata: ['weight' => 1, 'label' => '1', 'nested' => ['factor' => 2]]));
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects($needsManagePolicy ? self::never() : self::once())->method('store')->willReturnArgument(0);
+        if ($needsManagePolicy) {
+            $this->expectException(AccessDeniedException::class);
+            $this->expectExceptionMessageToContain('missing secret.manage_policy permission');
+        }
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', $options);
+    }
+
+    #[Test]
+    public function metadataThatJsonCannotHoldIsAChangeOfEmptyMetadata(): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42));
+        $this->adapter->expects(self::never())->method('store');
+        $this->expectException(AccessDeniedException::class);
+        $this->expectExceptionMessageToContain('missing secret.manage_policy permission');
+
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', ['metadata' => ['weight' => INF]]);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool}>
+     */
+    public static function metadataProvider(): iterable
+    {
+        yield 'a whole number as float' => [['metadata' => ['weight' => 1.0, 'label' => '1', 'nested' => ['factor' => 2.0]]], false];
+        yield 'a whole number as float, merged' => [['mergeMetadata' => ['weight' => 1.0]], false];
+        yield 'an object with the stored entries' => [['mergeMetadata' => ['nested' => (object) ['factor' => 2]]], false];
+        yield 'another number' => [['metadata' => ['weight' => 1.5, 'label' => '1', 'nested' => ['factor' => 2]]], true];
+        yield 'another number, merged' => [['mergeMetadata' => ['weight' => 1.5]], true];
+        yield 'a text instead of the number' => [['mergeMetadata' => ['weight' => '1']], true];
+        yield 'a number instead of the text' => [['mergeMetadata' => ['label' => 1]], true];
+        yield 'a value that JSON cannot hold' => [['mergeMetadata' => ['weight' => INF]], true];
+    }
+
+    /**
+     * OAuthTokenManager only logs a refresh token that it cannot store, so a
+     * missing permission would stay unnoticed until the next renewal fails.
+     */
+    #[Test]
+    public function aRenewedRefreshTokenIsStoredWithoutManagePolicy(): void
+    {
+        $this->adapter->method('retrieve')->willReturn($this->secretWithPolicyFields());
+        $this->encryptionService->method('decrypt')->willReturn('stored-value');
+        $this->encryptionService
+            ->expects(self::once())
+            ->method('encrypt')
+            ->with('renewed-refresh-token', 'policyFields')
+            ->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
+
+        $httpClient = $this->createMock(ClientInterface::class);
+        $httpClient->method('sendRequest')->willReturn(new Response(
+            200,
+            ['Content-Type' => 'application/json'],
+            '{"access_token":"new-access-token","expires_in":3600,"refresh_token":"renewed-refresh-token"}',
+        ));
+
+        $tokenManager = new OAuthTokenManager(
+            $this->serviceGranting(VaultPermission::SecretUse, VaultPermission::SecretRotate),
+            $httpClient,
+            new SecureHttpClientFactory(new AlwaysPublicDnsResolver()),
+        );
+
+        self::assertSame('new-access-token', $tokenManager->getAccessToken(OAuthConfig::refreshToken(
+            tokenEndpoint: 'https://auth.example.com/token',
+            clientIdSecret: 'oauthClientId',
+            clientSecretSecret: 'oauthClientSecret',
+            refreshTokenSecret: 'policyFields',
+        )));
     }
 
     #[Test]
@@ -2694,6 +2868,38 @@ final class VaultServiceTest extends TestCase
      * deviation from defaults (expiresAt, version, uid, …) is passed
      * through here as a named argument.
      */
+    private function secretWithPolicyFields(): Secret
+    {
+        return $this->createSecretEntity(
+            'policyFields',
+            uid: 42,
+            expiresAt: 1900000000,
+            context: 'payment',
+            metadata: ['source' => 'tca_field', 'table' => 'pages', 'field' => 'x', 'uid' => 7],
+        );
+    }
+
+    private function serviceGranting(VaultPermission ...$granted): VaultService
+    {
+        $access = $this->createMock(AccessControlServiceInterface::class);
+        $access->method('getCurrentActorUid')->willReturn(1);
+        $access->method('getCurrentActorType')->willReturn('cli');
+        $access->method('canRead')->willReturn(true);
+        $access->method('canWrite')->willReturn(true);
+        $access->method('isGranted')->willReturnCallback(
+            static fn (VaultPermission $permission): bool => in_array($permission, $granted, true),
+        );
+
+        return new VaultService(
+            $this->adapter,
+            $this->encryptionService,
+            $access,
+            $this->auditLogService,
+            $this->configuration,
+            $this->httpClientFactory,
+        );
+    }
+
     private function createSecretEntity(
         string $identifier,
         ?int $uid = 1,

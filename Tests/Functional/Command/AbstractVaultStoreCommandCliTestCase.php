@@ -28,6 +28,8 @@ abstract class AbstractVaultStoreCommandCliTestCase extends AbstractVaultFunctio
 {
     protected ?string $backendUserFixture = __DIR__ . '/../Fixtures/Users/be_users.csv';
 
+    protected bool $verifiesAuditChain = true;
+
     /**
      * Creates a secret with group 1 as the CLI user, then runs
      * `vault:store <id> --groups 3` over it.
@@ -55,5 +57,29 @@ abstract class AbstractVaultStoreCommandCliTestCase extends AbstractVaultFunctio
         );
 
         return [$exitCode, (string) preg_replace('/\s+/', ' ', $display), $groups];
+    }
+
+    /**
+     * Creates a secret with the context "payment" as the CLI user, then runs
+     * `vault:store <id> --metadata context=<context>` over it.
+     *
+     * @return array{0: int, 1: string, 2: string} Exit code, output, context read back
+     */
+    protected function storeContextAsCliUser(string $context): array
+    {
+        $GLOBALS['BE_USER'] = GeneralUtility::makeInstance(CommandLineUserAuthentication::class);
+        $identifier         = 'cli_context_' . bin2hex(random_bytes(4));
+        $tester             = new CommandTester($this->get(VaultStoreCommand::class));
+
+        $created = $tester->execute(['identifier' => $identifier, '--value' => 'first', '--metadata' => ['context=payment']]);
+        self::assertSame(0, $created, $tester->getDisplay());
+
+        $exitCode = $tester->execute(['identifier' => $identifier, '--value' => 'second', '--metadata' => ['context=' . $context]]);
+
+        return [
+            $exitCode,
+            (string) preg_replace('/\s+/', ' ', $tester->getDisplay()),
+            $this->get(VaultServiceInterface::class)->getMetadata($identifier)->context,
+        ];
     }
 }

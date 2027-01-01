@@ -35,4 +35,13 @@ final class VaultStoreCommandCliManagePolicyTest extends AbstractVaultStoreComma
         self::assertSame(0, $exitCode, $display);
         self::assertSame([3], $groups);
     }
+
+    #[Test]
+    public function changingTheContextOfAnExistingSecretAppliesWithManagePolicy(): void
+    {
+        [$exitCode, $display, $context] = $this->storeContextAsCliUser('staging');
+
+        self::assertSame(0, $exitCode, $display);
+        self::assertSame('staging', $context);
+    }
 }

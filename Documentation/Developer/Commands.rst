@@ -113,6 +113,9 @@ Options
    link keys ``source``, ``table``, ``field``, ``flexField`` and ``uid``
    that orphan cleanup reads; a pair without ``=`` is refused too. Refused
    options stop the command before the secret value is read.
+   On an existing secret that holds a value, a pair that changes something
+   other than ``description`` needs ``secret.manage_policy``, as a change of
+   ``--groups`` does.
 
 --groups=UID, -g UID
    Backend user group ID that may read this secret. **Repeatable** — pass the
@@ -1779,8 +1782,9 @@ cli.allowed_operations
    (``vault:delete``, ``vault:cleanup-orphans``), ``master_key.rotate``
    (``vault:rotate-master-key``), ``audit.view`` (``vault:audit``,
    ``vault:audit --verify``, ``vault:audit-verify``) and
-   ``secret.manage_policy`` (``vault:store --groups`` on an existing secret
-   that holds a value). ``audit.export`` and ``vault.configure``
+   ``secret.manage_policy`` (``vault:store`` when ``--groups`` or ``--metadata``
+   changes a policy field or custom metadata of an existing secret that holds a
+   value). ``audit.export`` and ``vault.configure``
    gate the corresponding **backend** actions; ``vault:audit --export``
    asserts no operation permission of its own. They are still called out
    here, because the allowlist is the record of what the CLI actor has been

@@ -50,6 +50,9 @@ interface VaultServiceInterface
      *                                         inside the store's own mutation; not together with metadata
      *                                         - description: string - Human-readable description
      *                                         - scopePid: int - Page ID for multi-site scoping
+     *                                         On an existing secret, a change of owner, scopePid, groups,
+     *                                         frontendAccessible, context, expiresAt or metadata needs
+     *                                         secret.manage_policy
      *
      * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
      * @throws EncryptionException             If encryption fails

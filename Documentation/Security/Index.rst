@@ -346,8 +346,10 @@ Permission                          Governs
 ``tx_nrvault:secret.create``        Creating new secrets.
 ``tx_nrvault:secret.rotate``        Replacing the value of an existing secret.
 ``tx_nrvault:secret.delete``        Deleting secrets.
-``tx_nrvault:secret.manage_policy`` Enabling/disabling secrets and editing their
-                                    ``allowed_groups`` / ``write_groups`` tiers.
+``tx_nrvault:secret.manage_policy`` Enabling/disabling secrets, editing their
+                                    ``allowed_groups`` / ``write_groups`` tiers, and changing the
+                                    owner, page scope, frontend availability, expiry, context or
+                                    metadata.
 ``tx_nrvault:audit.view``           Reading the audit log and its usage analytics, and verifying
                                     the hash chain — in the audit module, via ``vault:audit`` /
                                     ``vault:audit --verify`` / ``vault:audit-verify``, and in the
@@ -388,7 +390,8 @@ Notes on the model:
    module controllers.** ``VaultService::store()`` requires
    ``secret.create`` (new identifier) or ``secret.rotate`` (existing
    identifier, plus ``secret.manage_policy`` when the call also changes
-   owner, group tiers or frontend availability); ``rotate()`` requires
+   owner, page scope, group tiers, frontend availability, expiry,
+   context or metadata); ``rotate()`` requires
    ``secret.rotate``; ``delete()`` requires ``secret.delete``. A direct
    DataHandler/FormEngine request or a programmatic caller therefore
    faces the same gates as the secrets module. Editors whose forms

@@ -90,7 +90,7 @@ The main service for interacting with the vault.
       :param string $secret: The secret value to store (``#[\SensitiveParameter]``).
       :param array $options: Optional configuration: ``owner`` (int BE-user UID), ``groups`` (int[] BE-group UIDs), ``context`` (string), ``expiresAt`` (int|\DateTimeInterface|null), ``metadata`` (array), ``description`` (string), ``scopePid`` (int).
       :throws ValidationException: If the identifier is invalid.
-      :throws AccessDeniedException: If the per-secret ACL or the operation permission refuses the write — ``secret.create`` on a new secret, ``secret.rotate`` on an existing one, and additionally ``secret.manage_policy`` when the options change the owner or the group tiers.
+      :throws AccessDeniedException: If the per-secret ACL or the operation permission refuses the write — ``secret.create`` on a new secret, ``secret.rotate`` on an existing one, and additionally ``secret.manage_policy`` when the options change the owner, the groups, the page scope, the frontend availability, the expiry, the context or the metadata of an existing secret. An option with the stored value is no change.
       :throws EncryptionException: If encryption fails.
       :throws ConcurrentModificationException: If another write changed, disabled or deleted the secret after this one read it (code ``1797544803``). On the local adapter and on the transactional external paths nothing was written; on an external adapter whose registry connection is split, or in a delete that races a store, the external store can have changed (`known limits, #671 <https://github.com/lufox-digital/t3x-nr-vault/issues/671>`__). Read the secret again and repeat the write. In a transaction of the caller, repeat the whole transaction, see :ref:`api-caller-transactions`.
 
@@ -594,6 +594,10 @@ single entries of an existing secret, pass ``mergeMetadata`` instead: the
 service merges the entries into the map it reads inside the store's own
 mutation, so with the local storage adapter a metadata write committed by
 another vault call is kept. The two options cannot be combined.
+
+The call above creates the secret. Repeated over the existing secret, it moves
+the expiry and therefore needs ``secret.manage_policy``. To replace only the
+value, leave the options out or call ``rotate()``.
 
 .. _api-example-record-link:
 

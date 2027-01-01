@@ -463,9 +463,11 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
     /**
      * A `store()` over an existing secret that changes its access policy
-     * (owner, group tiers, frontend availability) additionally requires
-     * `secret.manage_policy` — widening who can read or write a secret is
-     * vault administration, not day-to-day secret handling.
+     * (owner, page scope, group tiers, frontend availability) or its expiry,
+     * context or metadata additionally requires `secret.manage_policy` —
+     * widening who can read or write a secret is vault administration, not
+     * day-to-day secret handling. SecretTcaHook::PRIVILEGED_VALUE_COLUMNS
+     * says why expiry, context and metadata belong to it.
      *
      * The comparison uses the EFFECTIVE values (after the owner /
      * frontend-accessible coercions below): a submitted change that the
@@ -491,11 +493,39 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $groupsChange = $submittedGroups !== $existingGroups;
         }
 
-        if (!$ownerChanges && !$frontendChanges && !$groupsChange) {
+        $metadata         = $this->metadataAsStored($optional['metadata']);
+        $existingMetadata = $this->metadataAsStored($existing->getMetadata());
+        ksort($metadata);
+        ksort($existingMetadata);
+
+        if (!$ownerChanges
+            && !$frontendChanges
+            && !$groupsChange
+            && $optional['expiresAt'] === $existing->getExpiresAt()
+            && $optional['context'] === $existing->getContext()
+            && $optional['scopePid'] === $existing->getScopePid()
+            && $metadata === $existingMetadata
+        ) {
             return;
         }
 
         $this->assertOperationGranted(VaultPermission::SecretManagePolicy, $identifier, 'Policy change');
+    }
+
+    /**
+     * The metadata as a later read returns it: the row holds JSON, where 1.0
+     * is the integer 1. What JSON cannot hold stays as it is, so it counts as
+     * a change.
+     *
+     * @param array<string, mixed> $metadata
+     *
+     * @return array<string, mixed>
+     */
+    private function metadataAsStored(array $metadata): array
+    {
+        $json = json_encode($metadata);
+
+        return is_string($json) ? Secret::fromDatabaseRow(['metadata' => $json])->getMetadata() : $metadata;
     }
 
     /**
