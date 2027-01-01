@@ -145,7 +145,7 @@ final class VaultInitCommand extends Command
     private function resolveEnvironmentVariable(SymfonyStyle $text): string
     {
         $source = $this->configuration->getMasterKeySource();
-        if (preg_match('~\A[A-Za-z_][A-Za-z0-9_]*\z~', $source) === 1) {
+        if (preg_match('~\A[A-Za-z_]\w*\z~', $source) === 1) {
             return $source;
         }
 
