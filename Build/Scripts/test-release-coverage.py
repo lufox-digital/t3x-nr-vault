@@ -63,11 +63,11 @@ class CoverageTest(unittest.TestCase):
         self.assertCountEqual(assigned, plan["shards"])
         self.assertEqual(len(assigned), len(set(assigned)))
 
-    def test_twenty_seven_shards_use_four_nonempty_deterministic_workers(self):
+    def test_twenty_seven_shards_use_all_workers_deterministically(self):
         for index in range(27):
             self.shard("Suite%02d" % index)
         plan = self.plan()
-        self.assertEqual(len(plan["workers"]), 4)
+        self.assertEqual(len(plan["workers"]), MODULE.UNIT_WORKERS)
         self.assertTrue(all(group["shards"] for group in plan["workers"]))
         self.assertEqual(plan, self.plan())
         self.assertEqual(sum(len(group["shards"]) for group in plan["workers"]), 27)
@@ -90,13 +90,14 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("Tests/Functional", result.stderr)
 
     def test_split_directory_runs_every_class_in_exactly_one_part(self):
-        names = ["DataHandlerHookTest.php", "Nested/DeepTest.php"] + ["Case%02dTest.php" % i for i in range(9)]
+        names = ["DataHandlerHookTest.php", "Nested/DeepTest.php"] + ["Case%02dTest.php" % i for i in range(MODULE.UNIT_PARTS["Hook"])]
         for name in names:
             target = self.unit / "Hook" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("<?php", encoding="utf-8")
-        shards = MODULE.discover(self.root)
-        self.assertEqual(list(shards), ["Hook-%d" % (i + 1) for i in range(MODULE.UNIT_PARTS["Hook"])])
+        with patch.dict(MODULE.CLASS_WEIGHTS, {"Tests/Unit/Hook/DataHandlerHookTest.php": 1000}):
+            shards = MODULE.discover(self.root)
+        self.assertEqual(list(shards), sorted("Hook-%d" % (i + 1) for i in range(MODULE.UNIT_PARTS["Hook"])))
         assigned = [target for targets in shards.values() for target in targets]
         self.assertCountEqual(assigned, ["Tests/Unit/Hook/" + name for name in names])
         self.assertIn(["Tests/Unit/Hook/DataHandlerHookTest.php"], shards.values(),
