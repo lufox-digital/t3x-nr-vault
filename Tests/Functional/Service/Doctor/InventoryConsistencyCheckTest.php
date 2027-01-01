@@ -166,6 +166,7 @@ final class InventoryConsistencyCheckTest extends AbstractVaultFunctionalTestCas
     #[Test]
     public function aListStoredThroughTheApiPasses(): void
     {
+        $this->verifiesAuditChain = true;
         $this->importCSVDataSet(__DIR__ . '/../../Hook/Fixtures/be_users.csv');
         $this->setUpBackendUser(1);
         $service = $this->get(VaultServiceInterface::class);

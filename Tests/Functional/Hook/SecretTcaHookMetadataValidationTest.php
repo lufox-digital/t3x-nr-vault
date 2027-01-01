@@ -32,6 +32,8 @@ final class SecretTcaHookMetadataValidationTest extends AbstractVaultFunctionalT
 
     protected ?int $backendUserUid = null;
 
+    protected bool $verifiesAuditChain = true;
+
     /**
      * @return iterable<string, array{mixed}>
      */
