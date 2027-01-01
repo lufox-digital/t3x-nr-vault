@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
@@ -31,6 +32,7 @@ use function is_string;
  */
 #[CoversClass(FlexFormVaultHook::class)]
 #[CoversClass(TranslationSharedSecretResolver::class)]
+#[CoversClass(SharedSecretDecision::class)]
 final class FlexFormTranslationOwnSecretTest extends AbstractVaultFunctionalTestCase
 {
     private const TABLE = 'tx_nrvaulttest_syncedflex';

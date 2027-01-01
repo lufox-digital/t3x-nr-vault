@@ -12,8 +12,12 @@ namespace Netresearch\NrVault\Tests\Functional\Hook;
 use Netresearch\NrVault\Hook\ClearedTranslationCleanup;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
+use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
+use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
@@ -35,6 +39,10 @@ use function sprintf;
 #[CoversClass(ClearedTranslationCleanup::class)]
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(FlexFormVaultHook::class)]
+#[CoversClass(SharedSecretDecision::class)]
+#[CoversClass(TranslationSharedSecretResolver::class)]
+#[CoversClass(WorkspaceSecretDrafts::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 final class FormerTranslationSecretTest extends AbstractVaultFunctionalTestCase
 {
     /** `allowLanguageSynchronization`, with workspaces. */

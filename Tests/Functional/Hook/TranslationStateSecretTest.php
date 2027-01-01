@@ -9,8 +9,11 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Hook;
 
+use Netresearch\NrVault\Hook\ClearedTranslationCleanup;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
+use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\QueryRecorder\QueryRecordingMiddleware;
@@ -35,6 +38,9 @@ use function str_replace;
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(FlexFormVaultHook::class)]
 #[CoversClass(TranslationSharedSecretResolver::class)]
+#[CoversClass(ClearedTranslationCleanup::class)]
+#[CoversClass(SharedSecretDecision::class)]
+#[CoversClass(WorkspaceVersionLookup::class)]
 final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
 {
     private const TCA = 'tx_nrvaulttest_synced';

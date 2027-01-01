@@ -14,6 +14,7 @@ use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
+use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Tests\Functional\Fixtures\CallbackDataHandlerHook;
@@ -44,6 +45,7 @@ use function is_scalar;
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(FlexFormVaultHook::class)]
 #[CoversClass(PreparedVersionRows::class)]
+#[CoversClass(WorkspaceSecretDrafts::class)]
 final class FailedPublishTest extends AbstractVaultFunctionalTestCase
 {
     use EventListenerTrait;

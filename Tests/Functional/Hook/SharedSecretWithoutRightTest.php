@@ -11,6 +11,7 @@ namespace Netresearch\NrVault\Tests\Functional\Hook;
 
 use Netresearch\NrVault\Hook\DataHandlerHook;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -32,6 +33,7 @@ use function preg_match;
  */
 #[CoversClass(DataHandlerHook::class)]
 #[CoversClass(FlexFormVaultHook::class)]
+#[CoversClass(SharedSecretDecision::class)]
 final class SharedSecretWithoutRightTest extends AbstractVaultFunctionalTestCase
 {
     private const TCA = 'tx_nrvaulttest_synced';
