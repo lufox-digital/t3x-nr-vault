@@ -129,16 +129,17 @@ The only thing that can is a snapshot taken before DataHandler overwrote it, so 
 
 Another edit, with its own audit entry, can land between the write and the failed audit write.
 The rollback therefore takes back only what the failed edit itself changed.
-``processDatamap_afterDatabaseOperations()`` reads the changed columns and the submitted tiers before it stores a submitted value, because storing saves the row and the relations again.
+``processDatamap_afterDatabaseOperations()`` reads the changed columns and the submitted tiers before it stores a submitted value, because storing writes the row again, and with some adapters the relations as well.
 At rollback time that state is compared with the present one:
 
 -  **A row column** gets its earlier value back only while it holds what the failed edit wrote.
-   ``metadata`` is compared by content, because storing a value encodes it again.
+   ``metadata`` is compared by content, because an adapter can encode it again.
 -  **A group tier** is compared by group, not by ``sorting``.
    While it holds the groups the failed edit left, ``restoreMmRelations()`` writes the snapshot back.
    Otherwise only the groups that the failed edit added are removed.
    A group that it had removed is not given back then: the later edit set the tier without it, and the state does not tell whether that was meant.
 -  **The count column** of a tier gets the number of relations that are left.
+   When they cannot be read, the change is reported as not reverted.
 
 Where the state leaves a choice, the result with less access wins.
 A group that both edits set is therefore removed when the first of them had added it.

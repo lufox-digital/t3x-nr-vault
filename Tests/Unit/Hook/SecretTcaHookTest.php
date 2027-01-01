@@ -1512,6 +1512,74 @@ final class SecretTcaHookTest extends TestCase
     }
 
     /**
+     * The groups are back, but the number of them in the row is unknown.
+     */
+    #[Test]
+    public function aTierThatCannotBeReadForItsCountColumnIsNotReportedAsReverted(): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+        $this->stubBackendRecords([['description' => 'new']]);
+
+        $written    = [['uid_foreign' => 4, 'sorting' => 1, 'sorting_foreign' => 0]];
+        $calls      = [];
+        $reads      = [];
+        $connection = $this->recordingConnection($calls);
+        $readable   = $this->queryBuilderFactory([self::READ_GROUPS_MM => $written], $reads);
+        $unreadable = $this->queryBuilderFactory([self::READ_GROUPS_MM => new RuntimeException('read refused')], $reads);
+        $tierReads  = 0;
+        $pool       = self::createStub(ConnectionPool::class);
+        $pool->method('getConnectionForTable')->willReturn($connection);
+        $pool->method('getQueryBuilderForTable')->willReturnCallback(
+            static function (string $table) use ($readable, $unreadable, &$tierReads): QueryBuilder {
+                return $table === self::TABLE || ++$tierReads === 1 ? $readable($table) : $unreadable($table);
+            },
+        );
+
+        $messages = [];
+        $this->invokePrivate($this->hookWith($pool), 'auditMetadataUpdateOrCompensate', [
+            self::SECRET_IDENTIFIER,
+            5,
+            ['description', 'allowed_groups'],
+            ['description' => 'old', 'allowed_groups' => 1],
+            [self::READ_GROUPS_MM => [['uid_foreign' => 3, 'sorting' => 1, 'sorting_foreign' => 0]]],
+            ['columns' => ['description' => 'new', 'allowed_groups' => 1], 'relations' => [self::READ_GROUPS_MM => $written]],
+            $this->capturingDataHandler($messages),
+        ]);
+
+        self::assertSame(2, $tierReads);
+        self::assertContains(['update', self::TABLE, ['description' => 'old'], ['uid' => 5]], $calls);
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('NOT revertible; manual reconciliation required.', $messages[0]);
+    }
+
+    /**
+     * JSON knows no difference between 1.0 and 1, so the same metadata in
+     * another text is no later edit.
+     */
+    #[Test]
+    public function metadataThatWasEncodedAgainIsTakenBack(): void
+    {
+        $this->auditService->method('log')->willThrowException(new RuntimeException(self::AUDIT_FAILURE_MESSAGE));
+        $this->stubBackendRecords([['metadata' => '{"limit":1}']]);
+
+        $calls    = [];
+        $messages = [];
+        $this->invokePrivate($this->hookWith($this->poolWith([self::TABLE => $this->recordingConnection($calls)])), 'auditMetadataUpdateOrCompensate', [
+            self::SECRET_IDENTIFIER,
+            5,
+            ['metadata'],
+            ['metadata' => '{"limit":5}'],
+            [],
+            ['columns' => ['metadata' => '{"limit": 1.0}'], 'relations' => []],
+            $this->capturingDataHandler($messages),
+        ]);
+
+        self::assertSame([['update', self::TABLE, ['metadata' => '{"limit":5}'], ['uid' => 5]]], $calls);
+        self::assertCount(1, $messages);
+        self::assertStringContainsString('was reverted (no mutation may persist', $messages[0]);
+    }
+
+    /**
      * @return array<string, array{array<string, list<array<string, int>>>, list<array<string, int>>|Throwable}>
      */
     public static function unreadableTierProvider(): array

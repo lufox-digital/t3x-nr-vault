@@ -514,8 +514,8 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     }
 
     /**
-     * Storing the value of the same edit writes the group relations with other
-     * sorting numbers and encodes the metadata again. Neither is a later edit.
+     * Storing the value of the same edit writes the row again. That is no later
+     * edit.
      * The value has an audit entry of its own, so it stays.
      */
     #[Test]

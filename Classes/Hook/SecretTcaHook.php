@@ -1191,8 +1191,8 @@ final class SecretTcaHook
 
     /**
      * Take back what this edit did to the group tiers. Tiers are compared by
-     * group and not by `sorting`, which storing the value of the same edit
-     * writes anew.
+     * group and not by `sorting`, because a write can store the same groups
+     * with other numbers.
      *
      * A tier that still holds the groups this edit left gets its earlier rows
      * back. From any other tier the groups this edit added are removed.
@@ -1303,23 +1303,30 @@ final class SecretTcaHook
             }
         }
 
-        foreach ($this->snapshotMmRelations($uid, $tierColumns) as $mmTable => $relations) {
+        // A tier that cannot be read is missing here. Its count column may then
+        // be wrong, so the rollback is not complete.
+        $tiers = $this->snapshotMmRelations($uid, $tierColumns);
+        foreach ($tiers as $mmTable => $relations) {
             $values[(string) array_search($mmTable, self::PRIVILEGED_MM_COLUMNS, true)] = count($relations);
         }
 
         $isReverted = $values === [] ? $changedSince !== [] : $this->revertRow($uid, $values);
 
-        return [$isReverted && $current !== null, $changedSince];
+        return [$isReverted && $current !== null && count($tiers) === count($tierColumns), $changedSince];
     }
 
     /**
-     * Storing a value encodes the metadata again, so that column is compared
-     * by its content.
+     * An adapter that encodes the metadata again changes the text and turns 1.0
+     * into 1, so that column is compared by its content as JSON holds it.
      */
     private function holdsSameValue(string $column, mixed $written, mixed $current): bool
     {
         if ($column === 'metadata') {
-            return Secret::fromDatabaseRow([$column => $written])->getMetadata() === Secret::fromDatabaseRow([$column => $current])->getMetadata();
+            $written = Secret::fromDatabaseRow([$column => $written])->getMetadata();
+            $current = Secret::fromDatabaseRow([$column => $current])->getMetadata();
+            $json    = json_encode($written);
+
+            return $written === $current || (is_string($json) && $json === json_encode($current));
         }
 
         return (is_scalar($written) ? (string) $written : '') === (is_scalar($current) ? (string) $current : '');
