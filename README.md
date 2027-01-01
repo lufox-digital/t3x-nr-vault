@@ -278,7 +278,7 @@ docker run --rm -v $(pwd):/project ghcr.io/typo3-documentation/render-guides:lat
 
 Internal development documents are available in `docs/`:
 
-- [Architecture](docs/architecture.md) - System architecture overview
+- [Architecture](docs/ARCHITECTURE.md) - System architecture overview
 - [API Reference](docs/api.md) - Service API documentation
 - [Database Schema](docs/database.md) - Database structure
 - [Security Considerations](docs/security.md) - Security design decisions
