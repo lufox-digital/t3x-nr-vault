@@ -15,9 +15,11 @@ use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\FlexFormVaultHook;
+use Netresearch\NrVault\Hook\LanguageParentHook;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordDeleteCleanup;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceVersionLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -128,6 +130,11 @@ final class FlexFormVaultHookTest extends TestCase
             new WorkspaceVersionLookup($this->connectionPool),
             $this->cleanupOfReplacedSecrets($this->vaultService, self::createStub(LoggerInterface::class)),
             new PreparedVersionRows($this->connectionPool, self::createStub(LoggerInterface::class), self::createStub(SecretRepositoryInterface::class)),
+            new SharedSecretDecision(
+                $resolver,
+                new WorkspaceVersionLookup($this->connectionPool),
+                new LanguageParentHook($this->tcaSchemaFactory, $this->flexFormTools, new VaultFailureReporter(self::createStub(LoggerInterface::class))),
+            ),
         );
     }
 
@@ -590,6 +597,41 @@ final class FlexFormVaultHookTest extends TestCase
         $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 33, [], $this->dataHandler);
 
         self::assertSame(self::EXISTING_UUID, $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['k']['vDEF'], 'The record keeps the identifier it stores');
+    }
+
+    /**
+     * A clear with a new value names the secret it replaces. When the lookup of
+     * the record it follows fails, the record keeps the identifier it stores,
+     * whatever the form submitted.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function submittedIdentifiers(): iterable
+    {
+        yield 'foreign identifier' => [self::SECOND_UUID];
+        yield 'stored identifier' => [self::EXISTING_UUID];
+    }
+
+    #[Test]
+    #[DataProvider('submittedIdentifiers')]
+    public function aFailedLookupKeepsTheStoredIdentifier(string $submitted): void
+    {
+        $GLOBALS['TCA']['tt_content']['ctrl']['transOrigPointerField'] = 'l18n_parent';
+        $this->mockSingleSecretStructure();
+        $this->storeFlexIdentifier('k', self::EXISTING_UUID, 'l18n_parent');
+        $this->vaultService->expects(self::never())->method('store');
+        $this->vaultService->expects(self::never())->method('create');
+        $this->vaultService->expects(self::never())->method('rotate');
+        $this->vaultService->expects(self::never())->method('delete');
+        $this->dataHandler->expects(self::once())->method('log')->with('tt_content', 33, 2, null, 1, self::stringContains('was not saved and its secret was left unchanged'));
+        $this->dataHandler->substNEWwithIDs = [];
+
+        $fieldArray = ['pi_flexform' => ['data' => ['sDEF' => ['lDEF' => ['k' => ['vDEF' => ['value' => 'new-secret', '_vault_identifier' => $submitted, '_vault_checksum' => '']]]]]]];
+        $this->subject->processDatamap_preProcessFieldArray($fieldArray, 'tt_content', 33, $this->dataHandler);
+        $this->subject->processDatamap_afterDatabaseOperations('update', 'tt_content', 33, [], $this->dataHandler);
+
+        self::assertSame(self::EXISTING_UUID, $fieldArray['pi_flexform']['data']['sDEF']['lDEF']['k']['vDEF']);
+        unset($GLOBALS['TCA']['tt_content']);
     }
 
     /**
@@ -2409,15 +2451,16 @@ final class FlexFormVaultHookTest extends TestCase
      * The FlexForm XML the record itself stores, holding $identifier at the
      * vault position $field of sheet sDEF, as the hook reads it from the row.
      */
-    private function storeFlexIdentifier(string $field, string $identifier): void
+    private function storeFlexIdentifier(string $field, string $identifier, string $failingColumn = ''): void
     {
-        $this->storeFlexXml('<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="' . $field . '"><value index="vDEF">' . $identifier . '</value></field></language></sheet></data></T3FlexForms>');
+        $this->storeFlexXml('<T3FlexForms><data><sheet index="sDEF"><language index="lDEF"><field index="' . $field . '"><value index="vDEF">' . $identifier . '</value></field></language></sheet></data></T3FlexForms>', $failingColumn);
     }
 
     /**
-     * The raw XML the record stores in its FlexForm column.
+     * The raw XML the record stores in its FlexForm column. A read of
+     * $failingColumn throws.
      */
-    private function storeFlexXml(string $xml): void
+    private function storeFlexXml(string $xml, string $failingColumn = ''): void
     {
         $result = $this->createMock(Result::class);
         $result->method('fetchOne')->willReturn($xml);
@@ -2425,7 +2468,9 @@ final class FlexFormVaultHookTest extends TestCase
         $queryBuilder = $this->createMock(QueryBuilder::class);
         $queryBuilder->method('getRestrictions')->willReturn($this->createMock(QueryRestrictionContainerInterface::class));
         $queryBuilder->method('expr')->willReturn($expression);
-        $queryBuilder->method('select')->willReturnSelf();
+        $queryBuilder->method('select')->willReturnCallback(static fn (string $column): QueryBuilder => $column === $failingColumn
+            ? throw new RuntimeException('synthetic failed read', 1793260001)
+            : $queryBuilder);
         $queryBuilder->method('from')->willReturnSelf();
         $queryBuilder->method('where')->willReturnSelf();
         $queryBuilder->method('createNamedParameter')->willReturn(':uid');

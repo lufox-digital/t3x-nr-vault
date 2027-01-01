@@ -13,7 +13,9 @@ use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 
+use function is_array;
 use function is_string;
+use function str_replace;
 
 /**
  * Which records share a vault secret with which.
@@ -111,6 +113,15 @@ final readonly class TranslationSharedSecretResolver
     }
 
     /**
+     * The XML of a FlexForm column with another identifier in each element that
+     * holds this one as its whole value, also as CDATA.
+     */
+    public static function replaceEmbeddedIdentifier(string $xml, string $identifier, string $replacement): string
+    {
+        return str_replace(['>' . $identifier . '<', '<![CDATA[' . $identifier . ']]>'], ['>' . $replacement . '<', $replacement], $xml);
+    }
+
+    /**
      * Read a single column of a record, bypassing every restriction.
      */
     public function readColumn(string $table, int $uid, string $column): ?string
@@ -153,6 +164,65 @@ final readonly class TranslationSharedSecretResolver
         );
 
         return $this->hasRow($queryBuilder);
+    }
+
+    /**
+     * Whether a record that is not soft-deleted holds this identifier and does
+     * not share it by its relation to $uid: neither the record and its parent,
+     * nor the translations and the versions of these. A former translation
+     * keeps the identifier of the parent it had, for example.
+     *
+     * The parent counts only when the submitted pointer names it too: a save
+     * that ends the relation, or starts another one, shares nothing.
+     *
+     * @param array<string, mixed> $fieldArray
+     * @param bool                 $embedded   the column is a FlexForm, whose XML holds the identifier
+     */
+    public function isHeldByUnrelatedRecord(string $table, string $column, string $identifier, int $uid, array $fieldArray, bool $embedded = false): bool
+    {
+        $parentField = $this->vaultFieldResolver->getTranslationParentField($table);
+        if ($parentField === null || $uid <= 0) {
+            return false;
+        }
+
+        /** @var array<string, array{ctrl?: array{versioningWS?: mixed}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $aware   = (bool) ($tca[$table]['ctrl']['versioningWS'] ?? false);
+        $default = $this->resolveParentUid($table, $uid, []);
+        if ($default <= 0 || $default !== $this->resolveParentUid($table, $uid, $fieldArray)) {
+            $live    = $aware ? $this->readColumn($table, $uid, 't3ver_oid') : null;
+            $default = is_numeric($live) && (int) $live > 0 ? (int) $live : $uid;
+        }
+
+        $queryBuilder = $this->liveRecordsOtherThan($table, $uid);
+        $queryBuilder->andWhere($embedded
+            ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+            : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)));
+        foreach (['uid', $parentField, ...($aware ? ['t3ver_oid'] : [])] as $relation) {
+            $queryBuilder->andWhere($queryBuilder->expr()->neq($relation, $queryBuilder->createNamedParameter($default, Connection::PARAM_INT)));
+        }
+
+        return $this->hasRow($queryBuilder);
+    }
+
+    /**
+     * What a synchronised column of the record follows, as core stores it: its
+     * "parent", its "source", or nothing with a "custom" value of its own. Core
+     * takes a missing state for "parent". Null for any other column.
+     *
+     * @param mixed $states the value of l10n_state, as JSON or as an array; the stored one when it is null
+     */
+    public function stateOf(string $table, string $column, int $uid, mixed $states = null): ?string
+    {
+        if (!$this->vaultFieldResolver->isSynchronisedColumn($table, $column)) {
+            return null;
+        }
+
+        $states ??= $this->readColumn($table, $uid, 'l10n_state');
+        $states = is_string($states) ? json_decode($states, true) : $states;
+        $state  = is_array($states) ? $states[$column] ?? null : null;
+
+        return $state === 'custom' || $state === 'source' ? $state : 'parent';
     }
 
     /**

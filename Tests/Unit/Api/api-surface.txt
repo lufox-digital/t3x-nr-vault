@@ -872,6 +872,7 @@ Netresearch\NrVault\Exception\OAuthException (class)
   method static missingAccessToken(): self
   method static requestFailed(string $message, ?Throwable $previous = …): self
   method static tokenRequestFailed(int $statusCode, ?string $oauthError = …): self
+  method static transactionOpen(): self
   property httpStatus: ?int
   property oauthError: ?string
 

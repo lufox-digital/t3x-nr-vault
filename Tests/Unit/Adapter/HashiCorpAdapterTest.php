@@ -483,6 +483,52 @@ final class HashiCorpAdapterTest extends TestCase
     }
 
     #[Test]
+    public function aDeleteOfAnotherRowUnderTheIdentifierIsRefusedAndTouchesNothing(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $before                = $this->vault['api_key'];
+        $this->vaultCalls      = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision(), 2);
+            self::fail('A delete of a row that is gone must be refused.');
+        } catch (SecretNotFoundException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->vault['api_key']);
+        self::assertNotContains('destroy:api_key', $this->vaultCalls);
+        self::assertArrayHasKey('api_key', $this->rows);
+    }
+
+    /**
+     * The identifier is created again while the external value is destroyed.
+     */
+    #[Test]
+    public function aRowThatReplacedTheOneReadDuringTheDeleteStays(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $revision              = $this->rows['api_key']->getRevision();
+        $this->afterVaultRead  = function (): void {
+            $this->rows['api_key'] = $this->rows['api_key']->withUid(9);
+        };
+
+        try {
+            $adapter->delete('api_key');
+            self::fail('The row that was read is gone.');
+        } catch (SecretNotFoundException) {
+            // Expected.
+        }
+
+        self::assertSame(9, $this->rows['api_key']->getUid());
+        self::assertSame($revision, $this->rows['api_key']->getRevision());
+    }
+
+    #[Test]
     public function aDeleteAtARevisionOfARowThatIsGoneIsRefusedAndTouchesNothing(): void
     {
         $adapter = $this->adapter();

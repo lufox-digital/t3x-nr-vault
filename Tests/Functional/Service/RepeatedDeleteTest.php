@@ -9,10 +9,16 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional\Service;
 
+use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
+use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
+use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
+use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
@@ -107,6 +113,43 @@ final class RepeatedDeleteTest extends AbstractVaultFunctionalTestCase
 
         self::assertSame([$first => 1, $second => 0], $this->deletedFlagsByUid(self::IDENTIFIER));
         self::assertSame(2, $this->countGroupRows($first));
+    }
+
+    /**
+     * The secret is deleted and created again after the delete has read it.
+     * Both rows are at revision 0.
+     */
+    #[Test]
+    public function aDeleteLeavesASecretThatWasCreatedAgainUnderTheIdentifier(): void
+    {
+        $vault = $this->get(VaultServiceInterface::class);
+        $first = $this->storeWithGroups('first-value');
+
+        $accessControl = self::createStub(AccessControlServiceInterface::class);
+        $accessControl->method('isGranted')->willReturn(true);
+        $accessControl->method('canDelete')->willReturnCallback(function () use ($vault): bool {
+            $vault->delete(self::IDENTIFIER);
+            $vault->store(self::IDENTIFIER, 'second-value');
+
+            return true;
+        });
+        $slower = new VaultService(
+            new LocalEncryptionAdapter($this->get(SecretRepositoryInterface::class)),
+            $this->get(EncryptionServiceInterface::class),
+            $accessControl,
+            $this->get(AuditLogServiceInterface::class),
+            $this->get(ExtensionConfigurationInterface::class),
+            $this->get(VaultHttpClientFactoryInterface::class),
+        );
+
+        try {
+            $slower->delete(self::IDENTIFIER);
+            self::fail('A delete must not hit a secret it did not read');
+        } catch (SecretNotFoundException) {
+        }
+
+        self::assertSame('second-value', $vault->retrieve(self::IDENTIFIER));
+        self::assertSame(1, $this->deletedFlagsByUid(self::IDENTIFIER)[$first] ?? null);
     }
 
     #[Test]

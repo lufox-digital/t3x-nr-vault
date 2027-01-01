@@ -10,8 +10,10 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Service;
 
 use DateTimeInterface;
+use Netresearch\NrVault\Adapter\AwsSecretsManagerAdapter;
 use Netresearch\NrVault\Adapter\CreateCompensatingAdapterInterface;
 use Netresearch\NrVault\Adapter\CreateOnlyAdapterInterface;
+use Netresearch\NrVault\Adapter\HashiCorpAdapter;
 use Netresearch\NrVault\Adapter\LocalEncryptionAdapter;
 use Netresearch\NrVault\Adapter\RevisionAwareDeleteInterface;
 use Netresearch\NrVault\Adapter\VaultAdapterInterface;
@@ -162,13 +164,14 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
-     * @param int|null $expectedUid delete only the secret with this uid, not another one that has the identifier by now
+     * @param int|null $expectedUid      delete only the secret with this uid, not another one that has the identifier by now
+     * @param int|null $expectedRevision delete only a secret that has this revision
      */
-    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null): void
+    public function delete(string $identifier, string $reason = '', ?int $expectedUid = null, ?int $expectedRevision = null): void
     {
         $this->mutate(
-            function () use ($identifier, $reason, $expectedUid): void {
-                $this->doDelete($identifier, $reason, $expectedUid);
+            function () use ($identifier, $reason, $expectedUid, $expectedRevision): void {
+                $this->doDelete($identifier, $reason, $expectedUid, $expectedRevision);
             },
         );
     }
@@ -293,6 +296,17 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     public function http(): VaultHttpClientInterface
     {
         return $this->httpClientFactory->create($this);
+    }
+
+    /**
+     * Can a secret that is stored now get lost, because a transaction is open
+     * and can be rolled back? The local adapter refuses such a store.
+     *
+     * @internal
+     */
+    public function isInTransaction(): bool
+    {
+        return $this->mutationTransaction?->isConnectionInTransaction() === true;
     }
 
     /**
@@ -1195,7 +1209,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         }
     }
 
-    private function doDelete(string $identifier, string $reason, ?int $expectedUid): void
+    private function doDelete(string $identifier, string $reason, ?int $expectedUid, ?int $expectedRevision): void
     {
         // Administrative lookup — a disabled secret must still be removable.
         $secret = $this->retrieveForWrite($identifier);
@@ -1208,9 +1222,16 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         $hashBefore = $secret->getValueChecksum();
 
         // An adapter that can refuse a delete of a changed secret gets the
-        // revision that was read; any other deletes whatever the row holds.
+        // revision that was read, and one of our own the row as well; any other
+        // deletes whatever the row holds.
         $revisionRead = $this->revisionOf($secret);
-        if ($this->adapter instanceof RevisionAwareDeleteInterface) {
+        if ($expectedRevision !== null && $revisionRead !== $expectedRevision) {
+            throw ConcurrentModificationException::forIdentifier($identifier);
+        }
+
+        if ($this->adapter instanceof LocalEncryptionAdapter || $this->adapter instanceof HashiCorpAdapter || $this->adapter instanceof AwsSecretsManagerAdapter) {
+            $this->adapter->deleteAtRevision($identifier, $revisionRead, $secret->getUid());
+        } elseif ($this->adapter instanceof RevisionAwareDeleteInterface) {
             $this->adapter->deleteAtRevision($identifier, $revisionRead);
         } else {
             $this->adapter->delete($identifier);

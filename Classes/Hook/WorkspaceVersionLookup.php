@@ -129,7 +129,7 @@ final readonly class WorkspaceVersionLookup
 
     /**
      * The workspace versions of $table that hold this identifier as the whole
-     * value of $column: every version core creates copies its live row, so it
+     * value of $column, or with $embedded inside the XML of a FlexForm: every version core creates copies its live row, so it
      * shares the live identifier until its own field is written. Soft-deleted
      * versions are included. A table without workspace support has none. A
      * failing lookup throws.
@@ -141,9 +141,9 @@ final readonly class WorkspaceVersionLookup
      *
      * @param list<int> $liveUids the live records whose versions are meant
      *
-     * @return list<array{uid: int, workspace: int, live: int}> the version, its workspace and its live uid
+     * @return list<array{uid: int, workspace: int, live: int, value: string}> the version, its workspace, its live uid and what the column holds
      */
-    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids): array
+    public function versionsHolding(string $table, string $column, string $identifier, array $liveUids, bool $embedded = false): array
     {
         if (!$this->isWorkspaceAware($table) || $liveUids === []) {
             return [];
@@ -161,11 +161,13 @@ final readonly class WorkspaceVersionLookup
         }
 
         $rows = $queryBuilder
-            ->select('uid', 't3ver_wsid', 't3ver_oid')
+            ->select('uid', 't3ver_wsid', 't3ver_oid', $column)
             ->from($table)
             ->where(
                 $queryBuilder->expr()->gt('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
-                $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+                $embedded
+                    ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+                    : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
                 $queryBuilder->expr()->or(...$ofRecord),
             )
             ->orderBy('uid')
@@ -178,10 +180,61 @@ final readonly class WorkspaceVersionLookup
                 'uid'       => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
                 'workspace' => is_numeric($row['t3ver_wsid'] ?? null) ? (int) $row['t3ver_wsid'] : 0,
                 'live'      => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+                'value'     => is_string($row[$column] ?? null) ? $row[$column] : '',
             ];
         }
 
         return $versions;
+    }
+
+    /**
+     * The translations of a record, and those that name it as their source, that
+     * hold this identifier in one workspace, 0 for the live rows: as the whole value of $column, or with $embedded
+     * inside the XML of a FlexForm. Soft-deleted rows are included, as one can
+     * come back from the recycler. A failing lookup throws.
+     *
+     * @return list<array{uid: int, live: int, value: string}> the row, the live record of a version (else 0), and what the column holds
+     */
+    public function translationsHolding(string $table, string $column, string $identifier, int $parentUid, int $workspace, bool $embedded): array
+    {
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
+        $tca     = $GLOBALS['TCA'] ?? [];
+        $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $source  = $tca[$table]['ctrl']['translationSource'] ?? '';
+        if ($pointer === '' || $parentUid <= 0) {
+            return [];
+        }
+
+        $aware        = $this->isWorkspaceAware($table);
+        $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
+        $queryBuilder->getRestrictions()->removeAll();
+        $queryBuilder
+            ->select('uid', $column, ...($aware ? ['t3ver_oid'] : []))
+            ->from($table)
+            ->where(
+                $queryBuilder->expr()->or(
+                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                    $source === '' ? null : $queryBuilder->expr()->eq($source, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                ),
+                $embedded
+                    ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
+                    : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),
+            )
+            ->orderBy('uid');
+        if ($aware) {
+            $queryBuilder->andWhere($queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter($workspace, Connection::PARAM_INT)));
+        }
+
+        $translations = [];
+        foreach ($queryBuilder->executeQuery()->fetchAllAssociative() as $row) {
+            $translations[] = [
+                'uid'   => is_numeric($row['uid'] ?? null) ? (int) $row['uid'] : 0,
+                'live'  => is_numeric($row['t3ver_oid'] ?? null) ? (int) $row['t3ver_oid'] : 0,
+                'value' => is_string($row[$column] ?? null) ? $row[$column] : '',
+            ];
+        }
+
+        return $translations;
     }
 
     /**

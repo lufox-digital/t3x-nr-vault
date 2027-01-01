@@ -80,6 +80,9 @@ final class FlexFormVaultHook
      */
     private WeakMap $pendingFlexSecrets;
 
+    /** @var WeakMap<DataHandler, list<array{table: string, uid: int, column: string, identifier: string, isShared: bool}>> */
+    private WeakMap $liveClears;
+
     /**
      * The XML a default-language record stored before its own write in a run,
      * per shared column. Core writes the default record first and then pushes
@@ -149,8 +152,11 @@ final class FlexFormVaultHook
         private readonly WorkspaceVersionLookup $workspaceVersionLookup,
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
         private readonly PreparedVersionRows $preparedVersionRows,
+        private readonly SharedSecretDecision $sharedSecretDecision,
+        private readonly ?ClearedTranslationCleanup $clearedTranslationCleanup = null,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
+        $this->liveClears           = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
         $this->discardedFlexSecrets = new WeakMap();
         $this->keptLiveFlexSecrets  = new WeakMap();
@@ -234,18 +240,36 @@ final class FlexFormVaultHook
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $this->replacedSecretCleanup->reset($dataHandler);
-        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
+        $this->clearedTranslationCleanup?->reset($dataHandler);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler], $this->liveClears[$dataHandler]);
     }
 
     /**
-     * Called after a data map run: the secrets its records replaced are deleted
-     * now that every record is written. What the default records stored before
+     * The elements this data map run cleared, and whether another record keeps
+     * their secret. {@see DataHandlerHook} empties the versions of these
+     * records, as for the vault fields of a plain column.
+     *
+     * @return list<array{table: string, uid: int, column: string, identifier: string, isShared: bool}>
+     */
+    public function takeClears(DataHandler $dataHandler): array
+    {
+        $clears = $this->liveClears[$dataHandler] ?? [];
+        unset($this->liveClears[$dataHandler]);
+
+        return $clears;
+    }
+
+    /**
+     * Called after a data map run: the secrets its records replaced are deleted,
+     * and the translations that hold a cleared one are emptied, now that every
+     * record is written. What the default records stored before
      * their writes is only valid for that run, and a DataHandler object can run
      * another data map.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $this->replacedSecretCleanup->settle($dataHandler);
+        $this->clearedTranslationCleanup?->settle($dataHandler);
         unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler]);
     }
 
@@ -1400,7 +1424,7 @@ final class FlexFormVaultHook
         $this->walkVaultSecretElements(
             $data,
             $dataStructure,
-            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $dataHandler, $storedAt, $liveAt): void {
+            function (array &$fieldData, string $sheetName, string $fieldPath, array $keyPath) use ($table, $id, $flexFieldName, $recordRow, $dataHandler, $storedAt, $liveAt): void {
                 $this->processVaultSecretValue(
                     $fieldData,
                     $table,
@@ -1411,6 +1435,8 @@ final class FlexFormVaultHook
                     static fn (): ?string => $storedAt([...$keyPath, 'vDEF']),
                     $dataHandler,
                     static fn (): ?string => $liveAt([...$keyPath, 'vDEF']),
+                    $recordRow,
+                    fn (int $uid): string => $this->valueAtPath($this->storedFlexArray($table, $uid, $flexFieldName, $dataHandler) ?? [], array_map(strval(...), [...$keyPath, 'vDEF'])),
                 );
             },
         );
@@ -1514,9 +1540,11 @@ final class FlexFormVaultHook
     /**
      * Process a single vault secret value from FlexForm data.
      *
-     * @param array<mixed, mixed> $fieldData
-     * @param Closure(): ?string  $storedIdentifier the identifier the record stores at this position, null when unreadable
-     * @param Closure(): ?string  $liveIdentifier   the identifier the live record stores at this position, empty when it has none, null when unreadable
+     * @param array<mixed, mixed>  $fieldData
+     * @param Closure(): ?string   $storedIdentifier the identifier the record stores at this position, null when unreadable
+     * @param Closure(): ?string   $liveIdentifier   the identifier the live record stores at this position, empty when it has none, null when unreadable
+     * @param array<string, mixed> $recordRow        the record with the submitted values
+     * @param Closure(int): string $identifierOf     the identifier another record stores at this position
      */
     private function processVaultSecretValue(
         array &$fieldData,
@@ -1528,6 +1556,8 @@ final class FlexFormVaultHook
         Closure $storedIdentifier,
         ?DataHandler $dataHandler = null,
         ?Closure $liveIdentifier = null,
+        array $recordRow = [],
+        ?Closure $identifierOf = null,
     ): void {
         $value = $fieldData['vDEF'] ?? '';
 
@@ -1579,11 +1609,46 @@ final class FlexFormVaultHook
             }
         }
 
+        // A secret that the record shares with one that does not take the
+        // change over, such as a former translation or the parent of a
+        // translation with a state of its own, is neither rotated nor deleted
+        // from here.
+        $changesExisting = $updatesExisting && ($secretValue !== '' || $originalChecksum === '');
+
+        try {
+            // Also a clear with a new value, which names the secret it replaces.
+            if ($dataHandler instanceof DataHandler && $existingIdentifier !== '' && ($secretValue !== '' || $originalChecksum === '')
+                && $this->sharedSecretDecision->isHandedOnWithoutRight($table, $flexFieldName, RecordId::uidOf($id), $recordRow, $dataHandler)
+            ) {
+                $fieldData['vDEF'] = $storedIdentifier() ?? '';
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, sprintf(SharedSecretDecision::LEFT_OUT, $fieldPath));
+
+                return;
+            }
+
+            $sharesSecret = $changesExisting && $dataHandler instanceof DataHandler
+                && $this->sharedSecretDecision->reachesAnotherRecord($table, $flexFieldName, $existingIdentifier, RecordId::uidOf($id), $recordRow, $dataHandler, $secretValue === '', true);
+            $followed = $sharesSecret && $secretValue !== '' ? $this->sharedSecretDecision->followedChange($table, $flexFieldName, RecordId::uidOf($id), $recordRow, $dataHandler) : 0;
+            $taken    = $followed > 0 && $identifierOf instanceof Closure ? $identifierOf($followed) : '';
+        } catch (Throwable $e) {
+            // The submitted identifier is not compared with the stored one for a
+            // clear with a new value.
+            $fieldData['vDEF'] = $storedIdentifier() ?? '';
+            if ($dataHandler instanceof DataHandler) {
+                $userMessage = $this->failureReporter->report($e, ['table' => $table, 'flexField' => $flexFieldName, 'fieldPath' => $fieldPath, 'uid' => RecordId::uidOf($id), 'identifier' => $existingIdentifier, 'operation' => 'flexform_shared_lookup']);
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, 'Vault field "' . $fieldPath . '" of "' . $flexFieldName . '" was not saved and its secret was left unchanged. ' . $userMessage);
+            }
+
+            return;
+        }
+
         // A new plaintext value was entered: store it as a new secret or rotate
         // the existing one. See PendingSecretExtractor::extract() for the full
         // empty-value rationale — this mirrors it for FlexForm-embedded fields.
         if ($secretValue !== '') {
-            $isNewSecret        = $existingIdentifier === '' || $originalChecksum === '';
+            $isNewSecret        = $existingIdentifier === '' || $originalChecksum === '' || $sharesSecret;
             $replacedIdentifier = '';
             if ($isNewSecret) {
                 // A first secret names no identifier to compare, but the column
@@ -1599,6 +1664,14 @@ final class FlexFormVaultHook
             // be changed in the live workspace (#604). A new secret, where the
             // live record has none, is stored for the version.
             if ($this->refusesWorkspaceChange($fieldData, $table, $id, $flexFieldName, $fieldPath, $existingIdentifier, $storedIdentifier, $liveIdentifier, $dataHandler)) {
+                return;
+            }
+
+            // The record it follows got a secret of its own: the two share it.
+            if ($dataHandler instanceof DataHandler && $taken !== '' && $taken !== $existingIdentifier) {
+                $this->replacedSecretCleanup->collect($dataHandler, $table, RecordId::uidOf($id), $flexFieldName, $existingIdentifier, true);
+                $fieldData['vDEF'] = $taken;
+
                 return;
             }
 
@@ -1645,13 +1718,15 @@ final class FlexFormVaultHook
                 return;
             }
 
-            $this->queueSecret($dataHandler, $table, $id, FlexFormPendingSecret::createUpdate(
+            $this->queueSecret($dataHandler, $table, $id, new FlexFormPendingSecret(
                 $flexFieldName,
                 $sheetName,
                 $fieldPath,
                 '',
-                $existingIdentifier,
+                $sharesSecret ? '' : $existingIdentifier,
                 '',
+                false,
+                $sharesSecret ? $existingIdentifier : '',
             ));
 
             $fieldData['vDEF'] = '';
@@ -2117,6 +2192,14 @@ final class FlexFormVaultHook
                         // A translation shares the default record's secret and core
                         // pushes the same clear to it after the default record deleted it.
                     }
+
+                    $this->collectClear($dataHandler, $table, $pending->flexField, $pending->identifier, $uid);
+                    $this->liveClears[$dataHandler] ??= [];
+                    $this->liveClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->identifier, 'isShared' => false];
+                } elseif ($pending->replacedIdentifier !== '') {
+                    $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
+                    $this->liveClears[$dataHandler] ??= [];
+                    $this->liveClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->replacedIdentifier, 'isShared' => true];
                 }
             } elseif ($pending->isNew) {
                 $options = [
@@ -2136,6 +2219,10 @@ final class FlexFormVaultHook
                 $this->failureReporter->runChange(fn () => $this->vaultService->rotate($pending->identifier, $pending->value, 'FlexForm field updated'), $dataHandler, $table, $uid, $pending->flexField);
             }
         } catch (Throwable $e) {
+            if ($pending->isNew) {
+                $this->takeBackNewIdentifier($table, $uid, $pending);
+            }
+
             // One report for both channels: the flash message AND the
             // DataHandler log detail are replayed to the editor, so both must
             // carry the same correlation reference and neither the cause.
@@ -2170,6 +2257,34 @@ final class FlexFormVaultHook
                 ContextualFeedbackSeverity::ERROR,
             );
         }
+    }
+
+    /**
+     * A new secret was not stored: its element names again what it held before.
+     * Only the XML that was read is replaced, so a later write stays.
+     */
+    private function takeBackNewIdentifier(string $table, int $uid, FlexFormPendingSecret $pending): void
+    {
+        try {
+            $xml = $this->translationSharedSecretResolver->readColumn($table, $uid, $pending->flexField) ?? '';
+            $this->connectionPool->getConnectionForTable($table)->update(
+                $table,
+                [$pending->flexField => TranslationSharedSecretResolver::replaceEmbeddedIdentifier($xml, $pending->identifier, $pending->replacedIdentifier)],
+                ['uid' => $uid, $pending->flexField => $xml],
+            );
+        } catch (Throwable) {
+            // The caller reports that the value was not stored.
+        }
+    }
+
+    /**
+     * Hand a clear on to the translations that still hold the deleted secret.
+     */
+    private function collectClear(DataHandler $dataHandler, string $table, string $column, string $identifier, int $uid): void
+    {
+        $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+        $live      = $workspace > 0 ? $this->translationSharedSecretResolver->readColumn($table, $uid, 't3ver_oid') : null;
+        $this->clearedTranslationCleanup?->collect($dataHandler, $table, $column, $identifier, is_numeric($live) && (int) $live > 0 ? (int) $live : $uid, $workspace, true);
     }
 
     /**

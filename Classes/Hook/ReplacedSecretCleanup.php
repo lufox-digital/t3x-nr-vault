@@ -90,7 +90,7 @@ final class ReplacedSecretCleanup
                     ? $this->translationSharedSecretResolver->isIdentifierEmbeddedInAnyRow($table, $fieldName, $identifier)
                     : $this->translationSharedSecretResolver->isValueHeldByAnyRow($table, $fieldName, $identifier);
                 if (!$held) {
-                    $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Replaced by a newly entered value'), $dataHandler, $table, $candidate['uid'], $fieldName);
+                    $this->failureReporter->runChange(fn () => $this->vaultService->delete($identifier, 'Replaced or cleared, and held by no record any more'), $dataHandler, $table, $candidate['uid'], $fieldName);
                 }
             } catch (SecretNotFoundException) {
                 // Already gone, for example with a translation that shared it.
@@ -118,7 +118,7 @@ final class ReplacedSecretCleanup
                 2,
                 null,
                 1,
-                'The new value of vault field "' . $fieldName . '" was saved, but deleting the secret it replaced failed. Check whether it is still in the vault: ' . $userMessage,
+                'The change of vault field "' . $fieldName . '" was saved, but deleting the secret it held before failed. Check whether it is still in the vault: ' . $userMessage,
             );
         } catch (Throwable) {
             // Reporting must not stop the remaining secrets.

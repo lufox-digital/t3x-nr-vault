@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Hook;
 use Closure;
 use Exception;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
@@ -166,7 +167,7 @@ final class DataHandlerHook
      * Recorded drafts a publish applies once core published the version, by
      * field: the live identifier to rotate and the live record.
      *
-     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> table => version uid => field
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int, liveRevision: int}>>>> table => version uid => field
      */
     private WeakMap $publishedDrafts;
 
@@ -174,7 +175,7 @@ final class DataHandlerHook
      * Fields the workspace cleared that a publish applies once core published
      * the version: the live identifier to delete.
      *
-     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int}>>>> table => version uid => field
+     * @var WeakMap<DataHandler, array<string, array<int, array<string, array{live: string, liveUid: int, workspace: int, liveRevision: int}>>>> table => version uid => field
      */
     private WeakMap $publishedClears;
 
@@ -197,6 +198,15 @@ final class DataHandlerHook
      */
     private WeakMap $discardedVersions;
 
+    /**
+     * The live secrets this command map has rotated to a staged value, with the
+     * version number the rotation gave them. A translation that shares the
+     * secret is published after its parent and finds it rotated.
+     *
+     * @var WeakMap<DataHandler, array<string, int>> live identifier => version number
+     */
+    private WeakMap $appliedSecrets;
+
     public function __construct(
         private readonly ConnectionPool $connectionPool,
         private readonly VaultServiceInterface $vaultService,
@@ -215,7 +225,10 @@ final class DataHandlerHook
         private readonly ReplacedSecretCleanup $replacedSecretCleanup,
         private readonly PreparedVersionRows $preparedVersionRows,
         private readonly LanguageParentHook $languageParentHook,
+        private readonly SharedSecretDecision $sharedSecretDecision,
+        private readonly ?ClearedTranslationCleanup $clearedTranslationCleanup = null,
     ) {
+        $this->appliedSecrets       = new WeakMap();
         $this->pendingSecrets       = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
         $this->deniedDeletions      = new WeakMap();
@@ -263,17 +276,24 @@ final class DataHandlerHook
     public function processDatamap_beforeStart(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
         $this->replacedSecretCleanup->reset($dataHandler);
+        $this->clearedTranslationCleanup?->reset($dataHandler);
         unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
     }
 
     /**
-     * Delete the secrets the records of this data map run replaced. Forget what
+     * Delete the secrets the records of this data map run replaced, and empty
+     * the translations that hold a secret it cleared. Forget what
      * they submitted, and the secrets of records core did not write: a
      * DataHandler object can run another data map.
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
+        foreach ($this->flexFormVaultHook->takeClears($dataHandler) as $clear) {
+            $this->emptyVersionsHolding($clear['table'], $clear['column'], $clear['identifier'], $clear['uid'], $dataHandler, isShared: $clear['isShared'], embedded: true);
+        }
+
         $this->replacedSecretCleanup->settle($dataHandler);
+        $this->clearedTranslationCleanup?->settle($dataHandler);
         unset($this->submittedIdentifiers[$dataHandler], $this->pendingSecrets[$dataHandler], $this->draftWrites[$dataHandler]);
     }
 
@@ -359,10 +379,10 @@ final class DataHandlerHook
                 continue;
             }
 
-            $pending = $this->ownValueInsteadOfShared($table, $fieldName, $id, $fieldArray[$fieldName], $pending, $dataHandler);
+            $pending = $this->ownValueInsteadOfShared($table, $fieldName, $id, $fieldArray, $pending, $dataHandler);
             if (!$pending instanceof PendingSecret) {
-                if ($pending === '') {
-                    $fieldArray[$fieldName] = '';
+                if (is_string($pending)) {
+                    $fieldArray[$fieldName] = $pending;
                 } else {
                     unset($fieldArray[$fieldName]);
                 }
@@ -567,6 +587,12 @@ final class DataHandlerHook
 
             if ($pending->value === '' && $pending->identifier !== '' && $draftWrite === null) {
                 $this->emptyVersionsHolding($table, $fieldName, $pending->identifier, $uid, $dataHandler);
+            } elseif ($pending->value === '' && $pending->replacedIdentifier !== '') {
+                $this->emptyVersionsHolding($table, $fieldName, $pending->replacedIdentifier, $uid, $dataHandler, isShared: true);
+            }
+
+            if ($pending->value === '') {
+                $this->collectClear($table, $fieldName, $uid, $pending->identifier, $draftWrite, $dataHandler);
             }
         }
 
@@ -917,6 +943,7 @@ final class DataHandlerHook
             $this->publishedDrafts[$dataHandler],
             $this->publishedClears[$dataHandler],
             $this->publishedVersions[$dataHandler],
+            $this->appliedSecrets[$dataHandler],
             $this->duplicationCommands[$dataHandler],
         );
     }
@@ -1146,17 +1173,18 @@ final class DataHandlerHook
     }
 
     /**
-     * The live records whose versions a clear of $uid reaches: the record and
-     * its translations.
+     * The live records whose versions a clear of $uid reaches: the record, its
+     * translations, and those that name it as their source.
      *
      * @return list<int>
      */
     private function liveRecordsOf(string $table, int $uid): array
     {
         $uids = [$uid];
-        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
         $tca     = $GLOBALS['TCA'] ?? [];
         $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $source  = $tca[$table]['ctrl']['translationSource'] ?? '';
         if (is_string($pointer) && $pointer !== '') {
             $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
             $queryBuilder->getRestrictions()->removeAll();
@@ -1164,7 +1192,10 @@ final class DataHandlerHook
                 ->select('uid')
                 ->from($table)
                 ->where(
-                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    $queryBuilder->expr()->or(
+                        $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                        $source === '' ? null : $queryBuilder->expr()->eq($source, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    ),
                     $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
                 )
                 ->executeQuery()
@@ -1180,6 +1211,37 @@ final class DataHandlerHook
     }
 
     /**
+     * Hand a clear on to the translations that still hold what the record held.
+     *
+     * @param array{live: int, workspace: int, restore: string, liveIdentifier: string, liveVersion: int, created: bool, copyAccess: bool}|null $draftWrite for a clear staged over a live secret
+     */
+    private function collectClear(string $table, string $fieldName, int $uid, string $identifier, ?array $draftWrite, DataHandler $dataHandler): void
+    {
+        $staged = null;
+        if ($draftWrite !== null) {
+            $identifier = $draftWrite['restore'];
+            $staged     = [
+                'live'   => $draftWrite['liveIdentifier'],
+                'record' => function (int $liveUid, int $versionUid) use ($table, $fieldName, $draftWrite): void {
+                    $this->workspaceDrafts->record($table, $liveUid, $fieldName, $draftWrite['workspace'], '', $versionUid, $draftWrite['liveIdentifier'], $draftWrite['liveVersion']);
+                },
+            ];
+        }
+
+        if ($identifier === '') {
+            return;
+        }
+
+        try {
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            $parent    = $workspace > 0 ? $this->liveRecordOf($table, $fieldName, $uid)['uid'] : $uid;
+            $this->clearedTranslationCleanup?->collect($dataHandler, $table, $fieldName, $identifier, $parent > 0 ? $parent : $uid, $workspace, false, $staged);
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'clear_translations', 'Field "' . $fieldName . '" was cleared, but the translations that hold the same secret could not be looked up.');
+        }
+    }
+
+    /**
      * A clear on the live record revokes the secret everywhere (#609): once
      * its secret is deleted, the field is emptied in every workspace version
      * that still holds the identifier, so publishing such a version publishes
@@ -1188,20 +1250,25 @@ final class DataHandlerHook
      * editor is told which versions were emptied.
      *
      * A write in a workspace changes a version only; it never reaches here. A
-     * publish that clears the field does ($publishing).
+     * publish that clears the field does ($publishing). Where another record
+     * keeps the secret ($isShared), only the versions of this one are emptied.
+     * In the XML of a FlexForm ($embedded) only the element is.
      * A failing lookup or update is logged as an error: the secret is gone
      * then, and the versions that still name it have to be emptied by hand.
      */
-    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler, bool $publishing = false): void
+    private function emptyVersionsHolding(string $table, string $fieldName, string $identifier, int $uid, DataHandler $dataHandler, bool $publishing = false, bool $isShared = false, bool $embedded = false): void
     {
+        [$done, $held] = $isShared ? ['The field was cleared', 'its secret'] : ['The secret was deleted', 'it'];
+
         try {
             if (!$this->workspaceVersionLookup->isWorkspaceAware($table) || (!$publishing && $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0)) {
                 return;
             }
 
-            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $this->liveRecordsOf($table, $uid));
+            $versions = $this->workspaceVersionLookup->versionsHolding($table, $fieldName, $identifier, $isShared ? [$uid] : $this->liveRecordsOf($table, $uid), $embedded);
+            $versions = array_filter($versions, static fn (array $version): bool => !$isShared || $version['live'] === $uid);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace versions that held it could not be emptied.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', $done . ', but the workspace versions that held ' . $held . ' could not be emptied.');
 
             return;
         }
@@ -1220,11 +1287,12 @@ final class DataHandlerHook
                 // Matches the identifier too: a version whose field changed since
                 // it was looked up keeps its new value, and only rows the UPDATE
                 // changed are named in the notice.
-                if ($connection->update($table, [$fieldName => ''], ['uid' => $version['uid'], $fieldName => $identifier]) > 0) {
+                $value = $embedded ? TranslationSharedSecretResolver::replaceEmbeddedIdentifier($version['value'], $identifier, '') : '';
+                if ($connection->update($table, [$fieldName => $value], ['uid' => $version['uid'], $fieldName => $embedded ? $version['value'] : $identifier]) > 0) {
                     $emptied[] = $version;
                 }
             } catch (Throwable $e) {
-                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', 'The secret was deleted, but the workspace version ' . $table . ':' . $version['uid'] . ' that held it could not be emptied.');
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_versions', $done . ', but the workspace version ' . $table . ':' . $version['uid'] . ' that held ' . $held . ' could not be emptied.');
             }
         }
 
@@ -1233,9 +1301,9 @@ final class DataHandlerHook
         }
 
         try {
-            $this->announceEmptiedVersions($table, $fieldName, $emptied, $dataHandler);
+            $this->announceEmptiedVersions($table, $fieldName, $emptied, $dataHandler, $isShared);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', 'The secret was deleted and the workspace versions that held it were emptied; the notice naming them could not be shown.');
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'live_clear_notice', $done . ' and the workspace versions that held ' . $held . ' were emptied; the notice naming them could not be shown.');
         }
     }
 
@@ -1243,9 +1311,9 @@ final class DataHandlerHook
      * Tell the editor which workspace versions a live clear emptied. Workspaces
      * the backend user cannot access are counted, not named.
      *
-     * @param list<array{uid: int, workspace: int, live: int}> $emptied
+     * @param list<array{uid: int, workspace: int, live: int, value: string}> $emptied
      */
-    private function announceEmptiedVersions(string $table, string $fieldName, array $emptied, DataHandler $dataHandler): void
+    private function announceEmptiedVersions(string $table, string $fieldName, array $emptied, DataHandler $dataHandler, bool $isShared): void
     {
         $named  = [];
         $hidden = 0;
@@ -1262,7 +1330,7 @@ final class DataHandlerHook
         }
 
         $this->pendingSecretPersister->addFlashMessage(
-            'The secret of field "' . $fieldName . '" was deleted. The field was also emptied in the workspace versions that still held it ('
+            ($isShared ? 'Field "' . $fieldName . '" was cleared.' : 'The secret of field "' . $fieldName . '" was deleted.') . ' The field was also emptied in the workspace versions that still held it ('
             . implode('; ', $named) . '); publishing such a version publishes an empty field.',
             'Vault secret removed from workspace versions',
             ContextualFeedbackSeverity::WARNING,
@@ -1591,8 +1659,9 @@ final class DataHandlerHook
                 // Only what the workspace recorded for exactly what this
                 // version holds is applied: a recorded draft the version still
                 // holds, or a recorded clear of a field the version has empty.
-                $recorded = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, $versionUid, $liveId, $dataHandler) : null;
-                $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace];
+                $change   = $workspace > 0 && !$placeholder ? $this->recordedForPublish($table, (int) $id, $fieldName, $workspace, $versionUid, $liveId, $draftId, $dataHandler) : null;
+                $recorded = $change['identifier'] ?? null;
+                $plan     = ['live' => $liveId, 'liveUid' => (int) $id, 'workspace' => $workspace, 'liveRevision' => $change['liveRevision'] ?? 0];
                 if ($recorded === '' && $draftId === '' && ($stored === '' || $this->emptyForClear($dataHandler, $table, (int) $id, $versionUid, $fieldName))) {
                     $this->publishedClears[$dataHandler] ??= [];
                     $this->publishedClears[$dataHandler][$table][$versionUid][$fieldName] = $plan;
@@ -1677,22 +1746,45 @@ final class DataHandlerHook
      * the version's field is still reset to the live identifier, so core
      * never publishes a draft identifier over the live one. The staged change
      * is then not applied; publishing needs the schema update of this version.
+     *
+     * @return array{identifier: string, liveRevision: int}|null what is recorded, and the revision of the live secret it may be applied to
      */
-    private function recordedForPublish(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, DataHandler $dataHandler): ?string
+    private function recordedForPublish(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $heldIdentifier, DataHandler $dataHandler): ?array
     {
         try {
-            $dropped  = '';
-            $recorded = $this->workspaceDrafts->recordedForVersion($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $this->workspaceDrafts->liveVersionOf($liveIdentifier), $dropped);
-            if ($dropped !== '') {
+            // Before the lookup drops a record that is out of date.
+            $isApplied = $this->isAppliedAlready($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $heldIdentifier, $dataHandler);
+            $dropped   = '';
+            $live      = $this->workspaceDrafts->liveSecretOf($liveIdentifier);
+            $recorded  = $this->workspaceDrafts->recordedForVersion($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $live->getVersion(), $dropped);
+            if ($dropped !== '' && !$isApplied) {
                 /** @phpstan-ignore method.internal */
                 $dataHandler->log($table, $liveUid, 2, null, 1, 'The change staged in the workspace for field "' . $fieldName . '" was ignored and dropped: ' . $dropped . '. The live secret is kept.');
             }
 
-            return $recorded;
+            return $recorded === null ? null : ['identifier' => $recorded, 'liveRevision' => $live->getRevision()];
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $liveUid, 'workspace_draft_lookup', 'The change staged for field "' . $fieldName . '" could not be looked up; publishing keeps the live secret and does not apply it.');
 
             return null;
+        }
+    }
+
+    /**
+     * Has this command map rotated the live secret to the value the version
+     * holds? A version that shared the applied draft names the live secret
+     * itself by now. A check that fails counts as no.
+     */
+    private function isAppliedAlready(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $heldIdentifier, DataHandler $dataHandler): bool
+    {
+        $appliedVersion = $this->appliedSecrets[$dataHandler][$liveIdentifier] ?? null;
+
+        try {
+            return $appliedVersion !== null
+                && $appliedVersion === $this->workspaceDrafts->liveVersionOf($liveIdentifier)
+                && ($heldIdentifier === $liveIdentifier || $this->workspaceDrafts->draftEqualsLive($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $heldIdentifier));
+        } catch (Throwable) {
+            return false;
         }
     }
 
@@ -1783,7 +1875,7 @@ final class DataHandlerHook
      * Core published a version whose field the workspace cleared: the live
      * secret is revoked everywhere, as for a clear of the live record (#609).
      *
-     * @param array{live: string, liveUid: int, workspace: int} $plan
+     * @param array{live: string, liveUid: int, workspace: int, liveRevision: int} $plan
      */
     private function settlePublishedClear(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, array $plan): void
     {
@@ -1800,15 +1892,35 @@ final class DataHandlerHook
                 $plan['workspace'],
                 $versionUid,
                 $plan['live'],
-                fn (): bool => $this->workspaceDiscardCleanup->deleteUnlessHeld($dataHandler, $table, $versionUid, $fieldName, $plan['live'], 'Workspace version published with the secret cleared', $own),
+                fn (): bool => $this->workspaceDiscardCleanup->deleteUnlessHeld($dataHandler, $table, $versionUid, $fieldName, $plan['live'], 'Workspace version published with the secret cleared', $own, $plan['liveRevision']),
             );
             // The versions that still name the secret are emptied only once it
             // is gone, as for a clear of the live record.
             if ($deleted === true) {
                 $this->emptyVersionsHolding($table, $fieldName, $plan['live'], $plan['liveUid'], $dataHandler, publishing: true);
             }
+        } catch (ConcurrentModificationException) {
+            $this->keepClearedLiveSecret($dataHandler, $table, $fieldName, $plan);
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_clear', 'The version was published with field "' . $fieldName . '" cleared, but the live secret could not be deleted.');
+        }
+    }
+
+    /**
+     * Another write changed the live secret after the publish compared it. Core
+     * has emptied the live field, which gets the identifier back unless
+     * somebody filled it since: the clear was staged over the earlier value.
+     *
+     * @param array{live: string, liveUid: int, workspace: int, liveRevision: int} $plan
+     */
+    private function keepClearedLiveSecret(DataHandler $dataHandler, string $table, string $fieldName, array $plan): void
+    {
+        try {
+            $this->connectionPool->getConnectionForTable($table)->update($table, [$fieldName => $plan['live']], ['uid' => $plan['liveUid'], $fieldName => '']);
+            /** @phpstan-ignore method.internal */
+            $dataHandler->log($table, $plan['liveUid'], 2, null, 1, 'The clear staged for field "' . $fieldName . '" was not applied: the live secret was changed by another write while the version was published. The live record keeps the newer secret; clear the field again if it is still to be removed.');
+        } catch (Throwable $e) {
+            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_clear_conflict', 'The live secret of field "' . $fieldName . '" was changed by another write while the version was published and is kept, but the live field could not be set back to it.');
         }
     }
 
@@ -1820,14 +1932,19 @@ final class DataHandlerHook
      * change has to be entered again. The draft then stays in the vault, because
      * its value is kept nowhere else.
      *
-     * @param array{live: string, liveUid: int, workspace: int} $plan
+     * @param array{live: string, liveUid: int, workspace: int, liveRevision: int} $plan
      */
     private function applyStagedSecret(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $draft, array $plan): void
     {
         try {
-            $this->failureReporter->runChange(fn () => $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft), $dataHandler, $table, $plan['liveUid'], $fieldName);
+            $this->failureReporter->runChange(fn () => $this->workspaceDrafts->rotateLiveToDraft($table, $plan['liveUid'], $fieldName, $plan['workspace'], $versionUid, $plan['live'], $draft, $plan['liveRevision']), $dataHandler, $table, $plan['liveUid'], $fieldName);
         } catch (Throwable $e) {
-            $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged. The staged copy stays in the vault. Enter the change again, and check that no record uses the copy before you delete it.');
+            if ($e instanceof ConcurrentModificationException) {
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, $plan['liveUid'], 2, null, 1, 'The secret staged for field "' . $fieldName . '" was not applied: the live secret was changed by another write while the version was published. The live record keeps the newer secret. The staged copy stays in the vault. Enter the change again if it is still wanted, and check that no record uses the copy before you delete it.');
+            } else {
+                $this->logVaultLookupFailure($dataHandler, $e, $table, $plan['liveUid'], 'workspace_draft_apply', 'The version was published, but the secret staged for field "' . $fieldName . '" could not be applied to the live secret. The live secret is unchanged. The staged copy stays in the vault. Enter the change again, and check that no record uses the copy before you delete it.');
+            }
 
             try {
                 $this->repointVersionsHolding($table, $fieldName, $draft, $plan['live'], $plan['liveUid']);
@@ -1836,6 +1953,13 @@ final class DataHandlerHook
             }
 
             return;
+        }
+
+        try {
+            $this->appliedSecrets[$dataHandler] ??= [];
+            $this->appliedSecrets[$dataHandler][$plan['live']] = $this->workspaceDrafts->liveVersionOf($plan['live']);
+        } catch (Throwable) {
+            // The next version that shares the secret is then reported as dropped.
         }
 
         try {
@@ -1853,7 +1977,7 @@ final class DataHandlerHook
      * the copy is then left in the vault and the reason is logged. A failing
      * lookup throws.
      *
-     * @param array{live: string, liveUid: int, workspace: int} $plan
+     * @param array{live: string, liveUid: int, workspace: int, liveRevision: int} $plan
      */
     private function deleteStagedCopy(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $draft, array $plan): void
     {
@@ -1890,7 +2014,7 @@ final class DataHandlerHook
      * is deleted unless a row still holds it, as for a discarded version. A
      * secret the workspace recorded as a draft is applied instead.
      *
-     * @param array{live: string, liveUid: int, workspace: int}|null $stagedPlan
+     * @param array{live: string, liveUid: int, workspace: int, liveRevision: int}|null $stagedPlan
      */
     private function settleKeptLiveSecret(DataHandler $dataHandler, string $table, int $versionUid, string $fieldName, string $identifier, ?array $stagedPlan = null): void
     {
@@ -2410,7 +2534,7 @@ final class DataHandlerHook
             }
 
             /** @phpstan-ignore method.internal */
-            $dataHandler->log($table, $uid, $uid === 0 ? 1 : 2, null, 1, 'Vault field "' . $fieldName . '" was left out: it would share the vault secret of the record it follows, and you may not edit that record or not write the field. The other changes are saved.');
+            $dataHandler->log($table, $uid, $uid === 0 ? 1 : 2, null, 1, sprintf(SharedSecretDecision::LEFT_OUT, $fieldName));
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, $uid, 'synchronised_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
         }
@@ -2421,50 +2545,66 @@ final class DataHandlerHook
     }
 
     /**
-     * A synchronised field that holds the secret of its parent or source gets a
+     * A field that shares its secret with a record it does not follow gets a
      * value of its own: a new secret for a typed value, and an empty field for a
-     * clear. The shared secret stays as it is. The change of the other record,
-     * which core hands on unchanged, reaches the shared secret.
+     * clear. The shared secret stays as it is while another row holds it.
+     * {@see SharedSecretDecision} says when that is so. A field that follows a
+     * record which got such a new secret shares it with that record.
+     *
+     * A change of the followed record that the user may not make there is left
+     * out here too.
      *
      * In a workspace the change is refused: publishing applies it to the secret
-     * of the live record, which is the shared one.
+     * of the live record, which is the shared one. A clear of a secret that no
+     * live record holds empties the version.
      *
-     * @return PendingSecret|string|null '' to empty the field, null to leave it out
+     * @param array<string, mixed> $fieldArray
+     *
+     * @return PendingSecret|string|null the identifier the field shares with the record it follows, null to leave the field out
      */
-    private function ownValueInsteadOfShared(string $table, string $fieldName, string|int $id, mixed $submitted, PendingSecret $pending, ?DataHandler $dataHandler): PendingSecret|string|null
+    private function ownValueInsteadOfShared(string $table, string $fieldName, string|int $id, array $fieldArray, PendingSecret $pending, ?DataHandler $dataHandler): PendingSecret|string|null
     {
         $identifier = $pending->isNew ? $pending->replacedIdentifier : $pending->identifier;
-        if ($identifier === '' || !$dataHandler instanceof DataHandler || !$this->vaultFieldResolver->isSynchronisedColumn($table, $fieldName)) {
+        if ($identifier === '' || !$dataHandler instanceof DataHandler || RecordId::isNew($id) || $this->vaultFieldResolver->getTranslationParentField($table) === null) {
             return $pending;
         }
 
         try {
-            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
-            /** @phpstan-ignore property.internal */
-            $records  = $dataHandler->datamap[$table] ?? null;
-            $isShared = false;
-            foreach ($this->translationSharedSecretResolver->parentAndSource($table, $id, []) as $followed) {
-                $record = is_array($records) ? $records[$followed] ?? null : null;
-                if (is_array($record) && ($record[$fieldName] ?? null) === $submitted) {
-                    return $pending;
-                }
+            if ($this->sharedSecretDecision->isHandedOnWithoutRight($table, $fieldName, (int) $id, $fieldArray, $dataHandler)) {
+                /** @phpstan-ignore method.internal */
+                $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, sprintf(SharedSecretDecision::LEFT_OUT, $fieldName));
 
-                // A clear of the other record in this run has emptied its field by now.
-                $isShared = $isShared
-                    || ($this->submittedIdentifiers[$dataHandler][$table][$followed][$fieldName] ?? null) === $identifier
-                    || in_array($identifier, [$this->storedValueOf($table, $fieldName, $followed, 0), $this->storedValueOf($table, $fieldName, $followed, $workspace)], true);
+                return null;
             }
 
+            $workspace = $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler);
+            // A publish changes the secret of the live record, whatever draft the
+            // version holds.
+            $live     = $workspace > 0 ? $this->liveRecordOf($table, $fieldName, (int) $id)['value'] : '';
+            $isClear  = $pending->value === '' && $live === '';
+            $isShared = $this->sharedSecretDecision->reachesAnotherRecord($table, $fieldName, $live !== '' ? $live : $identifier, (int) $id, $fieldArray, $dataHandler, $isClear, false);
             if (!$isShared || !$this->isStoredIdentifier($table, $fieldName, $identifier, $id, $dataHandler)) {
                 return $pending;
             }
 
+            if ($isClear) {
+                return new PendingSecret('', '', '', false, $identifier);
+            }
+
             if ($workspace <= 0) {
-                return $pending->value === '' ? '' : PendingSecret::createNew($pending->value, IdentifierValidator::generateUuid(), $identifier);
+                $followed = $this->sharedSecretDecision->followedChange($table, $fieldName, (int) $id, $fieldArray, $dataHandler);
+                $taken    = $followed > 0 ? $this->storedValueOf($table, $fieldName, $followed, 0) : '';
+                if ($taken !== '' && $taken !== $identifier) {
+                    $this->replacedSecretCleanup->collect($dataHandler, $table, (int) $id, $fieldName, $identifier, false);
+
+                    return $taken;
+                }
+
+                return PendingSecret::createNew($pending->value, IdentifierValidator::generateUuid(), $identifier);
             }
 
             /** @phpstan-ignore method.internal */
-            $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, 'Vault field "' . $fieldName . '" was not saved: it shares the secret of the record it had followed. It can get a value of its own in the live workspace only.');
+            $dataHandler->log($table, RecordId::uidOf($id), 2, null, 1, 'Vault field "' . $fieldName . '" was not saved: it shares its secret with another record. It can get a value of its own in the live workspace only.');
         } catch (Throwable $e) {
             $this->logVaultLookupFailure($dataHandler, $e, $table, RecordId::uidOf($id), 'synchronised_identifier_lookup', 'Field "' . $fieldName . '" was not saved and its secret was left unchanged.');
         }

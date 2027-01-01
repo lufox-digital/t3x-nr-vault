@@ -26,6 +26,7 @@ use Netresearch\NrVault\Hook\PendingSecretPersister;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
 use Netresearch\NrVault\Hook\RecordLinkFactory;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Hook\SharedSecretDecision;
 use Netresearch\NrVault\Hook\VaultFailureReporter;
 use Netresearch\NrVault\Hook\WorkspaceDiscardCleanup;
 use Netresearch\NrVault\Hook\WorkspaceSecretDrafts;
@@ -4122,6 +4123,8 @@ final class DataHandlerHookTest extends TestCase
         );
         $translationSharedSecretResolver = new TranslationSharedSecretResolver($this->connectionPool, $vaultFieldResolver);
         $workspaceVersionLookup          = new WorkspaceVersionLookup($this->connectionPool);
+        $languageParentHook              = new LanguageParentHook($this->tcaSchemaFactory, $this->createMock(FlexFormTools::class), new VaultFailureReporter($this->failureLogger));
+        $sharedSecretDecision            = new SharedSecretDecision($translationSharedSecretResolver, $workspaceVersionLookup, $languageParentHook);
 
         $flexFormVaultHook = new FlexFormVaultHook(
             $this->connectionPool,
@@ -4136,6 +4139,7 @@ final class DataHandlerHookTest extends TestCase
             $workspaceVersionLookup,
             $replacedSecretCleanup = $this->cleanupOfReplacedSecrets($this->vaultService, $this->failureLogger),
             $preparedVersionRows   = new PreparedVersionRows($this->connectionPool, $this->failureLogger, self::createStub(SecretRepositoryInterface::class)),
+            $sharedSecretDecision,
         );
 
         return new DataHandlerHook(
@@ -4169,7 +4173,8 @@ final class DataHandlerHookTest extends TestCase
             ),
             $replacedSecretCleanup,
             $preparedVersionRows,
-            new LanguageParentHook($this->tcaSchemaFactory, $this->createMock(FlexFormTools::class), new VaultFailureReporter($this->failureLogger)),
+            $languageParentHook,
+            $sharedSecretDecision,
         );
     }
 

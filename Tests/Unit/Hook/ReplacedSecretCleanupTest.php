@@ -148,7 +148,7 @@ final class ReplacedSecretCleanupTest extends TestCase
 
         self::assertSame([self::SECOND], $this->deleted);
         self::assertCount(1, $this->logged);
-        self::assertStringContainsString('new value of vault field "api_key" was saved', $this->logged[0]);
+        self::assertStringContainsString('change of vault field "api_key" was saved', $this->logged[0]);
     }
 
     #[Test]

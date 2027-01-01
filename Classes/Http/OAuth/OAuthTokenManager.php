@@ -28,6 +28,7 @@ use Netresearch\NrVault\Http\SecureHttpClientFactory;
 use Netresearch\NrVault\Http\StreamingSink;
 use Netresearch\NrVault\Http\StreamingTransfer;
 use Netresearch\NrVault\Http\TransferProgress;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\BoundedResponseBody;
 use Psr\Http\Client\ClientExceptionInterface;
@@ -37,6 +38,7 @@ use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 use Throwable;
 
 use function in_array;
@@ -304,7 +306,7 @@ final class OAuthTokenManager
      * Both the failed refresh and the subsequent fallback are audit-
      * logged so an operator can see the fallback happened.
      *
-     * @throws OAuthException If both refresh and fallback fail
+     * @throws OAuthException If both refresh and fallback fail, or a database transaction is open
      */
     private function fetchTokenWithFallback(
         OAuthConfig $config,
@@ -312,6 +314,13 @@ final class OAuthTokenManager
     ): OAuthToken {
         if ($config->grantType !== 'refresh_token') {
             return $this->fetchToken($config, $cancellationSignal);
+        }
+
+        // The server can answer with a new refresh token and invalidate the
+        // stored one. In an open transaction the new one could not be kept, so
+        // nothing is read from the vault and nothing is sent.
+        if ($this->vaultService instanceof VaultService && $this->vaultService->isInTransaction()) {
+            throw OAuthException::transactionOpen();
         }
 
         try {
@@ -408,7 +417,7 @@ final class OAuthTokenManager
             $body = $this->decodeTokenBody($response);
 
             $token = $this->buildToken($body);
-            $this->storeRotatedRefreshToken($config, $body);
+            $this->storeRotatedRefreshToken($config, $body, $params->refreshToken);
 
             $this->logger?->info('OAuth token obtained successfully', [
                 'expires_in' => $token->expiresAt->getTimestamp() - time(),
@@ -851,8 +860,9 @@ final class OAuthTokenManager
      * `client_credentials` flow.
      *
      * @param array<string, mixed> $body
+     * @param string|null          $sentToken the refresh token of this request
      */
-    private function storeRotatedRefreshToken(OAuthConfig $config, array $body): void
+    private function storeRotatedRefreshToken(OAuthConfig $config, array $body, #[SensitiveParameter] ?string $sentToken): void
     {
         if (!isset($body['refresh_token']) || !is_string($body['refresh_token']) || $config->refreshTokenSecret === null) {
             return;
@@ -864,9 +874,18 @@ final class OAuthTokenManager
                     'source' => 'oauth_refresh',
                 ]);
             } catch (ConcurrentModificationException) {
-                // Another writer changed the secret since store() read it. The
-                // rotated token is the newest value, so repeat once; store()
-                // reads the row again.
+                // Another writer changed the secret since store() read it. While
+                // the vault still holds the token that was sent, the rotated one
+                // replaces it: repeat once, store() reads the row again. Any
+                // other token comes from a parallel refresh and stays.
+                if (!$this->isStoredRefreshToken($config->refreshTokenSecret, $sentToken)) {
+                    $this->logger?->warning('OAuth refresh_token rotation: the stored token was changed meanwhile and is kept.', [
+                        'token_endpoint' => $config->tokenEndpoint,
+                    ]);
+
+                    return;
+                }
+
                 $this->vaultService->store($config->refreshTokenSecret, $body['refresh_token'], [
                     'source' => 'oauth_refresh',
                 ]);
@@ -876,6 +895,20 @@ final class OAuthTokenManager
             // exception.
         } catch (Throwable $storeException) {
             $this->handleRefreshTokenStorageFailure($config, $storeException);
+        }
+    }
+
+    private function isStoredRefreshToken(string $identifier, #[SensitiveParameter] ?string $token): bool
+    {
+        $stored = $this->vaultService->retrieve($identifier);
+        if ($stored === null) {
+            return false;
+        }
+
+        try {
+            return $token !== null && hash_equals($stored, $token);
+        } finally {
+            sodium_memzero($stored);
         }
     }
 

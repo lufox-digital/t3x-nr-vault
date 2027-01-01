@@ -19,10 +19,12 @@ use Netresearch\NrVault\Domain\Repository\SecretRepository;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Security\WorkspacePublishScope;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -291,12 +293,52 @@ final readonly class WorkspaceSecretDrafts
      */
     public function liveVersionOf(string $liveIdentifier): int
     {
+        return $this->liveSecretOf($liveIdentifier)->version;
+    }
+
+    /**
+     * The live secret as it is now: a publish compares its version number and
+     * applies the staged change only to the revision read here. A missing
+     * secret or a failing lookup throws.
+     */
+    public function liveSecretOf(string $liveIdentifier): Secret
+    {
         $secret = $this->secretRepository->findByIdentifierIncludingDisabled($liveIdentifier);
         if (!$secret instanceof Secret) {
             throw SecretNotFoundException::forIdentifier($liveIdentifier);
         }
 
-        return $secret->version;
+        return $secret;
+    }
+
+    /**
+     * Whether the draft recorded for this field holds the value the live
+     * secret has now. Both are read under the publish scope, as for applying
+     * the draft; the vault keeps nothing else that tells two equal values.
+     */
+    public function draftEqualsLive(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): bool
+    {
+        if (!$this->isRecordedAs($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $draftIdentifier)) {
+            return false;
+        }
+
+        return $this->publishScope->run([$liveIdentifier, $draftIdentifier], function () use ($liveIdentifier, $draftIdentifier): bool {
+            $live  = null;
+            $draft = null;
+
+            try {
+                $live  = $this->vaultService->retrieve($liveIdentifier);
+                $draft = $this->vaultService->retrieve($draftIdentifier);
+
+                return $live !== null && $draft !== null && hash_equals($live, $draft);
+            } finally {
+                foreach ([&$live, &$draft] as &$value) {
+                    if ($value !== null) {
+                        sodium_memzero($value);
+                    }
+                }
+            }
+        });
     }
 
     /**
@@ -309,22 +351,29 @@ final readonly class WorkspaceSecretDrafts
      * $draftIdentifier has to be what the workspace recorded for this field
      * of this live record, and $liveIdentifier what the live row holds.
      *
-     * @throws AccessDeniedException when the change is not recorded as given
+     * @param int|null $liveRevision rotate only a live secret that has this revision
+     *
+     * @throws AccessDeniedException           when the change is not recorded as given
+     * @throws ConcurrentModificationException when another write changed the live secret; the draft is left as it is
      */
-    public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): void
+    public function rotateLiveToDraft(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier, ?int $liveRevision = null): void
     {
-        if ($draftIdentifier === '' || $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) !== $draftIdentifier || $this->stagedOver($table, $liveUid, $fieldName, $workspace) !== $liveIdentifier || $this->liveValueOf($table, $liveUid, $fieldName) !== $liveIdentifier) {
+        if (!$this->isRecordedAs($table, $liveUid, $fieldName, $workspace, $versionUid, $liveIdentifier, $draftIdentifier)) {
             throw AccessDeniedException::forIdentifier($liveIdentifier, 'no staged change recorded for this field');
         }
 
-        $this->publishScope->run([$liveIdentifier, $draftIdentifier], function () use ($liveIdentifier, $draftIdentifier): void {
+        $this->publishScope->run([$liveIdentifier, $draftIdentifier], function () use ($liveIdentifier, $draftIdentifier, $liveRevision): void {
             $value = $this->vaultService->retrieve($draftIdentifier);
             if ($value === null) {
                 throw SecretNotFoundException::forIdentifier($draftIdentifier);
             }
 
             try {
-                $this->vaultService->rotate($liveIdentifier, $value, self::APPLY_REASON);
+                if ($liveRevision !== null && $this->vaultService instanceof VaultService) {
+                    $this->vaultService->rotate($liveIdentifier, $value, self::APPLY_REASON, $liveRevision);
+                } else {
+                    $this->vaultService->rotate($liveIdentifier, $value, self::APPLY_REASON);
+                }
             } finally {
                 sodium_memzero($value);
             }
@@ -445,6 +494,18 @@ final readonly class WorkspaceSecretDrafts
         }
 
         return $this->secretRepository->sharesConnection($connection) && $this->auditLogService->sharesConnection($connection);
+    }
+
+    /**
+     * Did the workspace record exactly this draft for the field of this
+     * version, over the live secret the live row still holds?
+     */
+    private function isRecordedAs(string $table, int $liveUid, string $fieldName, int $workspace, int $versionUid, string $liveIdentifier, string $draftIdentifier): bool
+    {
+        return $draftIdentifier !== ''
+            && $this->recorded($table, $liveUid, $fieldName, $workspace, $versionUid) === $draftIdentifier
+            && $this->stagedOver($table, $liveUid, $fieldName, $workspace) === $liveIdentifier
+            && $this->liveValueOf($table, $liveUid, $fieldName) === $liveIdentifier;
     }
 
     /**

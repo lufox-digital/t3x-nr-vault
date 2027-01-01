@@ -51,6 +51,15 @@ final class VaultMutationTransaction
     }
 
     /**
+     * Is a transaction open on the connection that holds the secrets, whoever
+     * started it? What is written there now is lost with its rollback.
+     */
+    public function isConnectionInTransaction(): bool
+    {
+        return $this->connectionPool->getConnectionForTable('tx_nrvault_secret')->isTransactionActive();
+    }
+
+    /**
      * @param callable():void $action
      */
     public function afterCommit(callable $action): void

@@ -1287,6 +1287,55 @@ final class OAuthTokenManagerTest extends TestCase
         self::assertSame(['new-refresh-token', 'new-refresh-token'], $stored);
     }
 
+    /**
+     * A parallel refresh has stored its token between the read and the store.
+     *
+     * @param string|null $storedNow what the vault holds after the refusal
+     */
+    #[Test]
+    #[DataProvider('tokensThatWereNotSent')]
+    public function aRotatedRefreshTokenDoesNotReplaceATokenThatWasNotSent(?string $storedNow): void
+    {
+        $config = OAuthConfig::refreshToken(
+            tokenEndpoint: self::TOKEN_ENDPOINT,
+            clientIdSecret: self::CLIENT_ID_SECRET,
+            clientSecretSecret: self::CLIENT_SECRET_SECRET,
+            refreshTokenSecret: self::REFRESH_TOKEN_SECRET,
+        );
+        $refreshTokens = ['sent-token', $storedNow];
+        $this->vaultService
+            ->method('retrieve')
+            ->willReturnCallback(static function (string $id) use (&$refreshTokens): ?string {
+                return $id === self::REFRESH_TOKEN_SECRET ? array_shift($refreshTokens) : 'a-credential';
+            });
+        $this->vaultService
+            ->expects(self::once())
+            ->method('store')
+            ->willThrowException(ConcurrentModificationException::forIdentifier(self::REFRESH_TOKEN_SECRET));
+        $this->httpClient->method('sendRequest')->willReturn($this->createSuccessfulTokenResponse([
+            'access_token'  => 'new-access-token',
+            'token_type'    => 'Bearer',
+            'expires_in'    => 3600,
+            'refresh_token' => 'new-refresh-token',
+        ]));
+        $this->logger->expects(self::never())->method('error');
+        $this->logger->expects(self::once())->method('warning')->with(
+            'OAuth refresh_token rotation: the stored token was changed meanwhile and is kept.',
+            self::callback(static fn (array $context): bool => !str_contains(json_encode($context, JSON_THROW_ON_ERROR), 'token-of') && !str_contains(json_encode($context, JSON_THROW_ON_ERROR), 'new-refresh')),
+        );
+
+        self::assertSame('new-access-token', $this->subject->getAccessToken($config));
+    }
+
+    /**
+     * @return iterable<string, array{string|null}>
+     */
+    public static function tokensThatWereNotSent(): iterable
+    {
+        yield 'a newer token' => ['token-of-a-parallel-refresh'];
+        yield 'no token any more' => [null];
+    }
+
     // =========================================================================
     // The oauth_token_request audit row — one per attempted round trip (#303)
     // =========================================================================

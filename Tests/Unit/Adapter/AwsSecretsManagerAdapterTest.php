@@ -25,6 +25,7 @@ use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\AwsSecretsManagerException;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\ConfigurationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Service\VaultService;
@@ -591,6 +592,52 @@ final class AwsSecretsManagerAdapterTest extends TestCase
         self::assertSame($before, $this->aws['api_key']);
         self::assertNotContains('destroy:api_key', $this->awsCalls);
         self::assertArrayHasKey('api_key', $this->rows);
+    }
+
+    #[Test]
+    public function aDeleteOfAnotherRowUnderTheIdentifierIsRefusedAndTouchesNothing(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $before                = $this->aws['api_key'];
+        $this->awsCalls        = [];
+
+        try {
+            $adapter->deleteAtRevision('api_key', $this->rows['api_key']->getRevision(), 2);
+            self::fail('A delete of a row that is gone must be refused.');
+        } catch (SecretNotFoundException) {
+            // Expected.
+        }
+
+        self::assertSame($before, $this->aws['api_key']);
+        self::assertNotContains('destroy:api_key', $this->awsCalls);
+        self::assertArrayHasKey('api_key', $this->rows);
+    }
+
+    /**
+     * The identifier is created again while the external value is destroyed.
+     */
+    #[Test]
+    public function aRowThatReplacedTheOneReadDuringTheDeleteStays(): void
+    {
+        $adapter = $this->adapter();
+        $adapter->store($this->envelopeSecret('api_key'));
+        $this->rows['api_key'] = $this->rows['api_key']->withUid(3);
+        $revision              = $this->rows['api_key']->getRevision();
+        $this->afterAwsRead    = function (): void {
+            $this->rows['api_key'] = $this->rows['api_key']->withUid(9);
+        };
+
+        try {
+            $adapter->delete('api_key');
+            self::fail('The row that was read is gone.');
+        } catch (SecretNotFoundException) {
+            // Expected.
+        }
+
+        self::assertSame(9, $this->rows['api_key']->getUid());
+        self::assertSame($revision, $this->rows['api_key']->getRevision());
     }
 
     #[Test]

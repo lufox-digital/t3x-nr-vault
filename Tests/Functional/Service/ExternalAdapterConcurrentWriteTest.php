@@ -19,6 +19,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Exception\AuditWriteException;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
+use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Http\VaultHttpClientFactoryInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Service\VaultService;
@@ -120,6 +121,31 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         self::assertInstanceOf(ConcurrentModificationException::class, $failure);
         self::assertSame('b-value', $this->service('C')->retrieve($identifier), 'the newer value is not deleted');
         self::assertSame([], $this->changesBy('A'));
+    }
+
+    /**
+     * Both rows are at revision 0, so only the uid tells them apart.
+     */
+    #[Test]
+    public function aDeleteThatReadItsSecretBeforeItWasCreatedAgainLeavesTheNewOne(): void
+    {
+        $identifier = 'concurrent_create_again';
+        $this->seed($identifier);
+        $read  = $this->row($identifier);
+        $other = $this->service('B');
+
+        $loser = $this->service('A', afterFirstRead: static function () use ($other, $identifier): void {
+            $other->delete($identifier);
+            $other->store($identifier, 'b-value');
+        });
+        $failure = $this->thrownBy(static fn () => $loser->delete($identifier));
+
+        self::assertInstanceOf(SecretNotFoundException::class, $failure, 'The secret that was read is gone');
+        self::assertNotSame($read->getUid(), $this->row($identifier)->getUid());
+        self::assertSame($read->getRevision(), $this->row($identifier)->getRevision());
+        self::assertSame('b-value', $this->service('C')->retrieve($identifier));
+        self::assertSame([], $this->changesBy('A'));
+        self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid());
     }
 
     #[Test]
