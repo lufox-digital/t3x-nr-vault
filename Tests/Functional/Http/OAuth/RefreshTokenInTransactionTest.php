@@ -66,24 +66,26 @@ final class RefreshTokenInTransactionTest extends AbstractVaultFunctionalTestCas
     {
         $manager    = $this->manager();
         $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret');
-        $readsOf    = fn (): mixed => $connection->select(['read_count'], 'tx_nrvault_secret', ['identifier' => 'oauth_client_secret'])->fetchOne();
-        $before     = $readsOf();
-        for ($i = 0; $i < $level; ++$i) {
-            $connection->beginTransaction();
-        }
+        $reads      = static fn (): array => $connection->select(['identifier', 'read_count'], 'tx_nrvault_secret', [], [], ['identifier' => 'ASC'])->fetchAllKeyValue();
+        $before     = $reads();
+        self::assertCount(3, $before);
 
         try {
-            $manager->getAccessToken($this->refreshConfig());
-            $message = 'not refused';
-        } catch (OAuthException $refused) {
-            $message = $refused->getMessage();
-        }
-
-        try {
-            // A rollback takes the count of a read back.
-            self::assertSame($before, $readsOf(), 'The client secret is not read');
-        } finally {
             for ($i = 0; $i < $level; ++$i) {
+                $connection->beginTransaction();
+            }
+
+            try {
+                $manager->getAccessToken($this->refreshConfig());
+                $message = 'not refused';
+            } catch (OAuthException $refused) {
+                $message = $refused->getMessage();
+            }
+
+            // A rollback takes the count of a read back.
+            self::assertSame($before, $reads(), 'No credential is read');
+        } finally {
+            while ($connection->isTransactionActive()) {
                 $connection->rollBack();
             }
         }

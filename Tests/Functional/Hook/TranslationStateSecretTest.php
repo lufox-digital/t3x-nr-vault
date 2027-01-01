@@ -23,6 +23,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Messaging\FlashMessageService;
+use TYPO3\CMS\Core\Utility\ArrayUtility;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function implode;
@@ -422,7 +423,11 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
         self::assertSame($shared, $this->identifierOf($table, $translation));
         self::assertSame('the value', $this->valueOf($table, $translation));
         self::assertSame('the value', $this->valueOf($table, $parent));
-        self::assertSame('', $this->identifierOf($table, $first), 'A field without an earlier secret is empty again');
+        $stored = $this->getConnectionPool()->getConnectionForTable($table)->select([$this->fieldOf($table)], $table, ['uid' => $first])->fetchOne();
+        self::assertIsString($stored);
+        $flex = $table === self::FLEX ? GeneralUtility::xml2arrayProcess($stored) : [];
+        self::assertIsArray($flex);
+        self::assertSame('', $table === self::FLEX ? ArrayUtility::getValueByPath($flex, 'data/sDEF/lDEF/apiKey/vDEF') : $stored, 'A field without an earlier secret is empty again');
     }
 
     /**
