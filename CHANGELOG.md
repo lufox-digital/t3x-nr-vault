@@ -66,9 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `vault:migrate-field` leaves a field alone that holds an identifier the migration module made from a pattern, and counts it as "Already migrated" in its output. Before, it stored that identifier as the value of a new secret and replaced the reference in the field. The record link of the secret decides, so secrets migrated before version 1.12.0, which have none, are not recognised.
 
-- `vault:migrate-field` has a `--yes` option that migrates without the confirmation prompt. A run that could not answer the prompt (`-n`, or cron and CI with no input) took its default "no", printed "Migration cancelled" and exited 0. Without `--yes`, a live run that finds records to migrate now migrates nothing, says why and exits with 1; dry runs and runs that find nothing still exit 0 (#602).
+- `vault:migrate-field` has a `--yes` option that migrates without the confirmation prompt. A run that could not answer the prompt (`-n`, or cron and CI with no input) took its default "no", printed "Migration cancelled" and exited 0. Without `--yes`, a live run that finds records to migrate and cannot ask now migrates nothing, says why and exits with 1; dry runs and runs that find nothing still exit 0 (#602).
 
-- A request with an OAuth refresh token is refused with an `OAuthException` while a database transaction is open on the connection of the vault tables, before anything is sent. The vault cannot keep a renewed refresh token there, so the next renewal failed.
+- A request that needs a new access token from an OAuth refresh token is refused with an `OAuthException` while a database transaction is open on the connection of the vault tables, before anything is sent. A cached access token still works there. The vault cannot keep a renewed refresh token there, so the next renewal failed.
 
 - Metadata that cannot be stored as JSON (`INF`, `NAN`, text that is not UTF-8, more than 511 levels of nesting) is refused with a `ValidationException` that names the entry, and the secret stays as it was. Before, the call reported success and emptied the metadata of the secret, the link to its record included.
 - A write that does not change the metadata of a secret, such as a rotation of its value or of the master key, leaves the stored text of the metadata as it is.
