@@ -1,0 +1,1 @@
+- A call of `VaultService::store()` or `create()`, and a save of the record form, is refused when its metadata cannot be stored as JSON: `INF`, `NAN`, text that is not UTF-8, more than 511 levels of nesting, or text in the field "Custom Metadata" that is no JSON object. Catch the `ValidationException` where your code passes metadata from outside.
