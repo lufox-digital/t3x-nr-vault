@@ -136,12 +136,14 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
         $rows = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
         self::assertIsArray($rows);
         self::assertCount($this->countAuditEntries(), $rows);
-        self::assertSame("caf\u{FFFD}", array_column($rows, 'actorUsername', 'uid')[$uid]);
+        $userName = $this->textBeyondUtf8(self::AUDIT_TABLE);
+        $changed  = $userName['isUnprintable'] ? ['actorUsername', 'context'] : ['context'];
+        self::assertSame($userName['printed'], array_column($rows, 'actorUsername', 'uid')[$uid]);
         self::assertNull(array_column($rows, 'context', 'uid')[$uid]);
-        self::assertSame([$uid => ['actorUsername', 'context']], array_column($rows, 'unprintable', 'uid'));
+        self::assertSame([$uid => $changed], array_column($rows, 'unprintable', 'uid'));
 
         $errors = (string) preg_replace('/\s+/', ' ', $tester->getErrorOutput());
-        self::assertStringContainsString('uid ' . $uid . ' (actorUsername, context)', $errors);
+        self::assertStringContainsString('uid ' . $uid . ' (' . implode(', ', $changed) . ')', $errors);
         self::assertStringNotContainsString('hidden-note', $errors);
     }
 
@@ -161,7 +163,7 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
             $document = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR);
             self::assertIsArray($document);
             self::assertIsArray($document['rows']);
-            self::assertSame("caf\u{FFFD}", array_column($document['rows'], 'actor_username', 'uid')[$uid]);
+            self::assertSame($this->textBeyondUtf8(self::AUDIT_TABLE)['printed'], array_column($document['rows'], 'actor_username', 'uid')[$uid]);
             self::assertSame('{"note":"hidden-note","weight":1e999}', array_column($document['rows'], 'context', 'uid')[$uid]);
 
             $verify = $this->executeAudit(['--verify-export' => $file]);
@@ -311,7 +313,7 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
-     * Write one audit entry as the admin and return the identifier it names.
+     * An entry with values that JSON cannot hold, and a plain one after it.
      */
     private function seedUnprintableEntry(): int
     {
@@ -319,7 +321,7 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
         $connection = $this->getConnectionPool()->getConnectionForTable(self::AUDIT_TABLE);
         $connection->update(
             self::AUDIT_TABLE,
-            ['actor_username' => "caf\xe9", 'context' => '{"note":"hidden-note","weight":1e999}'],
+            ['actor_username' => $this->textBeyondUtf8(self::AUDIT_TABLE)['text'], 'context' => '{"note":"hidden-note","weight":1e999}'],
             ['secret_identifier' => $identifier],
         );
         $this->seedAuditEntry();
@@ -329,6 +331,9 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
         return (int) $uid;
     }
 
+    /**
+     * Write one audit entry as the admin and return the identifier it names.
+     */
     private function seedAuditEntry(): string
     {
         $this->setUpBackendUser(self::ADMIN);

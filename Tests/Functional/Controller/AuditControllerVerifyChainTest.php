@@ -258,7 +258,8 @@ final class AuditControllerVerifyChainTest extends AbstractVaultFunctionalTestCa
     {
         $this->writeEntries(4);
         $connection = $this->getConnectionPool()->getConnectionForTable(AuditLogService::TABLE_NAME);
-        $connection->update(AuditLogService::TABLE_NAME, ['actor_username' => "caf\xe9", 'context' => '{"weight":1e999}'], ['uid' => 2]);
+        $userName   = $this->textBeyondUtf8(AuditLogService::TABLE_NAME);
+        $connection->update(AuditLogService::TABLE_NAME, ['actor_username' => $userName['text'], 'context' => '{"weight":1e999}'], ['uid' => 2]);
         // PHP reads this context in a list, but not one level deeper in the evidence.
         $connection->update(AuditLogService::TABLE_NAME, ['context' => str_repeat('{"a":', 509) . '1' . str_repeat('}', 509)], ['uid' => 3]);
         $this->actAs(1);
@@ -271,11 +272,11 @@ final class AuditControllerVerifyChainTest extends AbstractVaultFunctionalTestCa
         foreach ([$export, $evidence['rows']] as $rows) {
             self::assertIsArray($rows);
             self::assertCount(4, $rows);
-            self::assertSame("caf\u{FFFD}", array_column($rows, 'actorUsername', 'uid')[2]);
+            self::assertSame($userName['printed'], array_column($rows, 'actorUsername', 'uid')[2]);
             self::assertNull(array_column($rows, 'context', 'uid')[2]);
             $unprintable = array_column($rows, 'unprintable', 'uid');
             ksort($unprintable);
-            self::assertSame([2 => ['actorUsername', 'context'], 3 => ['context']], $unprintable);
+            self::assertSame([2 => $userName['isUnprintable'] ? ['actorUsername', 'context'] : ['context'], 3 => ['context']], $unprintable);
         }
     }
 

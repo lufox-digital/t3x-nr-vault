@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Functional;
 
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
 use Netresearch\NrVault\Crypto\FileMasterKeyProvider;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
@@ -143,6 +144,20 @@ abstract class AbstractVaultFunctionalTestCase extends FunctionalTestCase
             substr($randomHex, 3, 3),
             substr($randomHex, 6, 12),
         );
+    }
+
+    /**
+     * Text for a column, and the same text as a JSON list prints it. On SQLite
+     * it is not UTF-8. MariaDB, MySQL in strict mode and PostgreSQL refuse such
+     * bytes, so no row can hold them there and the text is plain.
+     *
+     * @return array{text: string, printed: string, isUnprintable: bool}
+     */
+    protected function textBeyondUtf8(string $table): array
+    {
+        return $this->getConnectionPool()->getConnectionForTable($table)->getDatabasePlatform() instanceof SQLitePlatform
+            ? ['text' => "caf\xe9", 'printed' => "caf\u{FFFD}", 'isUnprintable' => true]
+            : ['text' => "caf\u{E9}", 'printed' => "caf\u{E9}", 'isUnprintable' => false];
     }
 
     private function removeMasterKey(): void
