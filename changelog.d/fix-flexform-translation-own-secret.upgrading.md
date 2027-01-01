@@ -1,1 +1,0 @@
-- If a translation lost its value earlier, enter it again. The vault log shows the changes ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).

@@ -1,1 +1,0 @@
-- `vault:migrate-field` accepts a `--batch-size` given on the command line; every value ended in a `TypeError` before. A value that is no whole number of at least 1 is refused with an error.

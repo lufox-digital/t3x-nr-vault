@@ -1,1 +1,0 @@
-- `VaultService::store()` and `vault:store` need `secret.manage_policy` to change the context, the expiry, the page scope or the metadata of an existing secret, as the record form does. A call that passes the stored values, or only a new secret value or description, still needs `secret.rotate` alone (#575).

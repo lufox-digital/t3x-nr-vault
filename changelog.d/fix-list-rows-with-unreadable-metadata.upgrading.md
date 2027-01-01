@@ -1,1 +1,0 @@
-- `vault:doctor` has a new check and ends with exit code 1 instead of 0 when a secret holds metadata that the vault cannot read and nothing else is wrong. Correct the field "Custom Metadata" of the records it names, above all before a monitoring job evaluates the exit code.

@@ -1,1 +1,0 @@
-- The backend modules no longer use `ButtonBar::makeLinkButton()` on TYPO3 14.3, which deprecates it and removes it in v15. Each module view with a doc header button logged a deprecation. TYPO3 13.4 still uses the method (#632).

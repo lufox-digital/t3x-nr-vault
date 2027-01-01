@@ -9,6 +9,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.0] - 2027-01-01
+
+### Upgrading from 1.15
+
+- A call of `VaultService::store()` or `vault:store` that changes the context, the expiry, the page scope or the metadata of an existing secret is refused without `secret.manage_policy`. Grant that permission to the group or technical actor that has to change them, for the command line in `cliAllowedOperations`, or leave the options out when only the value changes (#575).
+- `vault:migrate-field` in a cron job, CI or any other run without input: add `--yes`. Without it, a run that finds records to migrate now exits with 1; before, it migrated nothing and exited 0 (#602).
+- A script that cut the JSON out of the output of `vault:scan --format=json` can read the whole standard output now. The title, `Found …` and `To migrate …` are gone from it. When nothing was found, it holds an object with empty severities instead of a sentence. A script that goes through all keys has to skip `unchecked`, which holds a list of names and no findings.
+- A script that looks for `No secrets found` or `No audit entries found` in the output of `vault:list` or `vault:audit` with `--format=json` or `csv` gets an empty list or the header line instead. Exit codes are unchanged.
+- A script that reads an error of `vault:retrieve`, or the notes of `vault:init --env`, from the standard output has to read the error output (`2>&1` joins both). Check the exit code before you use the captured value.
+- `vault:doctor` has a new check and ends with exit code 1 instead of 0 when a secret holds metadata that the vault cannot read and nothing else is wrong. Correct the field "Custom Metadata" of the records it names, above all before a monitoring job evaluates the exit code.
+- A call of `VaultService::store()` or `create()`, and a save of the record form, is refused when its metadata cannot be stored as JSON: `INF`, `NAN`, text that is not UTF-8, more than 511 levels of nesting, or text in the field "Custom Metadata" that is no JSON object. Catch the `ValidationException` where your code passes metadata from outside.
+- Code that sends a request with `OAuthConfig::refreshToken()` inside its own database transaction gets an `OAuthException` when no valid access token is cached. Send the request before the transaction starts. To get only the token earlier, call `OAuthTokenManager::getAccessToken()` and pass the same manager to the `VaultHttpClient`, because each manager has a cache of its own.
+- If a translation lost its value earlier, enter it again. The vault log shows the changes ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).
+
+### Added
+
+- `vault:doctor` warns about secrets whose metadata the vault cannot read (`inventory.unreadable_metadata`) and names the records by `uid`. An installation with such a record gets exit code 1 instead of 0.
+
+### Changed
+
+- A change of a shared secret through a translation needs the right to edit the record that the translation follows, in addition to the right to the secret ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).
+
+### Fixed
+
+- A delete of a vault secret removes only the secret it has read. A secret that
+  was created again under the same identifier meanwhile stays, with the local,
+  the HashiCorp and the AWS adapter
+  ([#671](https://github.com/lufox-digital/t3x-nr-vault/issues/671)).
+- When two requests refresh the same OAuth token at the same time and the vault
+  refuses the store of one, that store is repeated only while the vault still
+  holds the refresh token that was sent
+  ([#671](https://github.com/lufox-digital/t3x-nr-vault/issues/671)).
+
+- A clear of a FlexForm vault field in the live workspace also empties the
+  field in the workspace versions that hold the deleted secret, as for any other
+  vault field. A publish of such a version brought its identifier back.
+
+- A translation with a state of its own keeps its value when the parent is
+  cleared, and a change in a translation does not touch the value of the parent.
+  The same holds for a former translation and its former parent
+  ([#708](https://github.com/lufox-digital/t3x-nr-vault/issues/708)).
+- When a new secret of a FlexForm field cannot be stored, the field goes on
+  naming the secret it held before.
+
+- `vault:scan --format=json` prints one JSON document on the standard output and nothing else, also when it found nothing. The new key `unchecked` lists the tables and columns that the scan could not read; the warning about them goes to the error output.
+- `vault:list` and the listing of `vault:audit` print an empty list (`json`) or the header line alone (`csv`) when there is nothing to list, and `{"error": …}` when a listing with `--format=json` fails. With `--format=csv` an error goes to the error output.
+- The JSON output of all vault commands and the CSV listings keep values that contain console markup, such as `<info>`, or a backslash in front of `<`. Before, the markup was dropped, and the backslash made the JSON invalid.
+- `vault:retrieve` prints its errors, and `vault:init --env` its notes and errors, on the error output. A script that captures the standard output gets the secret or the `export` line alone, or nothing after an error.
+
+- The backend modules no longer use `ButtonBar::makeLinkButton()` on TYPO3 14.3, which deprecates it and removes it in v15. Each module view with a doc header button logged a deprecation. TYPO3 13.4 still uses the method (#632).
+
+- One record with a value that JSON cannot hold no longer stops `vault:list --format=json`, `vault:audit --format=json` and the two JSON downloads of the audit module. The secret is listed with `"metadata": null`, the audit entry names the changed values in the new key `unprintable`, and the error output of the commands names both.
+
+- `vault:migrate-field` accepts a `--batch-size` given on the command line; every value ended in a `TypeError` before. A value that is no whole number of at least 1 is refused with an error.
+
+- `vault:migrate-field` leaves a field alone that holds an identifier the migration module made from a pattern, and counts it as "Already migrated" in its output. Before, it stored that identifier as the value of a new secret and replaced the reference in the field. The record link of the secret decides, so secrets migrated before version 1.12.0, which have none, are not recognised.
+
+- `vault:migrate-field` has a `--yes` option that migrates without the confirmation prompt. A run that could not answer the prompt (`-n`, or cron and CI with no input) took its default "no", printed "Migration cancelled" and exited 0. Without `--yes`, a live run that finds records to migrate and cannot ask now migrates nothing, says why and exits with 1; dry runs and runs that find nothing still exit 0 (#602).
+
+- A request that needs a new access token from an OAuth refresh token is refused with an `OAuthException` while a database transaction is open on the connection of the vault tables, before anything is sent. A cached access token still works there. The vault cannot keep a renewed refresh token there, so the next renewal failed.
+
+- Metadata that cannot be stored as JSON (`INF`, `NAN`, text that is not UTF-8, more than 511 levels of nesting) is refused with a `ValidationException` that names the entry, and the secret stays as it was. Before, the call reported success and emptied the metadata of the secret, the link to its record included.
+- A write that does not change the metadata of a secret, such as a rotation of its value or of the master key, leaves the stored text of the metadata as it is.
+- The record form of a secret refuses text in the field "Custom Metadata" that is no JSON object, and names the field. Before, it was saved, read as empty, and lost with the next change.
+
+- When the audit entry of a form edit of a secret cannot be written, the
+  rollback takes back only what that edit changed. A group or a column that
+  another edit has changed since keeps the later state, and the message to the
+  editor names it
+  ([#721](https://github.com/lufox-digital/t3x-nr-vault/issues/721)).
+
+- `VaultService::store()` and `vault:store` need `secret.manage_policy` to change the context, the expiry, the page scope or the metadata of an existing secret, as the record form does. A call that passes the stored values, or only a new secret value or description, still needs `secret.rotate` alone (#575).
+
+- A publish of a staged change of a vault secret applies it only to the live
+  secret it compared at its start. When another request changes the live secret
+  while the publish runs, the newer secret and the staged copy both stay, and an
+  error message names the field
+  ([#681](https://github.com/lufox-digital/t3x-nr-vault/issues/681)).
+
 ## [1.15.2] - 2026-12-31
 
 ### Upgrading from 1.15
@@ -2633,7 +2712,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.2...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.14.0...v1.15.0
