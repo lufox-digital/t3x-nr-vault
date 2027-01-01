@@ -197,7 +197,7 @@ final readonly class SharedSecretDecision
         foreach (array_unique([0, $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler)]) as $workspace) {
             foreach ($this->workspaceVersionLookup->translationsHolding($table, $column, $identifier, $parent > 0 ? $parent : $record[1] ?? $uid, $workspace, $embedded) as $translation) {
                 if (array_intersect([$translation['uid'], $translation['live']], $record) === []
-                    && $this->translationSharedSecretResolver->stateOf($table, $column, $translation['uid']) === 'custom'
+                    && $this->hasOwnState($table, $column, $translation, $dataHandler)
                     && $this->translationSharedSecretResolver->isRecordLive($table, $translation['uid'])
                 ) {
                     return true;
@@ -206,6 +206,30 @@ final readonly class SharedSecretDecision
         }
 
         return false;
+    }
+
+    /**
+     * Does the translation have a state of its own, as stored or as this save
+     * submits it? Core writes the parent first, when the row still holds the
+     * earlier state. It can refuse the submitted one, so that alone never takes
+     * the secret from a translation. A save in a workspace changes the version,
+     * never the live row.
+     *
+     * @param array{uid: int, live: int, value: string} $translation
+     */
+    private function hasOwnState(string $table, string $column, array $translation, DataHandler $dataHandler): bool
+    {
+        if ($this->translationSharedSecretResolver->stateOf($table, $column, $translation['uid']) === 'custom') {
+            return true;
+        }
+
+        if ($translation['live'] === 0 && $this->workspaceVersionLookup->workspaceOfWrite($table, $dataHandler) > 0) {
+            return false;
+        }
+
+        $states = ($this->submittedBy($table, $translation['uid'], $dataHandler) + $this->submittedBy($table, $translation['live'], $dataHandler))['l10n_state'] ?? null;
+
+        return $states !== null && $this->translationSharedSecretResolver->stateOf($table, $column, $translation['uid'], $states) === 'custom';
     }
 
     /**

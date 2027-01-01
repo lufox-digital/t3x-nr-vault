@@ -145,6 +145,7 @@ final class ExternalAdapterConcurrentWriteTest extends AbstractVaultFunctionalTe
         self::assertSame($read->getRevision(), $this->row($identifier)->getRevision());
         self::assertSame('b-value', $this->service('C')->retrieve($identifier));
         self::assertSame([], $this->changesBy('A'));
+        self::assertTrue($this->get(AuditLogServiceInterface::class)->verifyHashChain()->isValid());
     }
 
     #[Test]

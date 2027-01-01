@@ -110,7 +110,9 @@ final class SharedSecretWithoutRightTest extends AbstractVaultFunctionalTestCase
         $after = $this->secretRow($shared);
         self::assertSame($before, $after);
         foreach ($heldBefore as $name => $held) {
-            if (in_array($name, ['parent', 'other'], true) && $case !== 'the parent') {
+            if ($name === 'follower' && !str_ends_with($action, 'delete')) {
+                self::assertSame($this->identifierOf($table, $edited), $this->identifierOf($table, $records[$name] ?? 0), 'The follower holds what its source holds');
+            } elseif (in_array($name, ['parent', 'other', 'follower'], true) && $case !== 'the parent') {
                 self::assertSame($held, $this->identifierOf($table, $records[$name] ?? 0), $name);
             }
         }

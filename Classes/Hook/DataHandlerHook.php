@@ -1173,17 +1173,18 @@ final class DataHandlerHook
     }
 
     /**
-     * The live records whose versions a clear of $uid reaches: the record and
-     * its translations.
+     * The live records whose versions a clear of $uid reaches: the record, its
+     * translations, and those that name it as their source.
      *
      * @return list<int>
      */
     private function liveRecordsOf(string $table, int $uid): array
     {
         $uids = [$uid];
-        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
         $tca     = $GLOBALS['TCA'] ?? [];
         $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $source  = $tca[$table]['ctrl']['translationSource'] ?? '';
         if (is_string($pointer) && $pointer !== '') {
             $queryBuilder = $this->connectionPool->getQueryBuilderForTable($table);
             $queryBuilder->getRestrictions()->removeAll();
@@ -1191,7 +1192,10 @@ final class DataHandlerHook
                 ->select('uid')
                 ->from($table)
                 ->where(
-                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    $queryBuilder->expr()->or(
+                        $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                        $source === '' ? null : $queryBuilder->expr()->eq($source, $queryBuilder->createNamedParameter($uid, Connection::PARAM_INT)),
+                    ),
                     $queryBuilder->expr()->eq('t3ver_wsid', $queryBuilder->createNamedParameter(0, Connection::PARAM_INT)),
                 )
                 ->executeQuery()
@@ -1283,7 +1287,7 @@ final class DataHandlerHook
                 // Matches the identifier too: a version whose field changed since
                 // it was looked up keeps its new value, and only rows the UPDATE
                 // changed are named in the notice.
-                $value = $embedded ? str_replace('>' . $identifier . '<', '><', $version['value']) : '';
+                $value = $embedded ? TranslationSharedSecretResolver::replaceEmbeddedIdentifier($version['value'], $identifier, '') : '';
                 if ($connection->update($table, [$fieldName => $value], ['uid' => $version['uid'], $fieldName => $embedded ? $version['value'] : $identifier]) > 0) {
                     $emptied[] = $version;
                 }

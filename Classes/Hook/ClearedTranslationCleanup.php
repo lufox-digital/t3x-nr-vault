@@ -14,13 +14,13 @@ use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\TranslationSharedSecretResolver;
 use Throwable;
+use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
 use WeakMap;
 
 use function sprintf;
-use function str_replace;
 
 /**
  * Empties the field of translations that hold a secret which a clear of their
@@ -126,20 +126,27 @@ final class ClearedTranslationCleanup
             if ($this->translationSharedSecretResolver->readColumn($clear['table'], $translation['live'], $clear['field']) !== $clear['staged']['live']) {
                 return 0;
             }
-
-            $clear['staged']['record']($translation['live'], $translation['uid']);
         }
 
-        $value = $clear['embedded'] ? str_replace('>' . $clear['identifier'] . '<', '><', $translation['value']) : '';
+        $value = $clear['embedded'] ? TranslationSharedSecretResolver::replaceEmbeddedIdentifier($translation['value'], $clear['identifier'], '') : '';
         if ($value === $translation['value']) {
             return 0;
         }
 
-        return $this->connectionPool->getConnectionForTable($clear['table'])->update(
-            $clear['table'],
-            [$clear['field'] => $value],
-            ['uid' => $translation['uid'], $clear['field'] => $translation['value']],
-        );
+        // The clear is recorded only for a version that was emptied, and a
+        // version is emptied only when that is recorded.
+        return $this->connectionPool->getConnectionForTable($clear['table'])->transactional(static function (Connection $connection) use ($clear, $translation, $value): int {
+            $emptied = $connection->update(
+                $clear['table'],
+                [$clear['field'] => $value],
+                ['uid' => $translation['uid'], $clear['field'] => $translation['value']],
+            );
+            if ($emptied > 0 && $clear['staged'] !== null && $translation['live'] > 0) {
+                $clear['staged']['record']($translation['live'], $translation['uid']);
+            }
+
+            return $emptied;
+        });
     }
 
     /**

@@ -77,6 +77,11 @@ final class RefreshTokenInTransactionTest extends AbstractVaultFunctionalTestCas
             $message = 'not refused';
         } catch (OAuthException $refused) {
             $message = $refused->getMessage();
+        }
+
+        try {
+            // A rollback takes the count of a read back.
+            self::assertSame($before, $readsOf(), 'The client secret is not read');
         } finally {
             for ($i = 0; $i < $level; ++$i) {
                 $connection->rollBack();
@@ -85,7 +90,6 @@ final class RefreshTokenInTransactionTest extends AbstractVaultFunctionalTestCas
 
         self::assertStringContainsString('a database transaction is open', $message);
         self::assertSame(0, $this->requests);
-        self::assertSame($before, $readsOf(), 'The client secret is not read');
 
         // Afterwards the renewal works, and the vault holds the new token.
         self::assertSame('synthetic-access-1', $manager->getAccessToken($this->refreshConfig()));

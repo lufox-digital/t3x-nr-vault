@@ -188,8 +188,8 @@ final readonly class WorkspaceVersionLookup
     }
 
     /**
-     * The translations of a record that hold this identifier in one workspace,
-     * 0 for the live rows: as the whole value of $column, or with $embedded
+     * The translations of a record, and those that name it as their source, that
+     * hold this identifier in one workspace, 0 for the live rows: as the whole value of $column, or with $embedded
      * inside the XML of a FlexForm. Soft-deleted rows are included, as one can
      * come back from the recycler. A failing lookup throws.
      *
@@ -197,9 +197,10 @@ final readonly class WorkspaceVersionLookup
      */
     public function translationsHolding(string $table, string $column, string $identifier, int $parentUid, int $workspace, bool $embedded): array
     {
-        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string}}> $tca */
+        /** @var array<string, array{ctrl?: array{transOrigPointerField?: string, translationSource?: string}}> $tca */
         $tca     = $GLOBALS['TCA'] ?? [];
         $pointer = $tca[$table]['ctrl']['transOrigPointerField'] ?? '';
+        $source  = $tca[$table]['ctrl']['translationSource'] ?? '';
         if ($pointer === '' || $parentUid <= 0) {
             return [];
         }
@@ -211,7 +212,10 @@ final readonly class WorkspaceVersionLookup
             ->select('uid', $column, ...($aware ? ['t3ver_oid'] : []))
             ->from($table)
             ->where(
-                $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                $queryBuilder->expr()->or(
+                    $queryBuilder->expr()->eq($pointer, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                    $source === '' ? null : $queryBuilder->expr()->eq($source, $queryBuilder->createNamedParameter($parentUid, Connection::PARAM_INT)),
+                ),
                 $embedded
                     ? $queryBuilder->expr()->like($column, $queryBuilder->createNamedParameter('%' . $queryBuilder->escapeLikeWildcards($identifier) . '%'))
                     : $queryBuilder->expr()->eq($column, $queryBuilder->createNamedParameter($identifier)),

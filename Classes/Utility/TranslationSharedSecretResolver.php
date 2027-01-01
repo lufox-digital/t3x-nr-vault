@@ -15,6 +15,7 @@ use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 
 use function is_array;
 use function is_string;
+use function str_replace;
 
 /**
  * Which records share a vault secret with which.
@@ -109,6 +110,15 @@ final readonly class TranslationSharedSecretResolver
     public function isTranslation(string $table, int $uid): bool
     {
         return $this->resolveParentUid($table, $uid, []) > 0;
+    }
+
+    /**
+     * The XML of a FlexForm column with another identifier in each element that
+     * holds this one as its whole value, also as CDATA.
+     */
+    public static function replaceEmbeddedIdentifier(string $xml, string $identifier, string $replacement): string
+    {
+        return str_replace(['>' . $identifier . '<', '<![CDATA[' . $identifier . ']]>'], ['>' . $replacement . '<', $replacement], $xml);
     }
 
     /**

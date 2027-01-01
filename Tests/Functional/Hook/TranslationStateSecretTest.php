@@ -26,6 +26,7 @@ use function implode;
 use function is_scalar;
 use function is_string;
 use function preg_match;
+use function str_replace;
 
 /**
  * Several records of one translation group hold the same secret, and the state
@@ -280,6 +281,124 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * The parent is written first, when the stored state of the translation
+     * still says that it follows the parent.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aTranslationThatStopsToFollowInTheSaveOfAClearKeepsItsValue(string $table): void
+    {
+        [$parent, $shared] = $this->parentWithSecret($table);
+        $translation       = $this->translationOf($table, $parent, 'parent');
+
+        self::assertSame('', $this->process([$table => [
+            $parent      => $this->submitted($table, $shared, '', ''),
+            $translation => ['l10n_state' => [$this->fieldOf($table) => 'custom']],
+        ]]));
+
+        self::assertSame('', $this->identifierOf($table, $parent));
+        self::assertSame('the value', $this->valueOf($table, $translation));
+    }
+
+    /**
+     * Core refuses to hand the clear on to a record that the editor may not
+     * edit. It must not go on naming the deleted secret.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aClearOfTheSourceEmptiesAFollowerThatTheEditorMayNotEdit(string $table): void
+    {
+        $this->addWorkspace();
+        [$parent, $shared] = $this->parentWithSecret($table);
+        $source            = $this->translationOf($table, $parent, 'custom', 0, 1);
+        $follower          = $this->translationOf($table, $parent, 'source', $source);
+        self::assertSame('', $this->process([$table => [$source => $this->submitted($table, $shared, 'changed', 'checksum')]]));
+        $own = $this->identifierOf($table, $source);
+        self::assertSame($own, $this->identifierOf($table, $follower));
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertSame('', $this->process([$table => [$follower => ['title' => 'Changed']]]));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $version = $this->versionOf($table, $follower);
+        self::assertSame($own, $this->identifierOf($table, $version));
+        $this->allowEditor($table, $own);
+
+        $this->process([$table => [$source => $this->submitted($table, $own, '', '')]]);
+
+        $this->setUpBackendUser(1);
+        self::assertSame('', $this->identifierOf($table, $source));
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($own));
+        self::assertSame('', $this->identifierOf($table, $follower));
+        if ($table === self::TCA) {
+            self::assertSame('', $this->identifierOf($table, $version), 'Its workspace version');
+        }
+    }
+
+    /**
+     * An import can write the value as CDATA. Core does not write the
+     * translation, because the editor may not edit it.
+     */
+    #[Test]
+    public function aClearEmptiesATranslationThatHoldsTheIdentifierAsCdata(): void
+    {
+        [$parent, $shared] = $this->parentWithSecret(self::FLEX);
+        $this->getConnectionPool()->getConnectionForTable(self::FLEX)->update(self::FLEX, ['pid' => 1], ['uid' => $parent]);
+        $translation = $this->translationOf(self::FLEX, $parent, 'parent');
+        $this->writeAsCdata($translation, $shared);
+        $this->allowEditor(self::FLEX, $shared);
+
+        $this->process([self::FLEX => [$parent => $this->submitted(self::FLEX, $shared, '', '')]]);
+
+        $this->setUpBackendUser(1);
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($shared));
+        self::assertSame('', $this->identifierOf(self::FLEX, $translation));
+    }
+
+    #[Test]
+    public function aClearEmptiesAVersionThatHoldsTheIdentifierAsCdata(): void
+    {
+        $this->addWorkspace();
+        [$parent, $shared] = $this->parentWithSecret(self::FLEX);
+        $translation       = $this->translationOf(self::FLEX, $parent, 'custom');
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertSame('', $this->process([self::FLEX => [$parent => ['title' => 'Changed']]]));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $version = $this->versionOf(self::FLEX, $parent);
+        $this->writeAsCdata($version, $shared);
+
+        self::assertSame('', $this->process([self::FLEX => [$parent => $this->submitted(self::FLEX, $shared, '', '')]]));
+
+        self::assertSame('', $this->identifierOf(self::FLEX, $version));
+        self::assertSame('the value', $this->valueOf(self::FLEX, $translation));
+    }
+
+    /**
+     * The new secret cannot be stored: the field names what it held before.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aValueOfItsOwnThatCannotBeStoredLeavesTheSharedSecret(string $table): void
+    {
+        [$parent, $shared] = $this->parentWithSecret($table);
+        $translation       = $this->translationOf($table, $parent, 'custom');
+        $first             = $this->insert($table, ['title' => 'First value']);
+        $value             = $table === self::FLEX ? $this->flex('first') : 'first';
+        QueryRecordingMiddleware::refuse('/^INSERT\W+INTO\W+tx_nrvault_secret\W/i');
+
+        try {
+            $errors = $this->process([$table => [$translation => $this->submitted($table, $shared, 'own', 'checksum'), $first => [$this->fieldOf($table) => $value]]]);
+        } finally {
+            QueryRecordingMiddleware::$refusedPattern = null;
+        }
+
+        self::assertNotSame('', $errors);
+        self::assertSame(2, QueryRecordingMiddleware::$refusals);
+        self::assertSame($shared, $this->identifierOf($table, $translation));
+        self::assertSame('the value', $this->valueOf($table, $translation));
+        self::assertSame('the value', $this->valueOf($table, $parent));
+        self::assertSame('', $this->identifierOf($table, $first), 'A field without an earlier secret is empty again');
+    }
+
+    /**
      * Nobody holds the secret after the save, so it is deleted.
      */
     #[Test]
@@ -435,6 +554,15 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
         $pool->getConnectionForTable('be_users')->update('be_users', ['workspace_perms' => 1], ['uid' => 4]);
         $pool->getConnectionForTable('tx_nrvault_secret')->update('tx_nrvault_secret', ['owner_uid' => 4], ['identifier' => $identifier]);
         $this->setUpBackendUser(4);
+    }
+
+    private function writeAsCdata(int $uid, string $identifier): void
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::FLEX);
+        $xml        = $connection->select(['settings'], self::FLEX, ['uid' => $uid])->fetchOne();
+        self::assertIsString($xml);
+        $connection->update(self::FLEX, ['settings' => str_replace($identifier, '<![CDATA[' . $identifier . ']]>', $xml)], ['uid' => $uid]);
+        self::assertSame($identifier, $this->identifierOf(self::FLEX, $uid));
     }
 
     private function addWorkspace(): void

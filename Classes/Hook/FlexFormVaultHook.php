@@ -2217,6 +2217,10 @@ final class FlexFormVaultHook
                 $this->failureReporter->runChange(fn () => $this->vaultService->rotate($pending->identifier, $pending->value, 'FlexForm field updated'), $dataHandler, $table, $uid, $pending->flexField);
             }
         } catch (Throwable $e) {
+            if ($pending->isNew) {
+                $this->takeBackNewIdentifier($table, $uid, $pending);
+            }
+
             // One report for both channels: the flash message AND the
             // DataHandler log detail are replayed to the editor, so both must
             // carry the same correlation reference and neither the cause.
@@ -2250,6 +2254,24 @@ final class FlexFormVaultHook
                 'Vault Error',
                 ContextualFeedbackSeverity::ERROR,
             );
+        }
+    }
+
+    /**
+     * A new secret was not stored: its element names again what it held before.
+     * Only the XML that was read is replaced, so a later write stays.
+     */
+    private function takeBackNewIdentifier(string $table, int $uid, FlexFormPendingSecret $pending): void
+    {
+        try {
+            $xml = $this->translationSharedSecretResolver->readColumn($table, $uid, $pending->flexField) ?? '';
+            $this->connectionPool->getConnectionForTable($table)->update(
+                $table,
+                [$pending->flexField => TranslationSharedSecretResolver::replaceEmbeddedIdentifier($xml, $pending->identifier, $pending->replacedIdentifier)],
+                ['uid' => $uid, $pending->flexField => $xml],
+            );
+        } catch (Throwable) {
+            // The caller reports that the value was not stored.
         }
     }
 
