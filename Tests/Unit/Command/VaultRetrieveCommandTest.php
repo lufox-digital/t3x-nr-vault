@@ -19,6 +19,7 @@ use Netresearch\NrVault\Tests\Unit\TestCase;
 use org\bovigo\vfs\vfsStream;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
@@ -180,6 +181,40 @@ final class VaultRetrieveCommandTest extends TestCase
 
         self::assertSame(1, $exitCode);
         self::assertStringContainsString('Retrieval failed', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * A script takes the standard output as the secret, so an error must not
+     * be on it.
+     *
+     * @param array<string, string> $arguments
+     */
+    #[Test]
+    #[DataProvider('failureProvider')]
+    public function keepsAnErrorOffTheStandardOutput(string|VaultException|null $result, array $arguments, bool $granted, string $message): void
+    {
+        $access = self::createStub(AccessControlServiceInterface::class);
+        $access->method('isGranted')->willReturn($granted);
+        $retrieve = $this->vaultService->method('retrieve');
+        $result instanceof VaultException ? $retrieve->willThrowException($result) : $retrieve->willReturn($result);
+        $tester = new CommandTester(new VaultRetrieveCommand($this->vaultService, $access));
+
+        $exitCode = $tester->execute(['identifier' => 'my-secret'] + $arguments, ['capture_stderr_separately' => true]);
+
+        self::assertSame(1, $exitCode);
+        self::assertSame('', $tester->getDisplay());
+        self::assertStringContainsString($message, $tester->getErrorOutput());
+    }
+
+    /**
+     * @return iterable<string, array{string|VaultException|null, array<string, string>, bool, string}>
+     */
+    public static function failureProvider(): iterable
+    {
+        yield 'no such secret' => [null, [], true, 'Secret not found: my-secret'];
+        yield 'refused by the vault' => [new VaultException('Retrieval failed'), [], true, 'Retrieval failed'];
+        yield 'permission missing' => ['value', [], false, 'Access denied'];
+        yield 'file not writable' => ['value', ['--output' => '/non/existent/directory/file.txt'], true, 'Failed to write to file'];
     }
 
     #[Test]

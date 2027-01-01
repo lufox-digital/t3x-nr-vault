@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Command;
 
+use Doctrine\DBAL\ConnectionException;
 use Netresearch\NrVault\Command\VaultListCommand;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\VaultException;
@@ -16,10 +17,12 @@ use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Tester\CommandTester;
+use Throwable;
 
 #[CoversClass(VaultListCommand::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -211,6 +214,64 @@ final class VaultListCommandTest extends TestCase
 
         self::assertSame(1, $exitCode);
         self::assertStringContainsString('Test error', $this->commandTester->getDisplay());
+    }
+
+    #[Test]
+    public function printsAnEmptyListInAMachineFormat(): void
+    {
+        $this->vaultService->method('list')->willReturn([]);
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame([], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame("identifier,owner_uid,created,updated,read_count,last_read\n", $this->commandTester->getDisplay(true));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * CSV has no place for an error, so the standard output stays empty.
+     */
+    #[Test]
+    #[DataProvider('failureProvider')]
+    public function keepsAnErrorOutOfTheMachineFormat(Throwable $failure): void
+    {
+        $this->vaultService->method('list')->willThrowException($failure);
+
+        self::assertSame(1, $this->commandTester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame(['error' => 'Test error'], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+
+        self::assertSame(1, $this->commandTester->execute(['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame('', $this->commandTester->getDisplay());
+        self::assertStringContainsString('Test error', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * @return iterable<string, array{Throwable}>
+     */
+    public static function failureProvider(): iterable
+    {
+        yield 'refused by the vault' => [new VaultException('Test error')];
+        yield 'database failed' => [new ConnectionException('Test error')];
+    }
+
+    /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAValueWithConsoleMarkupUnchanged(): void
+    {
+        $this->vaultService->method('list')->willReturn([
+            new SecretMetadata(identifier: 'a', ownerUid: 1, createdAt: 1, updatedAt: 1, readCount: 0, lastReadAt: null, description: '\<info>x</info>', version: 1),
+        ]);
+
+        $this->commandTester->execute(['--format' => 'json']);
+
+        self::assertStringContainsString('"description": "\\\\<info>x<\/info>"', $this->commandTester->getDisplay());
+        self::assertJson($this->commandTester->getDisplay());
     }
 
     #[Test]

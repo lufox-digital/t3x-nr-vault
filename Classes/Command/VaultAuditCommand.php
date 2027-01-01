@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Command;
 
 use DateTimeImmutable;
+use Doctrine\DBAL\Exception as DbalException;
 use Exception;
 use JsonException;
 use Netresearch\NrVault\Audit\AuditAction;
@@ -40,6 +41,7 @@ use TYPO3\CMS\Core\Database\ConnectionPool;
 
 use function assert;
 use function count;
+use function in_array;
 use function is_array;
 use function is_int;
 use function is_scalar;
@@ -227,13 +229,14 @@ final class VaultAuditCommand extends Command
 
         $readerUid = $this->configuration->getAuditReaderBeUserUid();
         if ($readerUid === 0) {
-            $io->error(
+            return $this->fail(
+                $input,
+                $output,
+                $io,
                 'No audit reader is configured. Set the nr_vault option "auditReaderBeUserUid" to a backend user '
                 . 'whose group carries the tx_nrvault:audit.view permission option (listing, --verify) or '
                 . 'tx_nrvault:audit.export (--export).',
             );
-
-            return Command::FAILURE;
         }
 
         try {
@@ -243,15 +246,11 @@ final class VaultAuditCommand extends Command
             );
         } catch (TechnicalActorException $e) {
             // Refused before the callable ran, so nothing has been read yet.
-            $io->error('The audit reader cannot be used: ' . $e->getMessage());
-
-            return Command::FAILURE;
+            return $this->fail($input, $output, $io, 'The audit reader cannot be used: ' . $e->getMessage());
         } catch (Throwable $e) {
             // Resolving the actor reads the database and can fail with something
             // other than a refusal; so can the work inside the scope.
-            $io->error('The audit log could not be read as the audit reader: ' . $e->getMessage());
-
-            return Command::FAILURE;
+            return $this->fail($input, $output, $io, 'The audit log could not be read as the audit reader: ' . $e->getMessage());
         }
 
         return is_int($exitCode) ? $exitCode : Command::FAILURE;
@@ -287,13 +286,11 @@ final class VaultAuditCommand extends Command
         // nothing at all.
         [$required, $operation] = $this->gate($resetAnchor, $verify, $exportFile, $verifyExportFile);
         if (!$this->accessControlService->isGranted($required)) {
-            $io->error(sprintf(
+            return $this->fail($input, $output, $io, sprintf(
                 'Access denied: the "%s" permission is required to %s.',
                 $required->value,
                 $operation,
             ));
-
-            return Command::FAILURE;
         }
 
         if ($resetAnchor) {
@@ -336,7 +333,7 @@ final class VaultAuditCommand extends Command
         try {
             $entries = $this->auditLogService->query($filters, $limit, 0);
 
-            if ($entries === []) {
+            if ($entries === [] && !in_array($format, ['json', 'csv'], true)) {
                 $io->info('No audit entries found');
 
                 return Command::SUCCESS;
@@ -344,17 +341,36 @@ final class VaultAuditCommand extends Command
 
             // Output to console
             match ($format) {
-                'json'  => $output->writeln(json_encode($entries, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR)),
+                'json'  => $output->writeln(json_encode($entries, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW),
                 'csv'   => $this->outputCsv($output, $entries),
                 default => $this->outputTable($io, $entries),
             };
 
             return Command::SUCCESS;
-        } catch (VaultException $e) {
-            $io->error($e->getMessage());
-
-            return Command::FAILURE;
+        } catch (DbalException|VaultException $e) {
+            return $this->fail($input, $output, $io, $e->getMessage());
         }
+    }
+
+    /**
+     * Report a failure in the format of the listing. CSV has no place for an
+     * error, so its standard output stays empty. The other modes print text in
+     * every format.
+     */
+    private function fail(InputInterface $input, OutputInterface $output, SymfonyStyle $io, string $message): int
+    {
+        $listing = $input->getOption('verify') === false
+            && $input->getOption('reset-anchor') === false
+            && $this->exportTarget($input) === null
+            && $this->verifyExportTarget($input) === null;
+
+        match ($listing ? $input->getOption('format') : null) {
+            'json'  => $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW),
+            'csv'   => $io->getErrorStyle()->error($message),
+            default => $io->error($message),
+        };
+
+        return Command::FAILURE;
     }
 
     /**
@@ -632,7 +648,7 @@ final class VaultAuditCommand extends Command
                 CsvFormulaSanitizer::escapeField($entry->actorType),
                 CsvFormulaSanitizer::escapeField($entry->ipAddress),
                 CsvFormulaSanitizer::escapeField($entry->entryHash),
-            ));
+            ), OutputInterface::OUTPUT_RAW);
         }
     }
 

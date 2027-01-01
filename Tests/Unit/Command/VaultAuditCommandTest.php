@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Command;
 
+use Doctrine\DBAL\ConnectionException;
 use Netresearch\NrVault\Audit\AuditChainAnchorStoreInterface;
 use Netresearch\NrVault\Audit\AuditLogEntry;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -33,6 +34,7 @@ use ReflectionMethod;
 use RuntimeException;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Tester\CommandTester;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
@@ -367,6 +369,76 @@ final class VaultAuditCommandTest extends TestCase
     }
 
     #[Test]
+    public function printsAnEmptyListInAMachineFormat(): void
+    {
+        $this->auditLogService->method('query')->willReturn([]);
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame([], json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+
+        self::assertSame(0, $this->commandTester->execute(['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame("timestamp,secret_identifier,action,success,actor_username,actor_type,ip_address,entry_hash\n", $this->commandTester->getDisplay(true));
+        self::assertSame('', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * CSV has no place for an error, so the standard output stays empty.
+     *
+     * @param array<string, bool>   $arguments
+     * @param list<VaultPermission> $granted
+     */
+    #[Test]
+    #[DataProvider('failedListingProvider')]
+    public function keepsAnErrorOutOfTheMachineFormat(array $arguments, array $granted, int $readerUid, string $message, ?Throwable $failure = null): void
+    {
+        $this->grantedPermissions = $granted;
+        $this->auditLogService->method('query')->willThrowException($failure ?? new VaultException('Audit query failed'));
+        $configuration = self::createStub(ExtensionConfigurationInterface::class);
+        $configuration->method('getAuditReaderBeUserUid')->willReturn($readerUid);
+        $actorContext = self::createStub(TechnicalActorContextInterface::class);
+        $actorContext->method('runAs')->willThrowException(new RuntimeException('database unavailable'));
+        $tester = new CommandTester($this->createCommandWith($configuration, $actorContext));
+
+        self::assertSame(1, $tester->execute($arguments + ['--format' => 'json'], ['capture_stderr_separately' => true]));
+        $document = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($document);
+        self::assertSame(['error'], array_keys($document));
+        self::assertIsString($document['error']);
+        self::assertStringContainsString($message, $document['error']);
+        self::assertSame('', $tester->getErrorOutput());
+
+        self::assertSame(1, $tester->execute($arguments + ['--format' => 'csv'], ['capture_stderr_separately' => true]));
+        self::assertSame('', $tester->getDisplay());
+        self::assertStringContainsString($message, $this->collapseWhitespace($tester->getErrorOutput()));
+    }
+
+    /**
+     * @return iterable<string, array{0: array<string, bool>, 1: list<VaultPermission>, 2: int, 3: string, 4?: Throwable}>
+     */
+    public static function failedListingProvider(): iterable
+    {
+        yield 'query failed' => [[], [VaultPermission::AuditView], 0, 'Audit query failed'];
+        yield 'database failed' => [[], [VaultPermission::AuditView], 0, 'no such table', new ConnectionException('no such table')];
+        yield 'permission missing' => [[], [], 0, 'Access denied: the "audit.view" permission is required'];
+        yield 'no reader configured' => [['--as-audit-reader' => true], [], 0, 'No audit reader is configured.'];
+        yield 'reader not usable' => [['--as-audit-reader' => true], [], 6, 'could not be read as the audit reader: database unavailable'];
+    }
+
+    /**
+     * The other modes report to a person; `--format` selects the file format
+     * of `--export` there.
+     */
+    #[Test]
+    public function aRefusedExportIsReportedAsTextInEveryFormat(): void
+    {
+        $this->grantedPermissions = [];
+
+        self::assertSame(1, $this->commandTester->execute(['--export' => self::EXPORT_PATH, '--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertStringContainsString('[ERROR] Access denied: the "audit.export" permission', $this->normalizedDisplay());
+    }
+
+    #[Test]
     public function outputsTableFormat(): void
     {
         $entry = AuditLogEntry::fromDatabaseRow([
@@ -428,6 +500,27 @@ final class VaultAuditCommandTest extends TestCase
         $display = $this->commandTester->getDisplay();
         self::assertJson($display);
         self::assertStringContainsString('"secretIdentifier": "json-test"', $display);
+    }
+
+    /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAValueWithConsoleMarkupUnchanged(): void
+    {
+        $this->auditLogService->method('query')->willReturn([
+            AuditLogEntry::fromDatabaseRow(['uid' => 1, 'crdate' => 1, 'secret_identifier' => 'a', 'action' => 'read', 'success' => 1, 'actor_username' => '\<info>x</info>', 'context' => '{}']),
+        ]);
+
+        $this->commandTester->execute(['--format' => 'json']);
+        $rows = json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($rows);
+        self::assertIsArray($rows[0]);
+        self::assertSame('\<info>x</info>', $rows[0]['actorUsername']);
+
+        $this->commandTester->execute(['--format' => 'csv']);
+        self::assertStringContainsString(',\<info>x</info>,', $this->commandTester->getDisplay());
     }
 
     #[Test]

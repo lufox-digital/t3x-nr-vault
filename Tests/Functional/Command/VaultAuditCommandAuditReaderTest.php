@@ -102,11 +102,10 @@ final class VaultAuditCommandAuditReaderTest extends AbstractVaultFunctionalTest
         $tester = $this->executeAudit(['--as-audit-reader' => true, '--format' => 'json']);
 
         self::assertSame(Command::FAILURE, $tester->getStatusCode());
-        self::assertStringContainsString(
-            'Access denied: the "audit.view" permission is required to read the audit log.',
-            $this->normalize($tester),
+        self::assertSame(
+            ['error' => 'Access denied: the "audit.view" permission is required to read the audit log.'],
+            json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR),
         );
-        self::assertStringNotContainsString($this->seededIdentifier, $tester->getDisplay());
     }
 
     #[Test]

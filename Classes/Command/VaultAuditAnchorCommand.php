@@ -167,7 +167,7 @@ final class VaultAuditAnchorCommand extends Command
                 'anchor'       => $anchor->toArray(),
                 'enabledSinks' => $enabledSinks,
                 'published'    => $published,
-            ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+            ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
             return;
         }
@@ -183,7 +183,7 @@ final class VaultAuditAnchorCommand extends Command
     private function fail(SymfonyStyle $io, OutputInterface $output, bool $json, string $message): void
     {
         if ($json) {
-            $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+            $output->writeln(json_encode(['error' => $message], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
             return;
         }

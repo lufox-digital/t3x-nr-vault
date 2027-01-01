@@ -101,6 +101,31 @@ final class VaultInitCommandTest extends TestCase
         self::assertStringContainsString('Store this key securely', $display);
     }
 
+    /**
+     * The line can be evaluated by a shell, so nothing else is on the
+     * standard output.
+     */
+    #[Test]
+    public function printsOnlyTheExportLineForAShell(): void
+    {
+        $exitCode = $this->commandTester->execute(['--env' => true], ['capture_stderr_separately' => true]);
+
+        self::assertSame(0, $exitCode);
+        self::assertMatchesRegularExpression('~\Aexport TYPO3_VAULT_MASTER_KEY="[A-Za-z0-9+/]{43}="\n\z~', $this->commandTester->getDisplay(true));
+        self::assertStringContainsString('Add the following to your environment', $this->commandTester->getErrorOutput());
+        self::assertStringContainsString('Store this key securely', $this->commandTester->getErrorOutput());
+    }
+
+    #[Test]
+    public function keepsARefusalOffTheStandardOutputForAShell(): void
+    {
+        $exitCode = $this->commandTester->execute(['--env' => true, '--output' => __FILE__], ['capture_stderr_separately' => true]);
+
+        self::assertSame(1, $exitCode);
+        self::assertSame('', $this->commandTester->getDisplay());
+        self::assertStringContainsString('Master key already exists', $this->commandTester->getErrorOutput());
+    }
+
     #[Test]
     public function generatesKeyToFile(): void
     {

@@ -264,6 +264,21 @@ final class VaultDoctorCommandTest extends TestCase
         self::assertStringContainsString(self::CONTAINER_FAILURE_MESSAGE, $payload['error']);
     }
 
+    /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAnErrorWithConsoleMarkupUnchanged(): void
+    {
+        $doctor = self::createStub(VaultDoctorServiceInterface::class);
+        $doctor->method('run')->willThrowException(new RuntimeException('\<info>x</info>'));
+        $tester = new CommandTester(new VaultDoctorCommand($doctor));
+
+        self::assertSame(2, $tester->execute(['--format' => 'json']));
+        self::assertSame(['error' => '\<info>x</info>', 'exitCode' => 2], $this->decode($tester->getDisplay()));
+    }
+
     #[Test]
     public function theControlRatioIsReported(): void
     {

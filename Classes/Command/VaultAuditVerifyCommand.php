@@ -185,7 +185,7 @@ final class VaultAuditVerifyCommand extends Command
                 $output->writeln(json_encode(
                     ['valid' => false, 'error' => $e->getMessage()],
                     JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR,
-                ));
+                ), OutputInterface::OUTPUT_RAW);
             } else {
                 $io->error('Audit integrity verification could not run: ' . $e->getMessage());
             }
@@ -204,7 +204,7 @@ final class VaultAuditVerifyCommand extends Command
                     'enabledSinks' => $this->sinkRegistry->getEnabledSinkIdentifiers(),
                 ],
                 JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR,
-            ));
+            ), OutputInterface::OUTPUT_RAW);
 
             return $failed ? Command::FAILURE : Command::SUCCESS;
         }
@@ -235,7 +235,7 @@ final class VaultAuditVerifyCommand extends Command
             $output->writeln(json_encode(
                 ['valid' => false, 'error' => $message],
                 JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR,
-            ));
+            ), OutputInterface::OUTPUT_RAW);
 
             return;
         }

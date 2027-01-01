@@ -195,6 +195,22 @@ final class VaultAuditVerifyCommandTest extends TestCase
     }
 
     /**
+     * Console markup in a value is data here: the formatter would drop
+     * "<info>" and the backslash in front of "<", which breaks the document.
+     */
+    #[Test]
+    public function printsAnErrorWithConsoleMarkupUnchanged(): void
+    {
+        $this->anchorService->method('verify')->willThrowException(new RuntimeException('\<info>x</info>'));
+
+        self::assertSame(Command::FAILURE, $this->commandTester->execute(['--format' => 'json']));
+        self::assertSame(
+            ['valid' => false, 'error' => '\<info>x</info>'],
+            json_decode($this->commandTester->getDisplay(), true, 512, JSON_THROW_ON_ERROR),
+        );
+    }
+
+    /**
      * `--tamper-only` downgrades configuration findings to warnings. It must
      * not downgrade a refusal — that is not a finding about the chain.
      */

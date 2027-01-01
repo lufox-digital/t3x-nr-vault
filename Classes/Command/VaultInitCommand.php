@@ -78,6 +78,8 @@ final class VaultInitCommand extends Command
         $outputFileOption = $input->getOption('output');
         $outputFile       = is_string($outputFileOption) ? $outputFileOption : null;
         $outputEnv        = $input->getOption('env');
+        // With --env the standard output is the line for the shell.
+        $text = $outputEnv !== false ? $io->getErrorStyle() : $io;
 
         if ($outputFile === null && $outputEnv === false) {
             $outputFile = $this->resolveDefaultOutputFile();
@@ -85,7 +87,7 @@ final class VaultInitCommand extends Command
 
         // Check if key already exists
         if ($outputFile !== null && $outputFile !== '' && file_exists($outputFile) && !$input->getOption('force')) {
-            $io->error(sprintf(
+            $text->error(sprintf(
                 'Master key already exists at: %s' . PHP_EOL
                 . 'Use --force to overwrite (WARNING: existing secrets will become unrecoverable)',
                 $outputFile,
@@ -100,11 +102,9 @@ final class VaultInitCommand extends Command
         if ($outputEnv !== false) {
             // Output as environment variable format
             $encoded = sodium_bin2base64($masterKey, SODIUM_BASE64_VARIANT_ORIGINAL);
-            $io->writeln('Add the following to your environment:');
-            $io->newLine();
+            $text->writeln('Add the following to your environment:');
             $io->writeln(sprintf('export TYPO3_VAULT_MASTER_KEY="%s"', $encoded));
-            $io->newLine();
-            $io->warning('Store this key securely! It cannot be recovered if lost.');
+            $text->warning('Store this key securely! It cannot be recovered if lost.');
         } else {
             $writeResult = $this->writeMasterKeyToFile($io, $outputFile ?? '', $masterKey);
             if ($writeResult !== Command::SUCCESS) {

@@ -596,8 +596,8 @@ Retrieve a secret value:
 
    vendor/bin/typo3 vault:retrieve stripe_api_key
 
-   # Quiet mode for scripting
-   API_KEY=$(vendor/bin/typo3 vault:retrieve -q stripe_api_key)
+   # For use in scripts (-q would suppress the value)
+   API_KEY=$(vendor/bin/typo3 vault:retrieve --no-newline stripe_api_key)
 
 .. _usage-cli-vault-list:
 
