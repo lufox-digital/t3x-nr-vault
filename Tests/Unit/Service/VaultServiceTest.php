@@ -620,14 +620,43 @@ final class VaultServiceTest extends TestCase
     }
 
     #[Test]
-    public function metadataThatJsonCannotHoldIsAChangeOfEmptyMetadata(): void
+    public function aNewValueNeedsNoManagePolicyWhenTheStoredMetadataCannotBeWrittenBack(): void
     {
-        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42));
-        $this->adapter->expects(self::never())->method('store');
-        $this->expectException(AccessDeniedException::class);
-        $this->expectExceptionMessageToContain('missing secret.manage_policy permission');
+        $this->adapter->method('retrieve')->willReturn($this->createSecretEntity('policyFields', uid: 42, metadata: ['weight' => INF]));
+        $this->encryptionService->method('encrypt')->willReturn(new EncryptedData('enc', 'dek', 'n1', 'n2', 'cs'));
+        $this->adapter->expects(self::once())->method('store')->willReturnArgument(0);
 
-        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', ['metadata' => ['weight' => INF]]);
+        $this->serviceGranting(VaultPermission::SecretRotate)->store('policyFields', 'new-value', ['description' => 'new']);
+    }
+
+    /**
+     * An external adapter writes the value before the row, so the service
+     * refuses such metadata before it calls the adapter.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[Test]
+    #[DataProvider('unstorableMetadataProvider')]
+    public function metadataThatJsonCannotHoldNeverReachesTheAdapter(array $options, bool $exists): void
+    {
+        $this->adapter->method('retrieve')->willReturn($exists ? $this->createSecretEntity('policyFields', uid: 42) : null);
+        $this->encryptionService->expects(self::never())->method('encrypt');
+        $this->adapter->expects(self::never())->method('store');
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessageToContain('the entry "weight" cannot be stored as JSON');
+
+        $this->serviceGranting(VaultPermission::SecretRotate, VaultPermission::SecretManagePolicy)->store('policyFields', 'new-value', $options);
+    }
+
+    /**
+     * @return iterable<string, array{array<string, mixed>, bool}>
+     */
+    public static function unstorableMetadataProvider(): iterable
+    {
+        yield 'replaced' => [['metadata' => ['weight' => INF]], true];
+        yield 'merged' => [['mergeMetadata' => ['weight' => INF]], true];
+        yield 'new secret' => [['metadata' => ['weight' => INF]], false];
+        yield 'new secret, merged' => [['mergeMetadata' => ['weight' => INF]], false];
     }
 
     /**
@@ -642,7 +671,6 @@ final class VaultServiceTest extends TestCase
         yield 'another number, merged' => [['mergeMetadata' => ['weight' => 1.5]], true];
         yield 'a text instead of the number' => [['mergeMetadata' => ['weight' => '1']], true];
         yield 'a number instead of the text' => [['mergeMetadata' => ['label' => 1]], true];
-        yield 'a value that JSON cannot hold' => [['mergeMetadata' => ['weight' => INF]], true];
     }
 
     /**

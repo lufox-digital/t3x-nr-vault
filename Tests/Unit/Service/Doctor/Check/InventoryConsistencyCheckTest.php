@@ -62,11 +62,12 @@ final class InventoryConsistencyCheckTest extends TestCase
         $findings = $this->check([0, 0, 0])->run($this->doctorContext(SecurityProfile::Standard));
 
         self::assertSame(
-            ['inventory.missing_secrets', 'inventory.orphan_permissions'],
+            ['inventory.missing_secrets', 'inventory.orphan_permissions', 'inventory.unreadable_metadata'],
             $this->findingIds($findings),
         );
         $this->assertFindingSeverity(FindingSeverity::Pass, $findings, 'inventory.missing_secrets');
         $this->assertFindingSeverity(FindingSeverity::Pass, $findings, 'inventory.orphan_permissions');
+        $this->assertFindingSeverity(FindingSeverity::Pass, $findings, 'inventory.unreadable_metadata');
     }
 
     /**
@@ -123,7 +124,7 @@ final class InventoryConsistencyCheckTest extends TestCase
 
         $findings = (new InventoryConsistencyCheck($pool))->run($this->doctorContext(SecurityProfile::Standard));
 
-        foreach (['inventory.missing_secrets', 'inventory.orphan_permissions'] as $id) {
+        foreach (['inventory.missing_secrets', 'inventory.orphan_permissions', 'inventory.unreadable_metadata'] as $id) {
             $finding = $this->findingById($findings, $id);
             self::assertSame(FindingSeverity::Warning, $finding->severity, $id);
             self::assertNotSame('', (string) ($finding->details['error'] ?? ''));
@@ -194,6 +195,8 @@ final class InventoryConsistencyCheckTest extends TestCase
         $queryBuilder->method('count')->willReturnSelf();
         $queryBuilder->method('selectLiteral')->willReturnSelf();
         $queryBuilder->method('from')->willReturnSelf();
+        $queryBuilder->method('select')->willReturnSelf();
+        $queryBuilder->method('orderBy')->willReturnSelf();
         $queryBuilder->method('leftJoin')->willReturnSelf();
         $queryBuilder->method('where')->willReturnSelf();
         $queryBuilder->method('executeQuery')->willReturnCallback($execute);

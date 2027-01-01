@@ -1,0 +1,3 @@
+- Metadata that cannot be stored as JSON (`INF`, `NAN`, text that is not UTF-8, more than 511 levels of nesting) is refused with a `ValidationException` that names the entry, and the secret stays as it was. Before, the call reported success and emptied the metadata of the secret, the link to its record included.
+- A write that does not change the metadata of a secret, such as a rotation of its value or of the master key, leaves the stored text of the metadata as it is.
+- The record form of a secret refuses text in the field "Custom Metadata" that is no JSON object, and names the field. Before, it was saved, read as empty, and lost with the next change.

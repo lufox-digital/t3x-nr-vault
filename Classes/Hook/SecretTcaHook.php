@@ -24,6 +24,7 @@ use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use Netresearch\NrVault\Utility\RecordId;
+use Netresearch\NrVault\Utility\SecretMetadataJson;
 use Throwable;
 use TYPO3\CMS\Backend\Utility\BackendUtility;
 use TYPO3\CMS\Core\Database\Connection;
@@ -426,6 +427,13 @@ final class SecretTcaHook
         // resolve through different reads, so this closes the case where they
         // disagree rather than trusting one of them for both.
         if (!$this->enforcePrivilegedColumnPolicy($fieldArray, $id, $dataHandler)) {
+            $fieldArray = null;
+
+            return;
+        }
+
+        // After the policy, which drops metadata this user may not change.
+        if (!$this->isMetadataAcceptable($fieldArray, $id, $dataHandler)) {
             $fieldArray = null;
 
             return;
@@ -1890,6 +1898,43 @@ final class SecretTcaHook
 
             return false;
         }
+    }
+
+    /**
+     * Metadata must be a JSON object that the vault can read and write back.
+     * Any other text reads as empty, and the next change of the metadata would
+     * lose the link to the record. Text that the record holds already passes,
+     * because the form submits it with an edit of any other field.
+     *
+     * @param array<string, mixed> $fieldArray
+     */
+    private function isMetadataAcceptable(array $fieldArray, string|int $id, DataHandler $dataHandler): bool
+    {
+        $submitted = $fieldArray['metadata'] ?? '';
+        $text      = is_scalar($submitted) ? str_replace("\r\n", "\n", trim((string) $submitted)) : null;
+        if ($text !== null && SecretMetadataJson::isReadableObject($text)) {
+            return true;
+        }
+
+        $uid = RecordId::isNew($id) ? 0 : (int) $id;
+        if ($text !== null) {
+            $stored = $uid === 0 ? null : ($this->readRecord($uid, ['metadata'])['metadata'] ?? null);
+            if (is_string($stored) && $text === str_replace("\r\n", "\n", trim($stored))) {
+                return true;
+            }
+        }
+
+        /** @phpstan-ignore method.internal */
+        $dataHandler->log(
+            self::TABLE,
+            $uid,
+            $uid === 0 ? 1 : 2,
+            null,
+            1,
+            'The field "Custom Metadata" must hold a JSON object with values that JSON can store, for example {"note": "text"}. Nothing was saved.',
+        );
+
+        return false;
     }
 
     /**

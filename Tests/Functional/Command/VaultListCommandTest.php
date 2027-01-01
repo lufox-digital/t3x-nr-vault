@@ -82,6 +82,54 @@ final class VaultListCommandTest extends AbstractVaultFunctionalTestCase
         }
     }
 
+    /**
+     * One secret with metadata that JSON cannot hold stays in the list, without
+     * the metadata, and the others are printed as they are.
+     */
+    #[Test]
+    public function aSecretWithUnprintableMetadataDoesNotBreakTheJsonList(): void
+    {
+        $vaultService = $this->get(VaultServiceInterface::class);
+        foreach (['list_first', 'list_middle', 'list_third'] as $identifier) {
+            $vaultService->store($identifier, 'value', ['metadata' => ['note' => $identifier]]);
+        }
+
+        $description = $this->textBeyondUtf8('tx_nrvault_secret');
+        $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret')
+            ->update('tx_nrvault_secret', ['metadata' => '{"note":"hidden-note","weight":1e999}', 'description' => $description['text']], ['identifier' => 'list_middle']);
+        $tester = new CommandTester($this->get(VaultListCommand::class));
+
+        $exitCode = $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]);
+
+        self::assertSame(0, $exitCode);
+        $rows = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($rows);
+        self::assertCount(3, $rows);
+        self::assertSame($description['printed'], array_column($rows, 'description', 'identifier')['list_middle']);
+        $metadata = array_column($rows, 'metadata', 'identifier');
+        ksort($metadata);
+        self::assertSame([
+            'list_first'  => ['note' => 'list_first'],
+            'list_middle' => null,
+            'list_third'  => ['note' => 'list_third'],
+        ], $metadata);
+
+        $errors = (string) preg_replace('/\s+/', ' ', $tester->getErrorOutput());
+        self::assertStringContainsString($description['isUnprintable'] ? 'list_middle (description, metadata)' : 'list_middle (metadata)', $errors);
+        self::assertStringNotContainsString('list_first', $errors);
+        self::assertStringNotContainsString('hidden-note', $errors);
+    }
+
+    #[Test]
+    public function aListThatJsonCanHoldPrintsNothingOnTheErrorOutput(): void
+    {
+        $this->get(VaultServiceInterface::class)->store('list_first', 'value', ['metadata' => ['note' => 'x']]);
+        $tester = new CommandTester($this->get(VaultListCommand::class));
+
+        self::assertSame(0, $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]));
+        self::assertSame('', $tester->getErrorOutput());
+    }
+
     #[Test]
     public function listCommandWithCsvFormatOutputsCsvHeader(): void
     {

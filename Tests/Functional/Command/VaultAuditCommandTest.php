@@ -121,6 +121,62 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * An entry with values that JSON cannot hold stays in the list and says
+     * which values are changed; the others are printed as they are.
+     */
+    #[Test]
+    public function anEntryWithUnprintableValuesDoesNotBreakTheJsonList(): void
+    {
+        $uid    = $this->seedUnprintableEntry();
+        $tester = new CommandTester($this->get(VaultAuditCommand::class));
+
+        $exitCode = $tester->execute(['--format' => 'json'], ['capture_stderr_separately' => true]);
+
+        self::assertSame(Command::SUCCESS, $exitCode);
+        $rows = json_decode($tester->getDisplay(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($rows);
+        self::assertCount($this->countAuditEntries(), $rows);
+        $userName = $this->textBeyondUtf8(self::AUDIT_TABLE);
+        $changed  = $userName['isUnprintable'] ? ['actorUsername', 'context'] : ['context'];
+        self::assertSame($userName['printed'], array_column($rows, 'actorUsername', 'uid')[$uid]);
+        self::assertNull(array_column($rows, 'context', 'uid')[$uid]);
+        self::assertSame([$uid => $changed], array_column($rows, 'unprintable', 'uid'));
+
+        $errors = (string) preg_replace('/\s+/', ' ', $tester->getErrorOutput());
+        self::assertStringContainsString('uid ' . $uid . ' (' . implode(', ', $changed) . ')', $errors);
+        self::assertStringNotContainsString('hidden-note', $errors);
+    }
+
+    /**
+     * The export holds the stored context text, and the verification makes the
+     * same replacement, so the file verifies.
+     */
+    #[Test]
+    public function anEntryWithUnprintableValuesDoesNotBreakTheExport(): void
+    {
+        $uid  = $this->seedUnprintableEntry();
+        $file = $this->instancePath . '/unprintable-audit-export.json';
+
+        try {
+            $tester = $this->executeAudit(['--export' => $file]);
+            self::assertSame(Command::SUCCESS, $tester->getStatusCode(), $tester->getDisplay());
+            $document = json_decode((string) file_get_contents($file), true, 512, JSON_THROW_ON_ERROR);
+            self::assertIsArray($document);
+            self::assertIsArray($document['rows']);
+            self::assertSame($this->textBeyondUtf8(self::AUDIT_TABLE)['printed'], array_column($document['rows'], 'actor_username', 'uid')[$uid]);
+            self::assertSame('{"note":"hidden-note","weight":1e999}', array_column($document['rows'], 'context', 'uid')[$uid]);
+
+            $verify = $this->executeAudit(['--verify-export' => $file]);
+            self::assertSame(Command::SUCCESS, $verify->getStatusCode(), $verify->getDisplay());
+        } finally {
+            if (file_exists($file)) {
+                // nosemgrep: php.lang.security.unlink-use.unlink-use - test-owned path
+                unlink($file);
+            }
+        }
+    }
+
+    /**
      * `audit.view` is not `audit.export`: reading the log in the terminal and
      * carrying an unchained copy of it off the installation are different acts.
      */
@@ -254,6 +310,25 @@ final class VaultAuditCommandTest extends AbstractVaultFunctionalTestCase
             $this->countAuditEntries(AuditAction::AuditAnchorReset->value),
             'The reset must be recorded in the chain it clears the anchor of.',
         );
+    }
+
+    /**
+     * An entry with values that JSON cannot hold, and a plain one after it.
+     */
+    private function seedUnprintableEntry(): int
+    {
+        $identifier = $this->seedAuditEntry();
+        $connection = $this->getConnectionPool()->getConnectionForTable(self::AUDIT_TABLE);
+        $connection->update(
+            self::AUDIT_TABLE,
+            ['actor_username' => $this->textBeyondUtf8(self::AUDIT_TABLE)['text'], 'context' => '{"note":"hidden-note","weight":1e999}'],
+            ['secret_identifier' => $identifier],
+        );
+        $this->seedAuditEntry();
+        $uid = $connection->select(['uid'], self::AUDIT_TABLE, ['secret_identifier' => $identifier])->fetchOne();
+        self::assertIsNumeric($uid);
+
+        return (int) $uid;
     }
 
     /**

@@ -236,7 +236,9 @@ Options
 --format=FORMAT
    Output format: table (default), json, csv. No short form. With ``json`` the
    standard output holds one JSON list, ``[]`` when there are no secrets; an
-   error gives an object with the key ``error`` instead and exit code 1. With
+   error gives an object with the key ``error`` instead and exit code 1.
+   Metadata that JSON cannot hold is ``null`` in the list, and the error output
+   names the secret; the exit code stays 0. With
    ``csv`` it always starts with the header line; an error goes to the error
    output, the standard output stays empty, and the exit code is 1.
 
@@ -398,8 +400,13 @@ Options
    Output format of the listing: ``table`` (default), ``json``, ``csv``. With
    ``json`` the standard output holds one JSON list, ``[]`` when no entry
    matches; an error gives an object with the key ``error`` instead and exit
-   code 1. With ``csv`` it always starts with the header line; an error goes to
-   the error output, the standard output stays empty, and the exit code is 1.
+   code 1. An entry with a value that JSON cannot hold has the additional key
+   ``unprintable`` with the names of these values: text that is not UTF-8 gets
+   the replacement character, any other value is ``null``. The error output
+   names the ``uid`` of the entry; the exit code stays 0. The JSON downloads of
+   the audit module use the same key. With ``csv`` it always starts with the
+   header line; an error goes to the error output, the standard output stays
+   empty, and the exit code is 1.
    ``--export`` writes ``json`` to its file unless ``csv`` is given. The messages
    of ``--export``, ``--verify``, ``--verify-export`` and ``--reset-anchor`` are
    text in every format; for a verification result as JSON use
@@ -1893,6 +1900,14 @@ inventory.orphan_permissions
    different moments. The opposite half — a secret whose permission rows are
    gone — cannot be detected from the data and locks legitimate users out; the
    restore procedure covers it with a non-admin read check.
+
+inventory.unreadable_metadata
+   The vault can read the metadata of every secret and write it back. Warning
+   with the count and the uids of up to 20 records otherwise. No identifier and
+   no content appears in the finding. Text that is neither a JSON object nor a
+   JSON list reads as empty, so the orphan cleanup does not see the link to the
+   record. An entry such as ``1e999`` can be read, but not written back.
+   Correct the field *Custom Metadata* of the record in the backend.
 
 environment.production_context
    ``Environment::getContext()`` is Production. *Pass* / *warning* — a

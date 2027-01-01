@@ -31,6 +31,7 @@ use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Utility\CsvFormulaSanitizer;
+use Netresearch\NrVault\Utility\JsonPrintableRow;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use TYPO3\CMS\Backend\Attribute\AsController;
@@ -316,7 +317,7 @@ final readonly class AuditController
         $response->getBody()->write(json_encode([
             'generatedAt' => gmdate('c'),
             'report'      => $report->toArray(),
-            'rows'        => $entries,
+            'rows'        => $this->printableRows($entries),
         ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
 
         /** @phpstan-ignore-next-line method.internalClass */
@@ -351,11 +352,10 @@ final readonly class AuditController
             return $this->exportAsCsv($entries);
         }
 
-        // JSON: AuditLogEntry implements JsonSerializable, encode directly
         /** @phpstan-ignore new.internalClass, method.internalClass */
         $response = new Response();
         /** @phpstan-ignore method.internalClass */
-        $response->getBody()->write(json_encode($entries, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        $response->getBody()->write(json_encode($this->printableRows($entries), JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
 
         /** @phpstan-ignore-next-line method.internalClass */
         return $response
@@ -632,6 +632,25 @@ final readonly class AuditController
         }
 
         return null;
+    }
+
+    /**
+     * An entry with a value that JSON cannot hold stays in the file and names
+     * the changed values in "unprintable", as in `vault:audit --format=json`.
+     *
+     * @param array<int, AuditLogEntry> $entries
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function printableRows(array $entries): array
+    {
+        $rows = [];
+        foreach ($entries as $entry) {
+            [$row, $names] = JsonPrintableRow::from($entry->jsonSerialize());
+            $rows[]        = $names === [] ? $row : $row + ['unprintable' => $names];
+        }
+
+        return $rows;
     }
 
     /**

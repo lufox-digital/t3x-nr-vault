@@ -18,6 +18,7 @@ use Netresearch\NrVault\Domain\Model\Secret;
 use Netresearch\NrVault\Exception\ConcurrentModificationException;
 use Netresearch\NrVault\Exception\SecretAlreadyExistsException;
 use Netresearch\NrVault\Utility\OvertakenTransaction;
+use Netresearch\NrVault\Utility\SecretMetadataJson;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
@@ -336,7 +337,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      * Set a record's metadata, addressed by UID.
      *
      * The `metadata` counterpart of {@see setHidden()}: one UPDATE of that
-     * column and `tstamp`. `json_encode()` is the same serialisation
+     * column and `tstamp`. `SecretMetadataJson` is the same serialisation
      * {@see Secret::toDatabaseRow()} applies, so a row written here is
      * indistinguishable from one written by a full save.
      *
@@ -344,7 +345,7 @@ final readonly class SecretRepository implements SecretRepositoryInterface
      */
     public function setMetadata(int $uid, array $metadata): void
     {
-        $this->advance($uid, ['metadata' => json_encode($metadata)]);
+        $this->advance($uid, ['metadata' => SecretMetadataJson::encode($metadata)]);
     }
 
     public function delete(Secret $secret): void
