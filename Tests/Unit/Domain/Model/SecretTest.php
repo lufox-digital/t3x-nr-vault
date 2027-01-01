@@ -1431,4 +1431,32 @@ final class SecretTest extends TestCase
 
         (new Secret(identifier: 'ext'))->withEnvelope('ct', 'dek', 'dn', 'vn', 'sum', 2, 'rot13');
     }
+
+    /**
+     * PHP reads 1e999 and cannot write it back. Such a row can still be read
+     * and written, as long as the write does not touch the metadata.
+     */
+    #[Test]
+    public function anUpdateLeavesOutMetadataThatIsAsItWasRead(): void
+    {
+        $secret = Secret::fromDatabaseRow(['uid' => 1, 'identifier' => 'a', 'description' => 'old', 'metadata' => '{"weight":1e999}']);
+
+        $row = $secret->withUid(2)->toChangedRow();
+
+        self::assertArrayNotHasKey('metadata', $row);
+        self::assertArrayNotHasKey('description', $row);
+        self::assertArrayHasKey('value_checksum', $row);
+        self::assertSame('{"weight":5}', $secret->withMetadata(['weight' => 5])->toChangedRow()['metadata'] ?? null);
+    }
+
+    #[Test]
+    public function anUpdateRefusesChangedMetadataThatJsonCannotHold(): void
+    {
+        $secret = Secret::fromDatabaseRow(['uid' => 1, 'identifier' => 'a', 'metadata' => '{"weight":1}']);
+
+        $this->expectException(ValidationException::class);
+        $this->expectExceptionMessageToContain('the entry "weight" cannot be stored as JSON');
+
+        $secret->withMetadata(['weight' => INF])->toChangedRow();
+    }
 }

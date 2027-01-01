@@ -48,6 +48,7 @@ use Netresearch\NrVault\Http\VaultHttpClientInterface;
 use Netresearch\NrVault\Security\AccessControlServiceInterface;
 use Netresearch\NrVault\Security\VaultPermission;
 use Netresearch\NrVault\Utility\IdentifierValidator;
+use Netresearch\NrVault\Utility\SecretMetadataJson;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use Psr\Log\LoggerInterface;
 use SensitiveParameter;
@@ -493,8 +494,12 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
             $groupsChange = $submittedGroups !== $existingGroups;
         }
 
-        $metadata         = $this->metadataAsStored($optional['metadata']);
-        $existingMetadata = $this->metadataAsStored($existing->getMetadata());
+        $metadata         = $optional['metadata'];
+        $existingMetadata = $existing->getMetadata();
+        if ($metadata !== $existingMetadata) {
+            $metadata = $this->metadataAsStored($metadata);
+        }
+
         ksort($metadata);
         ksort($existingMetadata);
 
@@ -514,8 +519,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
     /**
      * The metadata as a later read returns it: the row holds JSON, where 1.0
-     * is the integer 1. What JSON cannot hold stays as it is, so it counts as
-     * a change.
+     * is the integer 1.
      *
      * @param array<string, mixed> $metadata
      *
@@ -523,9 +527,7 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
      */
     private function metadataAsStored(array $metadata): array
     {
-        $json = json_encode($metadata);
-
-        return is_string($json) ? Secret::fromDatabaseRow(['metadata' => $json])->getMetadata() : $metadata;
+        return Secret::fromDatabaseRow(['metadata' => SecretMetadataJson::encode($metadata)])->getMetadata();
     }
 
     /**
@@ -824,7 +826,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
 
     /**
      * `metadata` replaces the map, `mergeMetadata` merges into it; one call
-     * that asks for both has no defined order.
+     * that asks for both has no defined order. What the row cannot hold is
+     * refused here, before an adapter writes the value to an external store.
      *
      * @param array<string, mixed> $options
      *
@@ -832,6 +835,10 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
      */
     private function assertMetadataOptions(array $options): void
     {
+        if (isset($options['metadata'])) {
+            SecretMetadataJson::encode((array) $options['metadata']);
+        }
+
         if (!isset($options['mergeMetadata'])) {
             return;
         }
@@ -843,6 +850,8 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
         if (isset($options['metadata'])) {
             throw ValidationException::invalidOption('mergeMetadata', 'pass either metadata, which replaces the stored map, or mergeMetadata, which merges into it, not both');
         }
+
+        SecretMetadataJson::encode($options['mergeMetadata'], 'mergeMetadata');
     }
 
     /**

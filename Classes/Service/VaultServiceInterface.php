@@ -54,7 +54,7 @@ interface VaultServiceInterface
      *                                         frontendAccessible, context, expiresAt or metadata needs
      *                                         secret.manage_policy
      *
-     * @throws ValidationException             If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws ValidationException             If identifier is invalid, a new namespace lacks its exact configured site or the metadata cannot be stored as JSON
      * @throws EncryptionException             If encryption fails
      * @throws ConcurrentModificationException If the secret was changed, disabled or deleted by another write after this one read it. Nothing was written on the local adapter and on the
      *                                         transactional external paths; for the others see https://github.com/lufox-digital/t3x-nr-vault/issues/671
@@ -87,7 +87,7 @@ interface VaultServiceInterface
      * @param array<string, mixed> $options    As for `store()`
      *
      * @throws SecretAlreadyExistsException  If a secret already holds the identifier
-     * @throws ValidationException           If identifier is invalid or a new namespace lacks its exact configured site
+     * @throws ValidationException           If identifier is invalid, a new namespace lacks its exact configured site or the metadata cannot be stored as JSON
      * @throws AccessDeniedException         If the current user may not create secrets
      * @throws EncryptionException           If encryption fails
      * @throws MutationNotificationException If a listener of the event threw. The secret is stored
@@ -181,6 +181,7 @@ interface VaultServiceInterface
     /**
      * Rotate a secret.
      *
+     * @throws ValidationException             If the new value is empty
      * @throws SecretNotFoundException         If secret doesn't exist
      * @throws AccessDeniedException           If current user lacks permission
      * @throws EncryptionException             If encryption fails

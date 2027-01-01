@@ -533,6 +533,34 @@ final class MasterKeyRotationTest extends FunctionalTestCase
     }
 
     /**
+     * One secret whose metadata PHP reads and cannot write back does not stop
+     * the rotation of the others, and its metadata stays.
+     */
+    #[Test]
+    public function rotationKeepsMetadataThatCannotBeWrittenBack(): void
+    {
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $stored       = '{"source":"tca_field","weight":1e999}';
+        foreach (['first_secret', 'middle_secret', 'third_secret'] as $identifier) {
+            $vaultService->store($identifier, 'value of ' . $identifier);
+        }
+
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret');
+        $connection->update('tx_nrvault_secret', ['metadata' => $stored], ['identifier' => 'middle_secret']);
+        $newKeyPath = $this->instancePath . self::NEW_KEY_FILENAME;
+        file_put_contents($newKeyPath, sodium_crypto_secretbox_keygen());
+
+        $this->runRotationCommand(new CommandTester($this->get(VaultRotateMasterKeyCommand::class)), $newKeyPath);
+        $this->switchMasterKeyFile($newKeyPath);
+
+        foreach (['first_secret', 'middle_secret', 'third_secret'] as $identifier) {
+            self::assertSame('value of ' . $identifier, $vaultService->retrieve($identifier));
+        }
+
+        self::assertSame($stored, $connection->select(['metadata'], 'tx_nrvault_secret', ['identifier' => 'middle_secret'])->fetchOne());
+    }
+
+    /**
      * #286 — the rotation inventory must include DISABLED secrets. Their DEKs
      * are wrapped under the key being retired, and the command's own next-steps
      * output tells the operator to destroy that key. A hidden-restricted

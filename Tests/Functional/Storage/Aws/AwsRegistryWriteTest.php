@@ -201,6 +201,22 @@ final class AwsRegistryWriteTest extends AbstractVaultFunctionalTestCase
     }
 
     #[Test]
+    public function anUpdateKeepsMetadataThatCannotBeWrittenBack(): void
+    {
+        $this->seedRow();
+        $connection = $this->getConnectionPool()->getConnectionForTable('tx_nrvault_secret');
+        $connection->update('tx_nrvault_secret', ['metadata' => '{"weight":1e999}'], ['identifier' => self::NAME]);
+        $existing = $this->registry->findByIdentifier(self::NAME);
+        self::assertNotNull($existing);
+        $this->aws->expects(self::once())->method('write')->willReturn('new-version');
+
+        $this->adapter->store($this->replacement($existing->getUid())->withMetadata($existing->getMetadata())->over($existing));
+
+        $this->assertRegistryState('new', [3], [4]);
+        self::assertSame('{"weight":1e999}', $connection->select(['metadata'], 'tx_nrvault_secret', ['identifier' => self::NAME])->fetchOne());
+    }
+
+    #[Test]
     public function aCreateOfATakenIdentifierNeverReachesAws(): void
     {
         $this->seedRow();

@@ -13,6 +13,7 @@ use Netresearch\NrVault\Crypto\EncryptedData;
 use Netresearch\NrVault\Crypto\EncryptionAlgorithm;
 use Netresearch\NrVault\Crypto\EncryptionServiceInterface;
 use Netresearch\NrVault\Exception\ValidationException;
+use Netresearch\NrVault\Utility\SecretMetadataJson;
 
 use function array_key_exists;
 use function count;
@@ -40,7 +41,7 @@ final readonly class Secret
      * @param int[]                $allowedGroups  Backend group UIDs with READ access (read-only tier)
      * @param int[]                $writeGroups    Backend group UIDs with WRITE access (read + write tier)
      * @param array<string, mixed> $metadata
-     * @param array<string, mixed> $storedSettings Column values of the settings as the row held them when it was read
+     * @param array<string, mixed> $storedSettings Column values of the settings as the row held them when it was read, the metadata decoded
      *
      * @throws ValidationException If cryptographic fields are inconsistent
      */
@@ -563,17 +564,26 @@ final readonly class Secret
     /**
      * The row for an UPDATE: without the settings that are as they were read,
      * so a write keeps what somebody else has changed in the meantime.
+     * Metadata that is as it was read is not encoded: PHP reads numbers such as
+     * 1e999 that it cannot write back.
      *
      * @internal
      *
      * @return array<string, mixed>
+     *
+     * @throws ValidationException If changed metadata cannot be stored as JSON
      */
     public function toChangedRow(): array
     {
-        $stored = $this->storedSettings;
+        $stored        = $this->storedSettings;
+        $keepsMetadata = array_key_exists('metadata', $stored) && $stored['metadata'] === $this->metadata;
+        $row           = ($keepsMetadata ? $this->withMetadata([]) : $this)->toDatabaseRow();
+        if ($keepsMetadata) {
+            unset($row['metadata']);
+        }
 
         return array_filter(
-            $this->toDatabaseRow(),
+            $row,
             static fn (mixed $value, string $column): bool => !array_key_exists($column, $stored) || $stored[$column] !== $value,
             ARRAY_FILTER_USE_BOTH,
         );
@@ -599,6 +609,8 @@ final readonly class Secret
      * `SecretRepository::save()` from the very lists counted here.
      *
      * @return array<string, mixed>
+     *
+     * @throws ValidationException If the metadata cannot be stored as JSON
      */
     public function toDatabaseRow(): array
     {
@@ -621,7 +633,7 @@ final readonly class Secret
             'version'              => $this->version,
             'expires_at'           => $this->expiresAt,
             'last_rotated_at'      => $this->lastRotatedAt,
-            'metadata'             => json_encode($this->metadata),
+            'metadata'             => SecretMetadataJson::encode($this->metadata),
             'adapter'              => $this->adapter,
             'external_reference'   => $this->externalReference,
             'tstamp'               => time(),
@@ -634,11 +646,15 @@ final readonly class Secret
     }
 
     /**
+     * The settings as the row holds them, but the metadata as it was read: what
+     * PHP can read is not always what it can write back.
+     *
      * @return array<string, mixed>
      */
     private function settings(): array
     {
-        return array_intersect_key($this->toDatabaseRow(), array_flip(self::SETTINGS));
+        return ['metadata' => $this->metadata]
+            + array_intersect_key($this->withMetadata([])->toDatabaseRow(), array_flip(self::SETTINGS));
     }
 
     /**

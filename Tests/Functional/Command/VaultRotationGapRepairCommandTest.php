@@ -152,6 +152,22 @@ final class VaultRotationGapRepairCommandTest extends AbstractVaultFunctionalTes
     }
 
     #[Test]
+    public function reWrapsASecretWhoseMetadataCannotBeWrittenBack(): void
+    {
+        $stored       = '{"source":"tca_field","weight":1e999}';
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $vaultService->store('gap_secret', 'written-in-the-gap');
+        $this->auditConnection()->update('tx_nrvault_secret', ['metadata' => $stored], ['identifier' => 'gap_secret']);
+        $this->switchToNewKey();
+
+        $repair = $this->runRepair($this->oldKeyPath);
+
+        self::assertSame(0, $repair->getStatusCode(), $repair->getDisplay());
+        self::assertSame('written-in-the-gap', $vaultService->retrieve('gap_secret'));
+        self::assertSame($stored, $this->auditConnection()->select(['metadata'], 'tx_nrvault_secret', ['identifier' => 'gap_secret'])->fetchOne());
+    }
+
+    #[Test]
     public function dryRunChangesNothing(): void
     {
         $identifier = $this->generateUuidV7();
