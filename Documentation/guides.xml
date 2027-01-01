@@ -11,8 +11,8 @@
 >
     <project
         title="Secrets Vault"
-        version="1.15"
-        release="1.15.2"
+        version="1.16"
+        release="1.16.0"
         copyright="since 2025 by Lufox Digital GmbH"
     />
 

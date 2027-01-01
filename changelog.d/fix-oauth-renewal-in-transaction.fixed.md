@@ -1,1 +1,0 @@
-- A request with an OAuth refresh token is refused with an `OAuthException` while a database transaction is open on the connection of the vault tables, before anything is sent. The vault cannot keep a renewed refresh token there, so the next renewal failed.

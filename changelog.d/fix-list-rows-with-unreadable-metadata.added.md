@@ -1,1 +1,0 @@
-- `vault:doctor` warns about secrets whose metadata the vault cannot read (`inventory.unreadable_metadata`) and names the records by `uid`. An installation with such a record gets exit code 1 instead of 0.

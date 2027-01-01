@@ -1,1 +1,0 @@
-- `vault:migrate-field` in a cron job, CI or any other run without input: add `--yes`. Without it, a run that finds records to migrate now exits with 1; before, it migrated nothing and exited 0 (#602).
