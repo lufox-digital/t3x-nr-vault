@@ -276,13 +276,13 @@ docker run --rm -v $(pwd):/project ghcr.io/typo3-documentation/render-guides:lat
 
 ### Planning documents
 
-Internal development documents are available in `docs/`:
+These documents describe the extension from the inside:
 
 - [Architecture](docs/ARCHITECTURE.md) - System architecture overview
-- [API Reference](docs/api.md) - Service API documentation
-- [Database Schema](docs/database.md) - Database structure
-- [Security Considerations](docs/security.md) - Security design decisions
-- [Use Cases](docs/use-cases.md) - Supported use cases
+- [API Reference](Documentation/Developer/Api.rst) - Service API documentation
+- [Database Schema](ext_tables.sql) - Database structure
+- [Security Considerations](Documentation/Security/Index.rst) - Security design decisions
+- [Use Cases](Documentation/Usage/Index.rst) - Supported use cases
 
 ## Feature Comparison
 
