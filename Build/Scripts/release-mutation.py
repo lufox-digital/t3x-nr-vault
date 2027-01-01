@@ -111,6 +111,32 @@ def merge(root, directory, output):
     return 1 if failed else 0
 
 
+def changed(root, path):
+    """Describe the mutants in the changed lines of a pull request as Markdown."""
+    # Infection succeeds without a report when no source file changed.
+    report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    if report is None or report["stats"]["totalMutantsCount"] == 0:
+        print("No mutants in the changed lines that tests reach.")
+        return 0
+    stats = report["stats"]
+    result = score(stats)["msi"]
+    floor = floors(root)["minMsi"]
+    undetected = report["escaped"] + report["uncovered"]
+    text = (f"Mutation score of the changed lines: {result} % ({len(undetected)} of "
+            f"{stats['totalMutantsCount']} mutants undetected). The floor for all classes is {floor:g} %.")
+    print(text + "\n")
+    if undetected:
+        print("| Line | Undetected mutant |\n| --- | --- |")
+    for mutant in undetected:
+        source = mutant["mutator"]
+        name = Path(source["originalFilePath"])
+        name = name.relative_to(root) if name.is_absolute() else name
+        print(f"| `{name}:{source['originalStartLine']}` | {source['mutatorName']} |")
+    # An annotation is visible on the pull request. Standard output is the summary.
+    print(f"::{'warning' if result < floor else 'notice'}::{text}", file=sys.stderr)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -120,6 +146,8 @@ def main():
     merger = commands.add_parser("merge")
     merger.add_argument("directory", type=Path)
     merger.add_argument("output", type=Path)
+    lines = commands.add_parser("changed")
+    lines.add_argument("report", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "plan":
@@ -128,6 +156,8 @@ def main():
         if args.command == "files":
             print(",".join(split(Path.cwd())[args.part - 1]))
             return 0
+        if args.command == "changed":
+            return changed(Path.cwd(), args.report)
         return merge(Path.cwd(), args.directory, args.output)
     except (OSError, ValueError, KeyError) as error:
         print("::error::Mutation report: " + str(error))

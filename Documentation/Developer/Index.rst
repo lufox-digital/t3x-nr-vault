@@ -476,7 +476,19 @@ long-term target:
        "minCoveredMsi": 77
    }
 
-A run that falls below either threshold fails CI. Ratchet these numbers
+The workflow :file:`.github/workflows/mutation.yml` measures the score:
+
+*  A pull request that changes :file:`Classes/` gets the score of its changed
+   lines. The summary of the run lists every undetected mutant. This is
+   information: a low score gives a warning and does not fail. In both
+   runs, only lines that the unit or fuzz tests reach get mutants.
+*  A release pull request, whose branch name starts with ``release/``, gets the
+   full run. The required check "Security gates" fails with it and blocks the
+   merge.
+*  ``main`` gets the full run every Monday.
+*  The release evidence calls the same full run for the tagged commit.
+
+A full run that falls below either threshold fails. Ratchet these numbers
 upward as test coverage improves; avoid ratcheting them downward (use a
 brief TODO with a ticket instead). The measurement the floors were set from,
 and the next target, are kept next to the values in :file:`infection.json5`.

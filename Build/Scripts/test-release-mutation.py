@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Lufox Digital GmbH
 """Offline contracts for the split mutation run and its merged score."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -42,7 +42,8 @@ class MutationTest(unittest.TestCase):
     def report(self, part, skipped=0, absolute=False, file=None, **mutants):
         name = file or MODULE.split(self.root)[part - 1][0]
         name = str(self.root / name) if absolute else name
-        data = {key: [{"id": f"{part}-{key}-{i}", "mutator": {"originalFilePath": name}}
+        data = {key: [{"id": f"{part}-{key}-{i}", "mutator": {
+                          "originalFilePath": name, "originalStartLine": 10 + i, "mutatorName": "Plus"}}
                       for i in range(mutants.get(key, 0))] for key in MODULE.COUNTS.values()}
         stats = {count: len(data[key]) for count, key in MODULE.COUNTS.items()}
         stats["skippedCount"] = skipped
@@ -119,6 +120,34 @@ class MutationTest(unittest.TestCase):
         self.write(2, data)
         with self.assertRaisesRegex(ValueError, "do not add up"):
             self.merge()
+
+    def changed(self, **mutants):
+        self.report(1, **mutants)
+        with redirect_stdout(io.StringIO()) as summary, redirect_stderr(io.StringIO()) as annotation:
+            code = MODULE.changed(self.root, self.reports / "infection-1.json")
+        self.assertEqual(code, 0)
+        return summary.getvalue(), annotation.getvalue()
+
+    def test_changed_lines_name_their_undetected_mutants(self):
+        file = MODULE.split(self.root)[0][0]
+        for absolute in (False, True):
+            summary, _ = self.changed(killed=6, escaped=2, uncovered=1, timeouted=1, absolute=absolute)
+            self.assertIn("70.0 % (3 of 10 mutants undetected)", summary)
+            self.assertEqual(summary.count("| Plus |"), 3)
+            self.assertIn(f"| `{file}:11` | Plus |", summary)
+
+    def test_changed_lines_warn_below_the_floor_only(self):
+        for killed, level in ((1, "::notice::"), (0, "::warning::")):
+            _, annotation = self.changed(killed=killed, escaped=1)
+            self.assertTrue(annotation.startswith(level), annotation)
+            self.assertIn("floor for all classes is 50 %", annotation)
+
+    def test_changed_lines_without_mutants_have_no_score(self):
+        self.assertEqual(self.changed(), ("No mutants in the changed lines that tests reach.\n", ""))
+        (self.reports / "infection-1.json").unlink()
+        with redirect_stdout(io.StringIO()) as summary:
+            self.assertEqual(MODULE.changed(self.root, self.reports / "infection-1.json"), 0)
+        self.assertEqual(summary.getvalue(), "No mutants in the changed lines that tests reach.\n")
 
 
 if __name__ == "__main__":
