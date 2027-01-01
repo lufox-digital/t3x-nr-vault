@@ -301,6 +301,85 @@ final class FlexFormVaultHookSaveRecordsTest extends FlexFormVaultHookRecordsTes
         self::assertCount($isSection ? 0 : 1, $this->flashMessages);
     }
 
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function ordinaryElementsOfASection(): iterable
+    {
+        yield 'like one of another container' => ['accounts', 'login', 'password'];
+        yield 'like one of another section' => ['accounts', 'login', 'key'];
+        yield 'like one of the sheet' => ['accounts', 'login', 'token'];
+        yield 'like one of the same container in another section' => ['contacts', 'service', 'password'];
+    }
+
+    /**
+     * An element is known by its section, its container and its name. The name
+     * alone can belong to a vault element elsewhere on the sheet.
+     */
+    #[Test]
+    #[DataProvider('ordinaryElementsOfASection')]
+    public function textIsSavedAsTextWhereverAVaultElementHasTheSameName(string $section, string $container, string $element): void
+    {
+        $this->useElementsWithRepeatedNames();
+        $this->addRow(10, ['flex_a' => '']);
+
+        $this->save(10, ['flex_a' => $this->sectionItem($section, $container, [$element => 'ordinary text'])]);
+
+        self::assertSame('ordinary text', $this->storedInSection(10, $section, $container, $element));
+        self::assertSame([], $this->secrets);
+        self::assertSame([], $this->flashMessages);
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function vaultElementsOfASection(): iterable
+    {
+        yield 'like one of another container' => ['accounts', 'service', 'pin'];
+        yield 'like one of another section' => ['accounts', 'service', 'name'];
+        yield 'like one of the sheet' => ['accounts', 'service', 'label'];
+    }
+
+    #[Test]
+    #[DataProvider('vaultElementsOfASection')]
+    public function aSecretIsStoredWhereverAnOrdinaryElementHasTheSameName(string $section, string $container, string $element): void
+    {
+        $this->useElementsWithRepeatedNames();
+        $this->addRow(10, ['flex_a' => '']);
+
+        $this->save(10, ['flex_a' => $this->sectionItem($section, $container, [$element => $this->typed(self::NEW_VALUE)])]);
+
+        self::assertSame([$this->storedInSection(10, $section, $container, $element) => self::NEW_VALUE], $this->secrets);
+        self::assertSame([], $this->flashMessages);
+    }
+
+    /**
+     * The data structure changed since the form was opened, for example.
+     */
+    #[Test]
+    public function aSecretInAContainerTheSectionDoesNotHaveIsStored(): void
+    {
+        $this->useElementsWithRepeatedNames();
+        $this->addRow(10, ['flex_a' => '']);
+
+        $this->save(10, ['flex_a' => $this->sectionItem('contacts', 'endpoint', ['key' => $this->typed(self::NEW_VALUE)])]);
+
+        self::assertSame([$this->storedInSection(10, 'contacts', 'endpoint', 'key') => self::NEW_VALUE], $this->secrets);
+        self::assertSame([], $this->flashMessages);
+    }
+
+    #[Test]
+    public function anUnchangedSecretInAContainerTheSectionDoesNotHaveStays(): void
+    {
+        $this->addRow(10, ['flex_a' => $this->sectionItem('endpoints', 'formerEndpoint', ['key' => self::FIRST])]);
+        $this->link(self::FIRST, 10);
+
+        $this->save(10, ['flex_a' => $this->sectionItem('endpoints', 'formerEndpoint', ['key' => ['value' => '', '_vault_identifier' => self::FIRST, '_vault_checksum' => 'synthetic-checksum']])]);
+
+        self::assertSame(self::FIRST, $this->storedInSection(10, 'endpoints', 'formerEndpoint', 'key'));
+        self::assertSame([self::FIRST], array_keys($this->secrets));
+    }
+
     #[Test]
     public function theRecordRowHoldsTheStoredColumnsWithTheSubmittedOnesOnTop(): void
     {

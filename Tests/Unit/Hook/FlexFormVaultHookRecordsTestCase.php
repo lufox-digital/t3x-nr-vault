@@ -52,6 +52,7 @@ use TYPO3\CMS\Core\Messaging\FlashMessageService;
 use TYPO3\CMS\Core\Schema\TcaSchema;
 use TYPO3\CMS\Core\Schema\TcaSchemaFactory;
 use TYPO3\CMS\Core\Type\ContextualFeedbackSeverity;
+use TYPO3\CMS\Core\Utility\ArrayUtility;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 use function array_key_exists;
@@ -125,6 +126,9 @@ abstract class FlexFormVaultHookRecordsTestCase extends TestCase
 
     /** @var array<string, mixed> what makes the element "endpoints" a section */
     protected array $sectionFlag = ['section' => '1'];
+
+    /** @var array<string, mixed> elements of the data structure after the common ones */
+    protected array $moreElements = [];
 
     /** @var list<array{string, int, int, int, string}> table, uid, action, error, message */
     protected array $editorLog = [];
@@ -239,6 +243,39 @@ abstract class FlexFormVaultHookRecordsTestCase extends TestCase
         )]];
 
         return ['data' => ['sDEF' => ['lDEF' => [...array_map($inVDef, $elements), ...$section, ...array_map($inVDef, $after)]]]];
+    }
+
+    /**
+     * Two more sections, whose elements have names that exist elsewhere on the
+     * sheet with the other type.
+     */
+    protected function useElementsWithRepeatedNames(): void
+    {
+        $vaultElement = ['config' => ['type' => 'input', 'renderType' => 'vaultSecret']];
+        $textElement  = ['config' => ['type' => 'input']];
+
+        $this->moreElements = [
+            'accounts' => ['section' => '1', 'el' => [
+                'first'   => ['el' => ['password' => $vaultElement]],
+                'login'   => ['el' => ['password' => $textElement, 'pin' => $textElement, 'key' => $textElement, 'token' => $textElement]],
+                'service' => ['el' => ['password' => $vaultElement, 'pin' => $vaultElement, 'name' => $vaultElement, 'label' => $vaultElement]],
+            ]],
+            'contacts' => ['section' => '1', 'el' => ['service' => ['el' => ['password' => $textElement]]]],
+        ];
+    }
+
+    /**
+     * A FlexForm value with one item in one section.
+     *
+     * @param array<string, mixed> $elements
+     *
+     * @return array<string, mixed>
+     */
+    protected function sectionItem(string $section, string $container, array $elements): array
+    {
+        $inVDef = array_map(static fn (mixed $value): array => ['vDEF' => $value], $elements);
+
+        return ['data' => ['sDEF' => ['lDEF' => [$section => ['el' => [1 => [$container => ['el' => $inVDef]]]]]]]];
     }
 
     // ---- What core does around the hook ----
@@ -464,6 +501,14 @@ abstract class FlexFormVaultHookRecordsTestCase extends TestCase
         self::assertIsString($value);
 
         return $value;
+    }
+
+    protected function storedInSection(int $uid, string $section, string $container, string $element): string
+    {
+        $flex = GeneralUtility::xml2arrayProcess(self::text($this->rows[$uid]['flex_a'] ?? null));
+        self::assertIsArray($flex);
+
+        return self::text(ArrayUtility::getValueByPath($flex, ['data', 'sDEF', 'lDEF', $section, 'el', '1', $container, 'el', $element, 'vDEF']));
     }
 
     protected function valueAt(mixed $flex, string $path): mixed
@@ -721,6 +766,7 @@ abstract class FlexFormVaultHookRecordsTestCase extends TestCase
                 ]],
                 'token' => $vaultElement,
                 'other' => $vaultElement,
+                ...$this->moreElements,
             ]]]]];
         });
         $tools->method('flexArray2Xml')->willReturnCallback(fn (array $flex): string => $this->toXml($flex));

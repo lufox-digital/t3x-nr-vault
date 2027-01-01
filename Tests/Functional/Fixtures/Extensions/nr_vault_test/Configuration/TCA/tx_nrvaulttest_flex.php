@@ -22,8 +22,10 @@ use TYPO3\CMS\Core\Information\Typo3Version;
  *
  * Only elements configured with renderType `vaultSecret` hold vault
  * identifiers: `apiKey`, `apiKey0` to `apiKey2` and the `token` of an
- * `endpoints` section item. `note`, `reference` and the section item's `url`
- * are ordinary elements whose content is never a vault reference.
+ * `endpoint` item in the section `endpoints`. `note`, `reference` and the
+ * `url` of that item are ordinary elements whose content is never a vault
+ * reference. In a `webhook` item of the same section it is the other way round:
+ * `url` holds a vault identifier and `token` is ordinary.
  */
 $vaultSecretElement = static fn (string $name, string $label): string => '<' . $name . '>
                         <label>' . $label . '</label>
@@ -67,6 +69,14 @@ $dataStructure = '<T3DataStructure>
                                     ' . $ordinaryElement('url', 'URL') . '
                                 </el>
                             </endpoint>
+                            <webhook>
+                                <title>Webhook</title>
+                                <type>array</type>
+                                <el>
+                                    ' . $ordinaryElement('token', 'Token name') . '
+                                    ' . $vaultSecretElement('url', 'Secret URL') . '
+                                </el>
+                            </webhook>
                         </el>
                     </endpoints>
                 </el>
