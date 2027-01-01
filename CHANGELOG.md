@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.1] - 2027-01-01
+
+This version has the same program code as 1.16.0, which was published on
+Packagist only. When you update from 1.15, read the
+[upgrade notes of 1.16.0](https://github.com/lufox-digital/t3x-nr-vault/blob/v1.16.0/CHANGELOG.md#upgrading-from-115).
+
 ## [1.16.0] - 2027-01-01
 
 ### Upgrading from 1.15
@@ -2712,7 +2718,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.0...v1.15.1
