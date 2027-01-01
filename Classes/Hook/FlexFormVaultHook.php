@@ -1632,7 +1632,9 @@ final class FlexFormVaultHook
             $followed = $sharesSecret && $secretValue !== '' ? $this->sharedSecretDecision->followedChange($table, $flexFieldName, RecordId::uidOf($id), $recordRow, $dataHandler) : 0;
             $taken    = $followed > 0 && $identifierOf instanceof Closure ? $identifierOf($followed) : '';
         } catch (Throwable $e) {
-            $fieldData['vDEF'] = $existingIdentifier;
+            // The submitted identifier is not compared with the stored one for a
+            // clear with a new value.
+            $fieldData['vDEF'] = $storedIdentifier() ?? '';
             if ($dataHandler instanceof DataHandler) {
                 $userMessage = $this->failureReporter->report($e, ['table' => $table, 'flexField' => $flexFieldName, 'fieldPath' => $fieldPath, 'uid' => RecordId::uidOf($id), 'identifier' => $existingIdentifier, 'operation' => 'flexform_shared_lookup']);
                 /** @phpstan-ignore method.internal */
