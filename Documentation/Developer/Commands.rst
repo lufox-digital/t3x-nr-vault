@@ -37,7 +37,11 @@ Options
 --env, -e
    Output key as environment variable format instead of file. The standard
    output holds the ``export`` line alone; the notes and an error go to the
-   error output.
+   error output. The line sets the variable that
+   :confval:`masterKeySource <ext-nrvault-masterKeySource>` names, by default
+   ``NR_VAULT_MASTER_KEY``. If the setting holds no variable name, for example
+   the path of a key file, the line sets ``NR_VAULT_MASTER_KEY``, and a warning
+   asks you to change the setting.
 
 .. _command-init-example:
 

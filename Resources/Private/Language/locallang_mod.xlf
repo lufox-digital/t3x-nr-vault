@@ -376,7 +376,7 @@
         <source>Run bin/typo3 vault:init to generate a master key and verify the configuration.</source>
       </trans-unit>
       <trans-unit id="overview.health.step.configure_provider">
-        <source>Or set the TYPO3_VAULT_MASTER_KEY environment variable, or configure a key file in the extension settings.</source>
+        <source>Or set the environment variable that masterKeySource names (default: NR_VAULT_MASTER_KEY), or configure a key file in the extension settings.</source>
       </trans-unit>
       <trans-unit id="overview.health.step.see_help">
         <source>See the Help tab for provider details and troubleshooting.</source>
@@ -697,7 +697,7 @@
         <source>The master key provider could not be initialized. Check that at least one of the following is configured:</source>
       </trans-unit>
       <trans-unit id="help.troubleshooting.encryption.item1">
-        <source>The TYPO3_VAULT_MASTER_KEY environment variable is set</source>
+        <source>The environment variable that masterKeySource names is set (default: NR_VAULT_MASTER_KEY)</source>
       </trans-unit>
       <trans-unit id="help.troubleshooting.encryption.item2">
         <source>A valid key file path is configured in extension settings</source>
@@ -751,7 +751,7 @@
         <source>Use the CLI commands in your deployment scripts:</source>
       </trans-unit>
       <trans-unit id="help.faq.cicd.answer.outro">
-        <source>Ensure the TYPO3_VAULT_MASTER_KEY environment variable is available in your CI/CD environment.</source>
+        <source>Ensure that the environment variable with the master key is available in your CI/CD environment. The setting masterKeySource names it (default: NR_VAULT_MASTER_KEY).</source>
       </trans-unit>
 
       <!-- Migration Index page -->
