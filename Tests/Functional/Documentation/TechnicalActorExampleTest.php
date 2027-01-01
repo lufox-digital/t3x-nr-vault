@@ -251,7 +251,9 @@ final class TechnicalActorExampleTest extends AbstractVaultFunctionalTestCase
         return $handler;
     }
 
-    /** @param list<AuditLogEntry> $before
+    /**
+     * @param list<AuditLogEntry> $before
+     *
      * @return list<AuditLogEntry>
      */
     private function newEntries(array $before): array

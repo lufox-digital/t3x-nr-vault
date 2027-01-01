@@ -19,7 +19,7 @@ use Netresearch\NrVault\Hook\PageSecretsHook;
 use Netresearch\NrVault\Hook\SecretTcaHook;
 use Netresearch\NrVault\Security\VaultPermission;
 
-defined('TYPO3') || exit;
+defined('TYPO3') || exit();
 
 (static function (): void {
     // Operation permissions as TYPO3 custom permission options, so
