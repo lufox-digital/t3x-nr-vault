@@ -455,6 +455,8 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
         string $expectedContext,
         array $keptFields,
     ): void {
+        $this->verifiesAuditChain = true;
+
         $recordUid = $this->createRecord('atomic_later_' . bin2hex(random_bytes(4)), self::ORIGINAL_DESCRIPTION);
         $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
 
@@ -521,6 +523,8 @@ final class SecretTcaHookAuditAtomicityTest extends AbstractVaultFunctionalTestC
     #[Test]
     public function theRollbackTakesTheWholeEditBackWhenItStoredAValueToo(): void
     {
+        $this->verifiesAuditChain = true;
+
         $identifier = 'atomic_value_' . bin2hex(random_bytes(4));
         $recordUid  = $this->createRecord($identifier, self::ORIGINAL_DESCRIPTION);
         $this->updateAclGroups($recordUid, self::READ_GROUPS, '20');
