@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: Lufox Digital GmbH
+
+name: Mutation Score
+
+# The release evidence holds the mutation score of all classes to the floors in
+# infection.json5, and a score below them stops a release after its tag is
+# public. This workflow shows the score earlier:
+#
+#   pull request          mutants in the changed lines only, as information
+#   release pull request  all classes, with the floors (called by security-gates.yml,
+#                         whose required check then blocks the merge)
+#   every Monday on main  all classes, with the floors
+#   release-evidence.yml  all classes, with the floors (workflow_call)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to measure'
+        required: true
+        type: string
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+  pull_request:
+    paths:
+      - 'Classes/**'
+      - 'infection.json5'
+      - '.github/workflows/mutation.yml'
+      - 'Build/Scripts/release-mutation.py'
+
+permissions: {}
+
+concurrency:
+  # A called workflow shares the name and the event of its caller, which decides
+  # itself what to cancel: a call gets a group of its own.
+  group: mutation-score-${{ inputs.ref && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.ref }}
+
+env:
+  # Empty outside workflow_call: checkout then takes the commit of the event.
+  SCORE_REF: ${{ inputs.ref }}
+  PHP_VERSION: '8.5'
+
+jobs:
+  changed:
+    name: Mutation score of the changed lines
+    if: ${{ github.event_name == 'pull_request' && !inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Infection compares with the base branch.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: intl, mbstring, xml, sodium, json, pcov
+          coverage: pcov
+          tools: composer:v2
+
+      - name: Install dependencies
+        env:
+          CAPTAINHOOK_DISABLE: 'true'
+        run: composer install --prefer-dist --no-progress
+
+      # The same suites as the full run.
+      - name: Generate coverage for Infection
+        run: |
+          set -euo pipefail
+          mkdir -p .Build/logs-mutation
+          .Build/bin/phpunit -c Build/phpunit.xml \
+            --testsuite Unit,Fuzz \
+            --coverage-xml=.Build/logs-mutation/coverage-xml \
+            --log-junit=.Build/logs-mutation/junit.xml
+
+      - name: Mutation testing
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          .Build/bin/infection \
+            --configuration=infection.json5 \
+            --git-diff-lines \
+            --git-diff-base="origin/$BASE_REF" \
+            --min-msi=0 \
+            --min-covered-msi=0 \
+            --threads=max \
+            --skip-initial-tests \
+            --coverage=.Build/logs-mutation \
+            --no-progress
+
+      # Infection marks the escaped mutants in the diff. A failed run stops
+      # before this step, so a missing report means that no class changed.
+      - name: Report the score
+        run: python3 Build/Scripts/release-mutation.py changed .Build/infection/infection.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-changed-lines
+          path: .Build/infection/infection.html
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # The full run covers every class and grows with the code: 15,000 mutants take
+  # 36 to 45 minutes on one runner. Each part mutates its own source files, with
+  # the same coverage, tests and mutators. The parts apply no floor; the
+  # `mutation` job adds up their counts and applies the floors of
+  # infection.json5 to the whole. When a part passes 30 minutes, leave the limit
+  # and raise PARTS in Build/Scripts/release-mutation.py.
+  mutation-plan:
+    name: Mutation parts
+    if: ${{ github.event_name != 'pull_request' || inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCORE_REF }}
+          persist-credentials: false
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Plan the parts
+        id: plan
+        run: |
+          set -euo pipefail
+          parts=$(python3 .workflow-tools/Build/Scripts/release-mutation.py plan)
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "parts=$parts"
+          } >> "$GITHUB_OUTPUT"
+
+  mutation-part:
+    name: Mutation testing (part ${{ matrix.part }})
+    needs: mutation-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJson(needs.mutation-plan.outputs.parts) }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCORE_REF }}
+          persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.mutation-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the mutation plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: intl, mbstring, xml, sodium, json, pcov
+          coverage: pcov
+          tools: composer:v2
+
+      - name: Install dependencies
+        env:
+          CAPTAINHOOK_DISABLE: 'true'
+        run: composer install --prefer-dist --no-progress
+
+      # Coverage over Unit AND Fuzz: the crypto boundary is covered by the fuzz
+      # suite, so measuring Unit alone would understate the real score. Matches
+      # the security ratchet in security-gates.yml.
+      - name: Generate coverage for Infection
+        id: coverage
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p .Build/logs-evidence
+          .Build/bin/phpunit -c Build/phpunit.xml \
+            --testsuite Unit,Fuzz \
+            --coverage-xml=.Build/logs-evidence/coverage-xml \
+            --log-junit=.Build/logs-evidence/junit.xml
+
+      # infection.json5 logs to .Build/infection/, which is where the collector
+      # looks for infection.json and summary.log.
+      - name: Mutation testing
+        id: mutation
+        if: steps.coverage.outcome == 'success'
+        continue-on-error: true
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          files=$(python3 .workflow-tools/Build/Scripts/release-mutation.py files "$PART")
+          .Build/bin/infection \
+            --configuration=infection.json5 \
+            --filter="$files" \
+            --min-msi=0 \
+            --min-covered-msi=0 \
+            --threads=max \
+            --skip-initial-tests \
+            --coverage=.Build/logs-evidence \
+            --no-progress
+
+      - name: Stage mutation report
+        if: always()
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          # See the `checks` job: only non-empty artifacts are staged.
+          if [ -s .Build/infection/infection.json ]; then
+            cp .Build/infection/infection.json "stage/infection-$PART.json"
+          fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-part-${{ matrix.part }}
+          overwrite: true
+          path: stage/
+          # A re-run of failed jobs keeps the reports of the parts that passed.
+          retention-days: 7
+          # A crashed Infection run leaves no report; the merge names the gap.
+          if-no-files-found: warn
+
+      - name: Report mutation outcome
+        if: always()
+        env:
+          COVERAGE: ${{ steps.coverage.outcome }}
+          MUTATION: ${{ steps.mutation.outcome }}
+        run: |
+          set -euo pipefail
+          echo "coverage=$COVERAGE mutation=$MUTATION"
+          if [ "$COVERAGE" != 'success' ]; then
+            echo "::error::Coverage generation failed — the mutation score was never measured."
+            exit 1
+          fi
+          if [ "$MUTATION" != 'success' ]; then
+            echo "::error::Infection did not complete for this part."
+            exit 1
+          fi
+
+  mutation:
+    name: Mutation testing
+    needs: [mutation-plan, mutation-part]
+    # A part that failed must be visible as a missing measurement, not as a job
+    # that never ran. A pull request without the full run skips this job too.
+    if: ${{ always() && needs.mutation-plan.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      # A score over fewer files looks like a complete one, so nothing is merged
+      # and the bundle records the check as absent unless every part succeeded.
+      - name: Check every part succeeded
+        env:
+          PLAN: ${{ needs.mutation-plan.result }}
+          PARTS: ${{ needs.mutation-part.result }}
+        run: |
+          set -euo pipefail
+          echo "plan=$PLAN parts=$PARTS"
+          if [ "$PLAN" != 'success' ] || [ "$PARTS" != 'success' ]; then
+            echo "::error::A mutation part is missing — the mutation score was never measured."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCORE_REF }}
+          persist-credentials: false
+
+      - name: Check the planned commit
+        env:
+          COMMIT: ${{ needs.mutation-plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$COMMIT" ]; then
+            echo "::error::Checked out $actual, but the mutation plan split ${COMMIT:-no commit}. Start the run again."
+            exit 1
+          fi
+
+      - name: Checkout mutation helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: Build/Scripts/release-mutation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download the reports of the parts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-part-*
+          merge-multiple: true
+          path: mutation-parts
+
+      # Exits non-zero below a floor of infection.json5, after writing the
+      # report: the bundle then shows the score that failed.
+      - name: Merge the reports and apply the floors
+        run: python3 .workflow-tools/Build/Scripts/release-mutation.py merge mutation-parts stage
+
+      - name: Upload mutation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-inputs-mutation
+          overwrite: true
+          path: stage/
+          retention-days: 7
+          # Without a complete set of parts there is no report. The bundle
+          # records that as a missing measurement.
+          if-no-files-found: warn

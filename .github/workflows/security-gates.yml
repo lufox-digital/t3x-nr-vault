@@ -202,9 +202,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # A release below the floors of infection.json5 stops after its tag is public,
+  # so its pull request needs the score of all classes.
+  release-score:
+    name: Release mutation score
+    if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
+    uses: ./.github/workflows/mutation.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ github.sha }}
+
   security-gates:
     name: Security gates
-    needs: [detect, mutation]
+    needs: [detect, mutation, release-score]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -218,9 +229,16 @@ jobs:
           DETECT_RESULT: ${{ needs.detect.result }}
           MUTATION_RESULT: ${{ needs.mutation.result }}
           SECURITY_CHANGED: ${{ needs.detect.outputs.security-changed }}
+          RELEASE_BRANCH: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') }}
+          RELEASE_SCORE_RESULT: ${{ needs.release-score.result }}
         run: |
           set -euo pipefail
-          echo "detect=$DETECT_RESULT security-changed=$SECURITY_CHANGED mutation=$MUTATION_RESULT"
+          echo "detect=$DETECT_RESULT security-changed=$SECURITY_CHANGED mutation=$MUTATION_RESULT release-branch=$RELEASE_BRANCH release-score=$RELEASE_SCORE_RESULT"
+
+          if [ "$RELEASE_BRANCH" = "true" ] && [ "$RELEASE_SCORE_RESULT" != "success" ]; then
+            echo "::error::The mutation score of all classes did not pass ($RELEASE_SCORE_RESULT). The release evidence would stop this release after its tag. Detect more mutants with unit tests; see the job 'Release mutation score'."
+            exit 1
+          fi
 
           if [ "$DETECT_RESULT" != "success" ]; then
             echo "::error::Change detection failed ($DETECT_RESULT) — refusing to pass the security gate."

@@ -175,7 +175,7 @@ rules below on top of the normal PR process.
 | `Classes/Audit/` | Tamper-evident audit log and its hash chain |
 | `Classes/Http/` | Outbound credential path, SSRF/DNS-pin middleware, host allow-list, OAuth token leg |
 | `infection-security.json5`, `.github/workflows/security-gates.yml` | The mutation ratchet that guards the above |
-| `.github/workflows/release-evidence.yml`, `Build/Scripts/collect-evidence.php` | The release evidence bundle |
+| `.github/workflows/release-evidence.yml`, `.github/workflows/mutation.yml`, `Build/Scripts/collect-evidence.php` | The release evidence bundle |
 | `SECURITY.md` | The published security policy and its SLAs |
 
 A change counts as security-critical if it touches any of these, **or** if it
