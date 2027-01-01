@@ -76,6 +76,7 @@ final readonly class AuditController
     public function __construct(
         private ModuleTemplateFactory $moduleTemplateFactory,
         private IconFactory $iconFactory,
+        private LinkButtonFactory $linkButtonFactory,
         private PageRenderer $pageRenderer,
         private AuditLogServiceInterface $auditLogService,
         private UriBuilder $uriBuilder,
@@ -218,7 +219,7 @@ final readonly class AuditController
         $moduleTemplate->makeDocHeaderModuleMenu();
 
         $buttonBar  = $moduleTemplate->getDocHeaderComponent()->getButtonBar();
-        $backButton = $buttonBar->makeLinkButton()
+        $backButton = $this->linkButtonFactory->create($buttonBar)
             ->setIcon($this->iconFactory->getIcon('actions-view-go-back', IconSize::SMALL))
             ->setTitle($this->getLanguageService()->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:action.back'))
             ->setHref((string) $this->uriBuilder->buildUriFromRoute(self::MODULE_NAME));
@@ -696,7 +697,7 @@ final readonly class AuditController
         // UI never offers an operation that would answer 403.
         if ($this->accessGuard->isGranted(VaultPermission::AuditView)) {
             // Verify Chain button
-            $verifyButton = $buttonBar->makeLinkButton()
+            $verifyButton = $this->linkButtonFactory->create($buttonBar)
                 ->setHref((string) $this->uriBuilder->buildUriFromRoute(self::MODULE_NAME . '.verifyChain'))
                 ->setTitle($lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:audit.verify_chain'))
                 ->setIcon($this->iconFactory->getIcon('actions-check', IconSize::SMALL));
@@ -705,14 +706,14 @@ final readonly class AuditController
 
         if ($this->accessGuard->isGranted(VaultPermission::AuditExport)) {
             // Export JSON button
-            $exportJsonButton = $buttonBar->makeLinkButton()
+            $exportJsonButton = $this->linkButtonFactory->create($buttonBar)
                 ->setHref((string) $this->uriBuilder->buildUriFromRoute(self::MODULE_NAME . '.export', ['format' => 'json']))
                 ->setTitle($lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:audit.export') . ' JSON')
                 ->setIcon($this->iconFactory->getIcon('actions-download', IconSize::SMALL));
             $buttonBar->addButton($exportJsonButton, ButtonBar::BUTTON_POSITION_LEFT, 2);
 
             // Export CSV button
-            $exportCsvButton = $buttonBar->makeLinkButton()
+            $exportCsvButton = $this->linkButtonFactory->create($buttonBar)
                 ->setHref((string) $this->uriBuilder->buildUriFromRoute(self::MODULE_NAME . '.export', ['format' => 'csv']))
                 ->setTitle($lang->sL('LLL:EXT:nr_vault/Resources/Private/Language/locallang_mod.xlf:audit.export') . ' CSV')
                 ->setIcon($this->iconFactory->getIcon('actions-document-export-csv', IconSize::SMALL));
