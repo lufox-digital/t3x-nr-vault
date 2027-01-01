@@ -43,7 +43,7 @@ final class PageSecretsHookTest extends TestCase
             if ($data['pid'] === 5) {
                 $putBack[] = $criteria['uid'];
                 if ($criteria['uid'] === 1) {
-                    throw new RuntimeException('connection lost', 1798052531);
+                    throw new SimulatedFailureException('connection lost', 1798052531);
                 }
             }
 

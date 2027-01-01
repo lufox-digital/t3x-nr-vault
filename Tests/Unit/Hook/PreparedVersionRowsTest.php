@@ -12,6 +12,7 @@ namespace Netresearch\NrVault\Tests\Unit\Hook;
 use ArrayObject;
 use Netresearch\NrVault\Domain\Repository\SecretRepositoryInterface;
 use Netresearch\NrVault\Hook\PreparedVersionRows;
+use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -45,7 +46,7 @@ final class PreparedVersionRowsTest extends TestCase
             }
 
             if ($state['fails'] === true && $criteria['uid'] === 8) {
-                throw new RuntimeException('held-1 written', 1798052505);
+                throw new SimulatedFailureException('held-1 written', 1798052505);
             }
 
             $putBack[] = $criteria['uid'];
@@ -58,7 +59,7 @@ final class PreparedVersionRowsTest extends TestCase
         $logger->expects(self::once())->method('log')->with(
             LogLevel::ERROR,
             self::stringContains('could not be put back'),
-            ['table' => self::TABLE, 'uid' => 8, 'column' => 'api_key', 'exceptionClass' => RuntimeException::class],
+            ['table' => self::TABLE, 'uid' => 8, 'column' => 'api_key', 'exceptionClass' => SimulatedFailureException::class],
         )->willThrowException(new RuntimeException('disk full', 1798052521));
         $subject     = new PreparedVersionRows($pool, $logger, self::createStub(SecretRepositoryInterface::class));
         $dataHandler = self::createStub(DataHandler::class);

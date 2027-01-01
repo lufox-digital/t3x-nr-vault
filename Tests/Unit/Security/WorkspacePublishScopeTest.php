@@ -10,10 +10,10 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Tests\Unit\Security;
 
 use Netresearch\NrVault\Security\WorkspacePublishScope;
+use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
-use RuntimeException;
 
 #[CoversClass(WorkspacePublishScope::class)]
 final class WorkspacePublishScopeTest extends TestCase
@@ -55,9 +55,9 @@ final class WorkspacePublishScopeTest extends TestCase
 
         try {
             $subject->run(['live'], static function (): never {
-                throw new RuntimeException('publish failed', 1795300001);
+                throw new SimulatedFailureException('publish failed', 1795300001);
             });
-        } catch (RuntimeException $e) {
+        } catch (SimulatedFailureException $e) {
             $codes[] = $e->getCode();
         }
 

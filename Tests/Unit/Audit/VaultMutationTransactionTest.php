@@ -18,6 +18,7 @@ use Doctrine\DBAL\Result;
 use LogicException;
 use Netresearch\NrVault\Audit\VaultMutationTransaction;
 use Netresearch\NrVault\Exception\AuditWriteException;
+use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Test;
@@ -280,7 +281,7 @@ final class VaultMutationTransactionTest extends TestCase
 
         $this->expectExceptionMessageToContain('The step failed');
         $subject->withLastStep(
-            static fn (): never => throw new RuntimeException('The step failed', 1798052403),
+            static fn (): never => throw new SimulatedFailureException('The step failed', 1798052403),
             static function () use ($subject): void {
                 $subject->run(static function (): void {});
             },

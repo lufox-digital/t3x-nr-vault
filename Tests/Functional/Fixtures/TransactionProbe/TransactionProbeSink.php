@@ -14,7 +14,7 @@ use Netresearch\NrVault\Audit\AuditIntegrityAlert;
 use Netresearch\NrVault\Audit\AuditLogEntry;
 use Netresearch\NrVault\Audit\AuditLogService;
 use Netresearch\NrVault\Audit\Sink\AuditSinkInterface;
-use RuntimeException;
+use Netresearch\NrVault\Tests\Support\SimulatedFailureException;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 
 /**
@@ -40,7 +40,7 @@ final class TransactionProbeSink implements AuditSinkInterface
             'transactionActive' => $this->connectionPool->getConnectionForTable(AuditLogService::TABLE_NAME)->isTransactionActive(),
         ];
         if (self::$fails) {
-            throw new RuntimeException('The probe sink failed', 1798052494);
+            throw new SimulatedFailureException('The probe sink failed', 1798052494);
         }
     }
 
