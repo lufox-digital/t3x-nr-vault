@@ -1,0 +1,1 @@
+- Code that sends a request with `OAuthConfig::refreshToken()` inside its own database transaction gets an `OAuthException` when no valid access token is cached. Call `getAccessToken()`, or send the request, before the transaction starts.

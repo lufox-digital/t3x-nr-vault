@@ -823,6 +823,16 @@ of the one that was sent. When another write changes the stored token at that
 moment, the store is repeated only while the vault still holds the token that
 was sent; a token of a parallel refresh stays, with a warning in the log.
 
+A refresh grant is refused with an :php:`OAuthException` while a database
+transaction is open on the connection of the vault tables. Nothing is sent then.
+A rollback would lose the new refresh token, and the server may have made the
+old one invalid. Request the access token before the transaction starts. A
+cached token is returned in a transaction too, and the ``client_credentials``
+grant is not affected. The refusal does not fall back to
+``client_credentials``, so a request never changes its account because of a
+transaction. The check sees a transaction that was started through the
+TYPO3 database connection, and it needs the vault service of this extension.
+
 :php:`OAuthTokenManager::getAccessToken()` returns the access-token string and
 caches the token within that manager instance. Responses without ``expires_in``
 default to a 3600-second lifetime; responses without ``token_type`` default to

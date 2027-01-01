@@ -298,6 +298,17 @@ final readonly class VaultService implements VaultServiceInterface, SingletonInt
     }
 
     /**
+     * Can a secret that is stored now get lost, because a transaction is open
+     * and can be rolled back? The local adapter refuses such a store.
+     *
+     * @internal
+     */
+    public function isInTransaction(): bool
+    {
+        return $this->mutationTransaction?->isConnectionInTransaction() === true;
+    }
+
+    /**
      * The audit `reason` for an availability change: the direction first, so
      * the entry is readable without decoding the context, then whatever
      * justification the operator supplied.

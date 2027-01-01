@@ -46,6 +46,17 @@ final class OAuthException extends VaultException
         return $self;
     }
 
+    /**
+     * The refusal of a refresh grant before anything is sent.
+     */
+    public static function transactionOpen(): self
+    {
+        return new self(
+            'OAuth refresh_token request not sent: a database transaction is open, and its rollback would lose a renewed refresh token. Request the access token before the transaction starts.',
+            6120394857,
+        );
+    }
+
     public static function missingAccessToken(): self
     {
         return new self(

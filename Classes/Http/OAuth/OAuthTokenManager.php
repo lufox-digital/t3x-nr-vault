@@ -28,6 +28,7 @@ use Netresearch\NrVault\Http\SecureHttpClientFactory;
 use Netresearch\NrVault\Http\StreamingSink;
 use Netresearch\NrVault\Http\StreamingTransfer;
 use Netresearch\NrVault\Http\TransferProgress;
+use Netresearch\NrVault\Service\VaultService;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\BoundedResponseBody;
 use Psr\Http\Client\ClientExceptionInterface;
@@ -305,7 +306,7 @@ final class OAuthTokenManager
      * Both the failed refresh and the subsequent fallback are audit-
      * logged so an operator can see the fallback happened.
      *
-     * @throws OAuthException If both refresh and fallback fail
+     * @throws OAuthException If both refresh and fallback fail, or a database transaction is open
      */
     private function fetchTokenWithFallback(
         OAuthConfig $config,
@@ -313,6 +314,13 @@ final class OAuthTokenManager
     ): OAuthToken {
         if ($config->grantType !== 'refresh_token') {
             return $this->fetchToken($config, $cancellationSignal);
+        }
+
+        // The server can answer with a new refresh token and invalidate the
+        // stored one. In an open transaction the new one could not be kept, so
+        // nothing is read from the vault and nothing is sent.
+        if ($this->vaultService instanceof VaultService && $this->vaultService->isInTransaction()) {
+            throw OAuthException::transactionOpen();
         }
 
         try {
