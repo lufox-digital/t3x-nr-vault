@@ -288,8 +288,8 @@ final class DataHandlerHook
      */
     public function processDatamap_afterAllOperations(DataHandler $dataHandler): void // NOSONAR: TYPO3 DataHandler hook method name (fixed API contract)
     {
-        foreach ($this->flexFormVaultHook->takeSharedClears($dataHandler) as $clear) {
-            $this->emptyVersionsHolding($clear['table'], $clear['column'], $clear['identifier'], $clear['uid'], $dataHandler, isShared: true, embedded: true);
+        foreach ($this->flexFormVaultHook->takeClears($dataHandler) as $clear) {
+            $this->emptyVersionsHolding($clear['table'], $clear['column'], $clear['identifier'], $clear['uid'], $dataHandler, isShared: $clear['isShared'], embedded: true);
         }
 
         $this->replacedSecretCleanup->settle($dataHandler);

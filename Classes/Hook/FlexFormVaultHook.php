@@ -80,8 +80,8 @@ final class FlexFormVaultHook
      */
     private WeakMap $pendingFlexSecrets;
 
-    /** @var WeakMap<DataHandler, list<array{table: string, uid: int, column: string, identifier: string}>> */
-    private WeakMap $sharedClears;
+    /** @var WeakMap<DataHandler, list<array{table: string, uid: int, column: string, identifier: string, isShared: bool}>> */
+    private WeakMap $liveClears;
 
     /**
      * The XML a default-language record stored before its own write in a run,
@@ -156,7 +156,7 @@ final class FlexFormVaultHook
         private readonly ?ClearedTranslationCleanup $clearedTranslationCleanup = null,
     ) {
         $this->pendingFlexSecrets   = new WeakMap();
-        $this->sharedClears         = new WeakMap();
+        $this->liveClears           = new WeakMap();
         $this->duplicationCommands  = new WeakMap();
         $this->discardedFlexSecrets = new WeakMap();
         $this->keptLiveFlexSecrets  = new WeakMap();
@@ -241,20 +241,20 @@ final class FlexFormVaultHook
     {
         $this->replacedSecretCleanup->reset($dataHandler);
         $this->clearedTranslationCleanup?->reset($dataHandler);
-        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler], $this->sharedClears[$dataHandler]);
+        unset($this->sharedBeforeWrite[$dataHandler], $this->pendingFlexSecrets[$dataHandler], $this->liveClears[$dataHandler]);
     }
 
     /**
-     * The elements this data map run cleared while another record keeps their
-     * secret. {@see DataHandlerHook} empties the versions of these records, as
-     * for the vault fields of a plain column.
+     * The elements this data map run cleared, and whether another record keeps
+     * their secret. {@see DataHandlerHook} empties the versions of these
+     * records, as for the vault fields of a plain column.
      *
-     * @return list<array{table: string, uid: int, column: string, identifier: string}>
+     * @return list<array{table: string, uid: int, column: string, identifier: string, isShared: bool}>
      */
-    public function takeSharedClears(DataHandler $dataHandler): array
+    public function takeClears(DataHandler $dataHandler): array
     {
-        $clears = $this->sharedClears[$dataHandler] ?? [];
-        unset($this->sharedClears[$dataHandler]);
+        $clears = $this->liveClears[$dataHandler] ?? [];
+        unset($this->liveClears[$dataHandler]);
 
         return $clears;
     }
@@ -2194,10 +2194,12 @@ final class FlexFormVaultHook
                     }
 
                     $this->collectClear($dataHandler, $table, $pending->flexField, $pending->identifier, $uid);
+                    $this->liveClears[$dataHandler] ??= [];
+                    $this->liveClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->identifier, 'isShared' => false];
                 } elseif ($pending->replacedIdentifier !== '') {
                     $this->replacedSecretCleanup->collect($dataHandler, $table, $uid, $pending->flexField, $pending->replacedIdentifier, true);
-                    $this->sharedClears[$dataHandler] ??= [];
-                    $this->sharedClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->replacedIdentifier];
+                    $this->liveClears[$dataHandler] ??= [];
+                    $this->liveClears[$dataHandler][] = ['table' => $table, 'uid' => $uid, 'column' => $pending->flexField, 'identifier' => $pending->replacedIdentifier, 'isShared' => true];
                 }
             } elseif ($pending->isNew) {
                 $options = [

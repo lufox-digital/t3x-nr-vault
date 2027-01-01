@@ -301,6 +301,29 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
     }
 
     /**
+     * Core refuses the submitted state, so the translation goes on holding the
+     * secret with a state of its own.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aStateThatCoreRefusesDoesNotTakeTheSecretFromATranslation(string $table): void
+    {
+        [$parent, $shared] = $this->parentWithSecret($table);
+        $this->getConnectionPool()->getConnectionForTable($table)->update($table, ['pid' => 1], ['uid' => $parent]);
+        $translation = $this->translationOf($table, $parent, 'custom');
+        $this->allowEditor($table, $shared);
+
+        $this->process([$table => [
+            $parent      => $this->submitted($table, $shared, '', ''),
+            $translation => ['l10n_state' => [$this->fieldOf($table) => 'parent']],
+        ]]);
+
+        $this->setUpBackendUser(1);
+        self::assertSame('', $this->identifierOf($table, $parent));
+        self::assertSame('the value', $this->valueOf($table, $translation));
+    }
+
+    /**
      * Core refuses to hand the clear on to a record that the editor may not
      * edit. It must not go on naming the deleted secret.
      */
@@ -328,9 +351,7 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
         self::assertSame('', $this->identifierOf($table, $source));
         self::assertFalse($this->get(VaultServiceInterface::class)->exists($own));
         self::assertSame('', $this->identifierOf($table, $follower));
-        if ($table === self::TCA) {
-            self::assertSame('', $this->identifierOf($table, $version), 'Its workspace version');
-        }
+        self::assertSame('', $this->identifierOf($table, $version), 'Its workspace version');
     }
 
     /**
@@ -437,6 +458,29 @@ final class TranslationStateSecretTest extends AbstractVaultFunctionalTestCase
         self::assertSame('', $this->identifierOf($table, $this->versionOf($table, $parent)));
         self::assertSame($shared, $this->identifierOf($table, $this->versionOf($table, $translation)));
         self::assertSame(['Field "' . $this->fieldOf($table) . '" was cleared. The field was also emptied in the workspace versions that still held it (workspace "Workspace", record ' . $table . ':' . $parent . '); publishing such a version publishes an empty field.'], $this->flashMessages());
+    }
+
+    /**
+     * No record holds the secret any more. Publishing the version must not
+     * bring back its identifier.
+     */
+    #[Test]
+    #[DataProvider('tables')]
+    public function aLiveClearThatDeletesTheSecretEmptiesTheVersions(string $table): void
+    {
+        $this->addWorkspace();
+        [$record, $identifier] = $this->parentWithSecret($table);
+        $GLOBALS['BE_USER']->setWorkspace(1);
+        self::assertSame('', $this->process([$table => [$record => ['title' => 'Changed']]]));
+        $GLOBALS['BE_USER']->setWorkspace(0);
+        $version = $this->versionOf($table, $record);
+        self::assertSame($identifier, $this->identifierOf($table, $version));
+
+        self::assertSame('', $this->process([$table => [$record => $this->submitted($table, $identifier, '', '')]]));
+
+        self::assertFalse($this->get(VaultServiceInterface::class)->exists($identifier));
+        self::assertSame('', $this->identifierOf($table, $version));
+        self::assertCount(1, $this->flashMessages());
     }
 
     /**
