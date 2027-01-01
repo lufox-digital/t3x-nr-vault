@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace Netresearch\NrVault\Command;
 
 use DateTimeImmutable;
+use Doctrine\DBAL\Exception as DbalException;
 use Exception;
 use JsonException;
 use Netresearch\NrVault\Audit\AuditAction;
@@ -346,7 +347,7 @@ final class VaultAuditCommand extends Command
             };
 
             return Command::SUCCESS;
-        } catch (VaultException $e) {
+        } catch (DbalException|VaultException $e) {
             return $this->fail($input, $output, $io, $e->getMessage());
         }
     }

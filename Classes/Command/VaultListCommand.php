@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Command;
 
+use Doctrine\DBAL\Exception as DbalException;
 use Netresearch\NrVault\Domain\Dto\SecretMetadata;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Service\VaultServiceInterface;
@@ -99,7 +100,7 @@ final class VaultListCommand extends Command
             };
 
             return Command::SUCCESS;
-        } catch (VaultException $e) {
+        } catch (DbalException|VaultException $e) {
             // CSV has no place for an error: the standard output stays empty.
             match ($format) {
                 'json'  => $output->writeln(json_encode(['error' => $e->getMessage()], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW),

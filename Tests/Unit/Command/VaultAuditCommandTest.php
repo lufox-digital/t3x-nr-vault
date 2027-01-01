@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Command;
 
+use Doctrine\DBAL\ConnectionException;
 use Netresearch\NrVault\Audit\AuditChainAnchorStoreInterface;
 use Netresearch\NrVault\Audit\AuditLogEntry;
 use Netresearch\NrVault\Audit\AuditLogServiceInterface;
@@ -33,6 +34,7 @@ use ReflectionMethod;
 use RuntimeException;
 use Symfony\Component\Console\Application;
 use Symfony\Component\Console\Tester\CommandTester;
+use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
@@ -388,10 +390,10 @@ final class VaultAuditCommandTest extends TestCase
      */
     #[Test]
     #[DataProvider('failedListingProvider')]
-    public function keepsAnErrorOutOfTheMachineFormat(array $arguments, array $granted, int $readerUid, string $message): void
+    public function keepsAnErrorOutOfTheMachineFormat(array $arguments, array $granted, int $readerUid, string $message, ?Throwable $failure = null): void
     {
         $this->grantedPermissions = $granted;
-        $this->auditLogService->method('query')->willThrowException(new VaultException('Audit query failed'));
+        $this->auditLogService->method('query')->willThrowException($failure ?? new VaultException('Audit query failed'));
         $configuration = self::createStub(ExtensionConfigurationInterface::class);
         $configuration->method('getAuditReaderBeUserUid')->willReturn($readerUid);
         $actorContext = self::createStub(TechnicalActorContextInterface::class);
@@ -412,11 +414,12 @@ final class VaultAuditCommandTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{array<string, bool>, list<VaultPermission>, int, string}>
+     * @return iterable<string, array{0: array<string, bool>, 1: list<VaultPermission>, 2: int, 3: string, 4?: Throwable}>
      */
     public static function failedListingProvider(): iterable
     {
         yield 'query failed' => [[], [VaultPermission::AuditView], 0, 'Audit query failed'];
+        yield 'database failed' => [[], [VaultPermission::AuditView], 0, 'no such table', new ConnectionException('no such table')];
         yield 'permission missing' => [[], [], 0, 'Access denied: the "audit.view" permission is required'];
         yield 'no reader configured' => [['--as-audit-reader' => true], [], 0, 'No audit reader is configured.'];
         yield 'reader not usable' => [['--as-audit-reader' => true], [], 6, 'could not be read as the audit reader: database unavailable'];
