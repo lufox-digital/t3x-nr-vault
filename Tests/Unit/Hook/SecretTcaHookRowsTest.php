@@ -456,6 +456,7 @@ final class SecretTcaHookRowsTest extends TestCase
 
         self::assertSame('new_key', $this->row(self::TABLE, 42)['identifier']);
         self::assertSame([3, 4], $this->memberGroups(self::READ_GROUPS, 42));
+        self::assertSame(2, $this->row(self::TABLE, 42)['allowed_groups']);
         self::assertSame([], $this->vaultCalls);
         self::assertSame([], $this->logEntries);
         self::assertSame([['new_key', 'create', true, null, 'FormEngine create: identifier, description, allowed_groups']], $this->auditEntries);
@@ -1052,7 +1053,7 @@ final class SecretTcaHookRowsTest extends TestCase
         $groups  = $fieldArray;
         $written = [];
         foreach ($fieldArray as $column => $value) {
-            $written[(string) $column] = isset(self::GROUP_TABLES[$column]) ? 1 : $value;
+            $written[(string) $column] = isset(self::GROUP_TABLES[$column]) && \is_string($value) ? count(explode(',', $value)) : $value;
         }
 
         $this->hook->processDatamap_postProcessFieldArray('new', self::TABLE, $newId, $written, $this->dataHandler);
