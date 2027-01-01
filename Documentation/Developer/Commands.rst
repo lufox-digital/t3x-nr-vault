@@ -1114,6 +1114,11 @@ record edited in between keeps the edit. A field that holds a
 ``%vault(<identifier>)%`` reference is not migrated, also not with
 ``--force``: the reference is no plaintext.
 
+A field that holds an identifier the migration module made from a pattern is
+left alone too, also with ``--force``. The record link of the secret has to
+name the same table and field. The output counts these records as "Already
+migrated". Records with a UUID identifier are left out without being counted.
+
 Hidden records and records outside their start and end time are migrated too;
 soft-deleted records are not. The migration module in the backend and its scan
 apply the same visibility rules; which values they then skip as identifiers
@@ -1202,6 +1207,12 @@ Options
    identifier of existing secret <identifier>, left unchanged``, the field and
    the secret stay as they are, and the command exits with 1.
 
+--yes
+   Migrate without the confirmation prompt. A live run that finds records to
+   migrate and cannot get an answer to the prompt (``-n``, or cron and CI with
+   no input) migrates nothing without ``--yes``, says so and exits with 1. A
+   dry run, and a run that finds nothing to migrate, exit with 0.
+
 --clear-source
    Deprecated, has no effect. It used to empty the field after the store; the
    field now holds the vault identifier instead.
@@ -1230,6 +1241,9 @@ Example
 
    # Migrate with specific records
    vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --where="pid=1"
+
+   # Migrate unattended (cron, CI)
+   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --yes
 
 .. _command-cleanup-orphans:
 

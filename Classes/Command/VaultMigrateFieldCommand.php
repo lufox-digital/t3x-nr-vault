@@ -16,6 +16,7 @@ use Netresearch\NrVault\Exception\MutationNotificationException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Utility\IdentifierValidator;
 use SensitiveParameter;
@@ -50,6 +51,7 @@ use function strlen;
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --dry-run
  *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --batch-size=100
+ *   vendor/bin/typo3 vault:migrate-field tx_myext_settings api_key --yes
  */
 #[AsCommand(
     name: 'vault:migrate-field',
@@ -61,6 +63,7 @@ final class VaultMigrateFieldCommand extends Command
         private readonly VaultServiceInterface $vaultService,
         private readonly ConnectionPool $connectionPool,
         private readonly RecordLinkFactoryInterface $recordLinkFactory,
+        private readonly LinkedSecretLookup $linkedSecretLookup,
     ) {
         parent::__construct();
     }
@@ -104,6 +107,12 @@ final class VaultMigrateFieldCommand extends Command
                 'Also migrate values that look like vault identifiers but name no secret',
             )
             ->addOption(
+                'yes',
+                null,
+                InputOption::VALUE_NONE,
+                'Migrate without the confirmation prompt, for unattended runs',
+            )
+            ->addOption(
                 'clear-source',
                 null,
                 InputOption::VALUE_NONE,
@@ -137,12 +146,17 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         $dryRun      = (bool) $input->getOption('dry-run');
-        $batchSize   = $input->getOption('batch-size');
+        $batchSize   = filter_var($input->getOption('batch-size'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $whereClause = $input->getOption('where');
         $force       = (bool) $input->getOption('force');
 
-        assert(is_int($batchSize) && $batchSize >= 1);
         assert($whereClause === null || is_string($whereClause));
+
+        if ($batchSize === false) {
+            $io->error('--batch-size must be a whole number of at least 1.');
+
+            return Command::FAILURE;
+        }
 
         $io->title('Vault Field Migration');
         $io->text([
@@ -170,8 +184,14 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         // Get records to migrate
-        $records      = $this->getRecordsToMigrate($table, $field, $uidField, $whereClause, $force);
-        $totalRecords = count($records);
+        $candidates      = $this->getRecordsToMigrate($table, $field, $uidField, $whereClause, $force);
+        $records         = $this->withoutLinkedIdentifiers($candidates, $table, $field);
+        $totalRecords    = count($records);
+        $alreadyMigrated = count($candidates) - $totalRecords;
+
+        if ($alreadyMigrated > 0) {
+            $io->text(sprintf('Already migrated: <info>%d</info> records hold the identifier of a secret linked to this field', $alreadyMigrated));
+        }
 
         if ($totalRecords === 0) {
             $io->success('No records found to migrate');
@@ -188,11 +208,9 @@ final class VaultMigrateFieldCommand extends Command
             return Command::SUCCESS;
         }
 
-        // Confirm migration
-        if (!$io->confirm('Proceed with migration?', false)) {
-            $io->warning('Migration cancelled');
-
-            return Command::SUCCESS;
+        $stopped = $this->exitCodeWithoutConfirmation($input, $io, $totalRecords);
+        if ($stopped !== null) {
+            return $stopped;
         }
 
         // Process in batches
@@ -244,6 +262,33 @@ final class VaultMigrateFieldCommand extends Command
             'Test that the field displays correctly in the TYPO3 backend',
             'Update any code that reads this field to use VaultFieldResolver::resolveFields()',
         ]);
+
+        return Command::SUCCESS;
+    }
+
+    /**
+     * Ask for the confirmation, unless --yes gives it. Returns the exit code
+     * of a run that stops here, or null when the migration may start.
+     */
+    private function exitCodeWithoutConfirmation(InputInterface $input, SymfonyStyle $io, int $totalRecords): ?int
+    {
+        if ((bool) $input->getOption('yes') || $io->confirm('Proceed with migration?', false)) {
+            return null;
+        }
+
+        // Without a terminal (-n), or when the input ends before the answer,
+        // the question gets its default "no"; Symfony marks the input
+        // non-interactive then. That is no cancellation.
+        if (!$input->isInteractive()) {
+            $io->error(sprintf(
+                'Migrated nothing: %d records need a confirmation, and this run cannot ask for one. Pass --yes to migrate them unattended.',
+                $totalRecords,
+            ));
+
+            return Command::FAILURE;
+        }
+
+        $io->warning('Migration cancelled');
 
         return Command::SUCCESS;
     }
@@ -602,6 +647,30 @@ final class VaultMigrateFieldCommand extends Command
         }
 
         return $queryBuilder->executeQuery()->fetchAllAssociative();
+    }
+
+    /**
+     * Leave out the records whose field holds an identifier the migration
+     * module made from a pattern. It has no format of its own, so the secrets
+     * linked to the field decide. A UUID stays in: only --force selects one,
+     * and migrateRecord() reports it.
+     *
+     * @param array<int, array<string, mixed>> $records
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function withoutLinkedIdentifiers(#[SensitiveParameter] array $records, string $table, string $field): array
+    {
+        $linkedIdentifiers = $this->linkedSecretLookup->identifiersOfColumn($table, $field);
+
+        return array_values(array_filter(
+            $records,
+            static function (#[SensitiveParameter] array $record) use ($field, $linkedIdentifiers): bool {
+                $value = $record[$field] ?? null;
+
+                return !is_string($value) || !isset($linkedIdentifiers[$value]) || IdentifierValidator::looksLikeVaultIdentifier($value);
+            },
+        ));
     }
 
     /**

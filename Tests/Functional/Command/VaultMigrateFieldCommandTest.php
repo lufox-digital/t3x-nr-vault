@@ -17,6 +17,7 @@ use Netresearch\NrVault\Command\VaultMigrateFieldCommand;
 use Netresearch\NrVault\Domain\Dto\OrphanReference;
 use Netresearch\NrVault\Domain\Dto\SecretRecordLink;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Functional\AbstractVaultFunctionalTestCase;
 use Netresearch\NrVault\Utility\IdentifierValidator;
@@ -156,8 +157,13 @@ final class VaultMigrateFieldCommandTest extends AbstractVaultFunctionalTestCase
             }
         };
 
-        $command = new VaultMigrateFieldCommand($this->get(VaultServiceInterface::class), $this->get(ConnectionPool::class), $editing);
-        $tester  = new CommandTester($command);
+        $command = new VaultMigrateFieldCommand(
+            $this->get(VaultServiceInterface::class),
+            $this->get(ConnectionPool::class),
+            $editing,
+            new LinkedSecretLookup($this->get(ConnectionPool::class)),
+        );
+        $tester = new CommandTester($command);
         $tester->setInputs(['yes']);
 
         $exitCode = $tester->execute(['table' => self::FIXTURE_TABLE, 'field' => self::FIXTURE_COLUMN]);
@@ -218,6 +224,61 @@ final class VaultMigrateFieldCommandTest extends AbstractVaultFunctionalTestCase
         $vaultService = $this->get(VaultServiceInterface::class);
         self::assertSame('migrate-field-plaintext', $vaultService->retrieve($identifier));
         $vaultService->delete($identifier, self::CLEANUP_REASON);
+    }
+
+    /**
+     * An unattended run (cron, CI) migrates with --yes (#602).
+     */
+    #[Test]
+    public function anUnattendedRunWithYesMigrates(): void
+    {
+        $this->createFixtureTable();
+        $connection = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $connection->insert(self::FIXTURE_TABLE, ['uid' => 1, self::FIXTURE_COLUMN => 'unattended-plaintext']);
+
+        $tester   = new CommandTester($this->get(VaultMigrateFieldCommand::class));
+        $exitCode = $tester->execute(
+            ['table' => self::FIXTURE_TABLE, 'field' => self::FIXTURE_COLUMN, '--yes' => true],
+            ['interactive' => false],
+        );
+
+        self::assertSame(0, $exitCode, $tester->getDisplay());
+        $migrated = $this->migratedSecretsByUid();
+        self::assertSame([1], array_keys($migrated));
+        self::assertSame('unattended-plaintext', $this->get(VaultServiceInterface::class)->retrieve($migrated[1]));
+    }
+
+    /**
+     * A field the migration module migrated holds an identifier made from a
+     * pattern. The secret's record link tells it from plaintext, also in a
+     * row that shares the value.
+     */
+    #[Test]
+    public function aFieldTheModuleMigratedIsLeftAlone(): void
+    {
+        $this->createFixtureTable();
+        $connection   = $this->get(ConnectionPool::class)->getConnectionForTable(self::FIXTURE_TABLE);
+        $vaultService = $this->get(VaultServiceInterface::class);
+        $vaultService->store('module_key_1', 'module-plaintext', [
+            'metadata' => SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, self::FIXTURE_TABLE, self::FIXTURE_COLUMN, 1),
+        ]);
+        $connection->insert(self::FIXTURE_TABLE, ['uid' => 1, self::FIXTURE_COLUMN => 'module_key_1']);
+        $connection->insert(self::FIXTURE_TABLE, ['uid' => 2, self::FIXTURE_COLUMN => 'module_key_1']);
+
+        $tester   = new CommandTester($this->get(VaultMigrateFieldCommand::class));
+        $exitCode = $tester->execute(
+            ['table' => self::FIXTURE_TABLE, 'field' => self::FIXTURE_COLUMN, '--yes' => true],
+            ['interactive' => false],
+        );
+
+        self::assertSame(0, $exitCode, $tester->getDisplay());
+        self::assertStringContainsString('Already migrated: 2', $tester->getDisplay());
+        self::assertSame(
+            ['module_key_1', 'module_key_1'],
+            $connection->select([self::FIXTURE_COLUMN], self::FIXTURE_TABLE, [], [], ['uid' => 'ASC'])->fetchFirstColumn(),
+        );
+        self::assertCount(1, $vaultService->list(), 'No secret was added');
+        self::assertSame('module-plaintext', $vaultService->retrieve('module_key_1'));
     }
 
     /**

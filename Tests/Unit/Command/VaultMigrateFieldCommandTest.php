@@ -22,6 +22,7 @@ use Netresearch\NrVault\Exception\AccessDeniedException;
 use Netresearch\NrVault\Exception\SecretNotFoundException;
 use Netresearch\NrVault\Exception\VaultException;
 use Netresearch\NrVault\Hook\RecordLinkFactoryInterface;
+use Netresearch\NrVault\Service\LinkedSecretLookup;
 use Netresearch\NrVault\Service\VaultServiceInterface;
 use Netresearch\NrVault\Tests\Unit\Fixtures\SecretFixtureBuilder;
 use Netresearch\NrVault\Tests\Unit\TestCase;
@@ -29,8 +30,12 @@ use Netresearch\NrVault\Utility\IdentifierValidator;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Input\StringInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\Console\Tester\CommandTester;
 use Throwable;
 use TYPO3\CMS\Core\Database\Connection;
@@ -42,6 +47,7 @@ use function array_keys;
 use function count;
 use function is_int;
 use function is_string;
+use function json_encode;
 use function sprintf;
 
 /**
@@ -63,6 +69,9 @@ final class VaultMigrateFieldCommandTest extends TestCase
     /** A value in the format of a vault identifier. */
     private const IDENTIFIER_LIKE_VALUE = '01937b6e-4b6c-7abc-8def-0123456789ab';
 
+    /** The arguments of a run over the field the stubbed table has. */
+    private const ONE_FIELD = ['table' => 'tx_myext_settings', 'field' => 'api_key'];
+
     private VaultServiceInterface $vaultService;
 
     private ConnectionPool $connectionPool;
@@ -77,6 +86,13 @@ final class VaultMigrateFieldCommandTest extends TestCase
      * @var ArrayObject<int, array{string, mixed}>
      */
     private ArrayObject $writtenColumns;
+
+    /**
+     * The rows of the secret table that LinkedSecretLookup reads.
+     *
+     * @var list<array{identifier: string, metadata: string}>
+     */
+    private array $linkedSecrets = [];
 
     /**
      * Every value the stubbed query builder bound as a parameter.
@@ -108,6 +124,7 @@ final class VaultMigrateFieldCommandTest extends TestCase
             $this->vaultService,
             $this->connectionPool,
             $this->recordLinkFactory,
+            $this->linkedSecretLookup(),
         );
 
         self::assertSame('vault:migrate-field', $command->getName());
@@ -259,6 +276,174 @@ final class VaultMigrateFieldCommandTest extends TestCase
         self::assertStringContainsString('cancelled', $this->commandTester->getDisplay());
     }
 
+    /**
+     * A run without a terminal (`-n`, cron, CI) cannot answer the question, and
+     * Symfony answers it with its default "no". That is no cancellation: the
+     * run says why nothing was migrated and fails (#602).
+     */
+    #[Test]
+    public function aNonInteractiveRunWithoutYesMigratesNothingAndFails(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD, ['interactive' => false]);
+
+        self::assertSame(1, $exitCode);
+        $display = $this->commandTester->getDisplay();
+        self::assertStringContainsString('--yes', $display);
+        self::assertStringNotContainsString('cancelled', $display);
+    }
+
+    /**
+     * Without -n, but with input at its end (cron with stdin from
+     * /dev/null), Symfony marks the input non-interactive only after it asked
+     * and read the end of the input.
+     */
+    #[Test]
+    public function aRunWhoseInputEndsBeforeTheAnswerMigratesNothingAndFails(): void
+    {
+        $vaultService = $this->useStrictVaultServiceMock();
+        $vaultService->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $input  = new ArrayInput(self::ONE_FIELD);
+        $stream = fopen('php://memory', 'r+');
+        self::assertIsResource($stream);
+        $input->setStream($stream);
+        $output = new BufferedOutput();
+
+        $exitCode = (new VaultMigrateFieldCommand($vaultService, $this->connectionPool, $this->recordLinkFactory, $this->linkedSecretLookup()))->run($input, $output);
+
+        self::assertSame(1, $exitCode);
+        $display = $output->fetch();
+        self::assertStringContainsString('--yes', $display);
+        self::assertStringNotContainsString('cancelled', $display);
+    }
+
+    #[Test]
+    public function yesMigratesInANonInteractiveRun(): void
+    {
+        $stored = $this->captureStoredIdentifiers();
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true], ['interactive' => false]);
+
+        self::assertSame(0, $exitCode, $this->commandTester->getDisplay());
+        self::assertSame([['api_key', $stored[0]]], $this->writtenColumns->getArrayCopy());
+    }
+
+    /**
+     * With --yes the question is not asked: the "no" queued for it is never
+     * read.
+     */
+    #[Test]
+    public function yesSkipsTheQuestionInAnInteractiveRun(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::once())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        $this->commandTester->setInputs(['no']);
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true]);
+
+        self::assertSame(0, $exitCode);
+        self::assertStringNotContainsString('Proceed with migration?', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * Neither a dry run nor a run without records asks, so neither needs
+     * --yes in an unattended run. A dry run stays one with --yes.
+     */
+    #[Test]
+    public function aRunThatDoesNotAskNeedsNoYes(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'secret123']]);
+
+        self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true], ['interactive' => false]));
+        self::assertSame(0, $this->commandTester->execute(self::ONE_FIELD + ['--dry-run' => true, '--yes' => true], ['interactive' => false]));
+    }
+
+    /**
+     * The migration module writes identifiers that have no format of their
+     * own. A field that holds one, in the linked row or in a row that shares
+     * its value, is migrated already, also with --force.
+     *
+     * @param array<string, bool> $options
+     */
+    #[Test]
+    #[DataProvider('forceProvider')]
+    public function aFieldWithThePatternIdentifierOfALinkedSecretIsLeftAlone(array $options): void
+    {
+        $stored = [];
+        $this->useStrictVaultServiceMock()->expects(self::once())->method('create')->willReturnCallback(
+            static function (string $identifier, string $value) use (&$stored): void {
+                $stored[] = $value;
+            },
+        );
+        $this->linkSecret('tx_myext_settings__api_key__1');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([
+            ['uid' => 1, 'api_key' => 'tx_myext_settings__api_key__1'],
+            ['uid' => 2, 'api_key' => 'tx_myext_settings__api_key__1'],
+            ['uid' => 3, 'api_key' => 'plaintext'],
+        ]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true] + $options);
+
+        self::assertSame(0, $exitCode, $this->commandTester->getDisplay());
+        self::assertSame(['plaintext'], $stored);
+        self::assertStringContainsString('Already migrated: 2', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * @return iterable<string, array{array<string, bool>}>
+     */
+    public static function forceProvider(): iterable
+    {
+        yield 'without --force' => [[]];
+        yield 'with --force' => [['--force' => true]];
+    }
+
+    /**
+     * Nothing is left to migrate, so an unattended run needs no --yes.
+     */
+    #[Test]
+    public function aFieldWithOnlyPatternIdentifiersHasNothingToMigrate(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
+        $this->linkSecret('api_1');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => 'api_1']]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD, ['interactive' => false]);
+
+        self::assertSame(0, $exitCode);
+        self::assertStringContainsString('Already migrated: 1', $this->commandTester->getDisplay());
+        self::assertStringContainsString('No records found to migrate', $this->commandTester->getDisplay());
+    }
+
+    /**
+     * --force reports a UUID that names a secret as a failure, linked or not.
+     */
+    #[Test]
+    public function forceStillReportsTheUuidOfALinkedSecret(): void
+    {
+        $this->linkSecret(self::IDENTIFIER_LIKE_VALUE);
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([['uid' => 1, 'api_key' => self::IDENTIFIER_LIKE_VALUE]]);
+
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true, '--force' => true]);
+
+        self::assertSame(1, $exitCode);
+        self::assertStringNotContainsString('Already migrated', $this->commandTester->getDisplay());
+    }
+
     #[Test]
     public function handlesVaultExceptionDuringMigration(): void
     {
@@ -331,6 +516,26 @@ final class VaultMigrateFieldCommandTest extends TestCase
 
         self::assertSame(0, $exitCode);
         self::assertStringContainsString(self::MSG_SECRETS_STORED, $this->commandTester->getDisplay());
+    }
+
+    /**
+     * On the command line every option value is a string.
+     */
+    #[Test]
+    public function aBatchSizeFromTheCommandLineIsAccepted(): void
+    {
+        $this->useStrictVaultServiceMock()->expects(self::exactly(2))->method('create');
+        $this->mockTableAndFieldExist('api_key');
+        $this->mockQueryReturnsRecords([
+            ['uid' => 1, 'api_key' => 'secret1'],
+            ['uid' => 2, 'api_key' => 'secret2'],
+        ]);
+        $output = new BufferedOutput();
+        $input  = new StringInput('tx_myext_settings api_key --yes --batch-size=1');
+
+        $exitCode = (new VaultMigrateFieldCommand($this->vaultService, $this->connectionPool, $this->recordLinkFactory, $this->linkedSecretLookup()))->run($input, $output);
+
+        self::assertSame(0, $exitCode, $output->fetch());
     }
 
     #[Test]
@@ -749,26 +954,23 @@ final class VaultMigrateFieldCommandTest extends TestCase
     // ------------------------------------------------------------------
 
     /**
-     * Batch size is typed `int` and asserted `>= 1`, so <= 0 input is a
-     * programmer error that must not silently pass. Non-numeric / <=0 input
-     * should be rejected either by Symfony option parsing or by the assert().
+     * A batch size that is no whole number of at least 1 is a user error and
+     * is rejected with a message before any DB work is done.
      */
     #[Test]
-    public function failsWithInvalidBatchSize(): void
+    #[TestWith([0])]
+    #[TestWith(['0'])]
+    #[TestWith(['-5'])]
+    #[TestWith(['ten'])]
+    #[TestWith(['1.5'])]
+    public function failsWithInvalidBatchSize(int|string $batchSize): void
     {
-        $this->mockTableAndFieldExist('api_key');
-        $this->mockQueryReturnsRecords([
-            ['uid' => 1, 'api_key' => 'secret'],
-        ]);
+        $this->useStrictVaultServiceMock()->expects(self::never())->method('create');
 
-        $this->expectException(Throwable::class);
+        $exitCode = $this->commandTester->execute(self::ONE_FIELD + ['--yes' => true, '--batch-size' => $batchSize]);
 
-        $this->commandTester->setInputs(['yes']);
-        $this->commandTester->execute([
-            'table'        => 'tx_myext_settings',
-            'field'        => 'api_key',
-            '--batch-size' => 0,
-        ]);
+        self::assertSame(1, $exitCode);
+        self::assertStringContainsString('--batch-size must be a whole number', $this->commandTester->getDisplay());
     }
 
     /**
@@ -1017,12 +1219,40 @@ final class VaultMigrateFieldCommandTest extends TestCase
             $this->vaultService,
             $this->connectionPool,
             $this->recordLinkFactory,
+            $this->linkedSecretLookup(),
         );
 
         $application = new Application();
         $application->addCommand($command);
 
         $this->commandTester = new CommandTester($command);
+    }
+
+    private function linkedSecretLookup(): LinkedSecretLookup
+    {
+        $result = self::createStub(Result::class);
+        $result->method('fetchAllAssociative')->willReturnCallback(fn (): array => $this->linkedSecrets);
+        $queryBuilder = self::createStub(QueryBuilder::class);
+        foreach (['select', 'from', 'where'] as $method) {
+            $queryBuilder->method($method)->willReturnSelf();
+        }
+
+        $queryBuilder->method('executeQuery')->willReturn($result);
+        $connectionPool = self::createStub(ConnectionPool::class);
+        $connectionPool->method('getQueryBuilderForTable')->willReturn($queryBuilder);
+
+        return new LinkedSecretLookup($connectionPool);
+    }
+
+    private function linkSecret(string $identifier): void
+    {
+        $this->linkedSecrets[] = [
+            'identifier' => $identifier,
+            'metadata'   => json_encode(
+                SecretRecordLink::forField(SecretRecordLink::SOURCE_MIGRATION, 'tx_myext_settings', 'api_key', 1),
+                JSON_THROW_ON_ERROR,
+            ),
+        ];
     }
 
     private function useStrictVaultServiceMock(): VaultServiceInterface&MockObject
