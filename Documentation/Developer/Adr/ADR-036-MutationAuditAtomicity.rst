@@ -127,12 +127,35 @@ Nothing observable at rollback time can reconstruct the previous group list.
 The only thing that can is a snapshot taken before DataHandler overwrote it, so ``processDatamap_preProcessFieldArray()`` captures the MM rows — ``uid_foreign``, ``sorting`` and ``sorting_foreign``, because ordering is part of the record — for every privileged ACL column the datamap submits (``snapshotMmRelations()``).
 ``restoreMmRelations()`` writes it back.
 
-Four details follow from the snapshot being the only source of truth:
+Another edit, with its own audit entry, can land between the write and the failed audit write.
+The rollback therefore takes back only what the failed edit itself changed.
+``processDatamap_afterDatabaseOperations()`` reads the changed columns and the submitted tiers before it stores a submitted value, because storing writes the row again, and with some adapters the relations as well.
+At rollback time that state is compared with the present one:
+
+-  **A row column** gets its earlier value back only while it holds what the failed edit wrote.
+   ``metadata`` is compared by content, because an adapter can encode it again.
+-  **A group tier** is compared by group, not by ``sorting``.
+   While it holds the groups the failed edit left, ``restoreMmRelations()`` writes the snapshot back.
+   Otherwise only the groups that the failed edit added are removed.
+   A group that it had removed is not given back then: the later edit set the tier without it, and the state does not tell whether that was meant.
+-  **The count column** of a tier gets the number of relations that are left.
+   When they cannot be read, the change is reported as not reverted.
+
+Where the state leaves a choice, the result with less access wins.
+A group that both edits set is therefore removed when the first of them had added it.
+The DataHandler log says "not reverted in full" and names the columns that another write changed.
+The comparison sees only what the state shows.
+A later edit that saved the same groups or the same value leaves no difference, so that tier or column counts as unchanged.
+A write that lands before the first read, or between the comparison and the rollback, is not seen either.
+
+Five details follow from the snapshot being the only source of truth:
 
 -  **An empty captured list is meaningful.**
    It records "this tier had no groups", which the rollback honours by deleting the rows the failed change added.
 -  **An unreadable tier is skipped, not snapshotted empty.**
    Recording an empty snapshot for a tier whose read failed would make the rollback delete the record's real relations.
+-  **A tier that cannot be read after the write only loses groups.**
+   The groups that the snapshot does not hold are removed, nothing is given back, and the change is reported as not reverted.
 -  **The restore is transactional per tier.**
    An insert failing after the delete would leave the tier empty — locking out the legitimate groups, which is worse than the unaudited widening the rollback set out to undo.
 -  **A partial result is reported as not reverted.**
