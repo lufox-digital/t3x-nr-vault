@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Tests\Unit\Service\Doctor\Check;
 
+use ArrayIterator;
 use Doctrine\DBAL\Driver\Exception as DriverException;
 use Doctrine\DBAL\Exception\TableNotFoundException;
 use Doctrine\DBAL\Result;
@@ -162,6 +163,7 @@ final class InventoryConsistencyCheckTest extends TestCase
         return new InventoryConsistencyCheck($this->pool(function () use (&$queue): Result {
             $result = self::createStub(Result::class);
             $result->method('fetchOne')->willReturn(array_shift($queue) ?? 0);
+            $result->method('iterateAssociative')->willReturn(new ArrayIterator([]));
 
             return $result;
         }));
