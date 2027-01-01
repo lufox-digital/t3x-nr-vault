@@ -13,29 +13,45 @@ import subprocess
 import sys
 import time
 
-# Scheduling hints from evidence run 51308191032, in seconds, including setup;
-# the parts of Command are estimates from separate runs of its test classes.
+# Scheduling hints from evidence runs 51308191032 and, for Hook and Service,
+# 53190900352, in seconds, including setup; the parts of Command and Hook are
+# estimates from separate runs of their test classes.
 # They affect placement only. New directories are discovered and get 60 seconds.
 WEIGHTS = {"Security": 548, "Http": 537, "Audit": 462,
-           "Hook-1": 413, "Hook-3": 338, "Hook-2": 237,
+           "Hook-1": 1100, "Hook-2": 870, "Hook-3": 800, "Hook-4": 622,
+           "Hook-5": 621, "Hook-6": 690, "Hook-7": 710, "Hook-8": 660,
+           "Hook-9": 640, "Hook-10": 620, "Hook-11": 620, "Service-3": 234,
            "Command-1": 250, "Command-2": 250, "Domain": 131}
 # After every test Xdebug hands PHPUnit the paths of all classes the process has
 # loaded, up to 4096 per method. A test therefore costs more the more classes
 # ran before it, and a directory of tests for path-rich classes outgrows one
 # process. These directories run as several processes, each with whole test
 # classes; discover() finds the classes, so a new one is always assigned.
-UNIT_PARTS = {"Command": 2, "Hook": 3, "Service": 3}
+UNIT_PARTS = {"Command": 2, "Hook": 11, "Service": 3}
 FUNCTIONAL_PARTS = 5
+UNIT_WORKERS = 6
 # Seconds of single test classes that dominate a part. Placement only.
 CLASS_WEIGHTS = {"Tests/Unit/Command/VaultCleanupOrphansCommandTest.php": 35,
                  "Tests/Unit/Command/VaultMigrateFieldCommandTest.php": 30,
                  "Tests/Unit/Command/VaultRotateMasterKeyCommandTest.php": 25,
                  "Tests/Unit/Command/VaultAuditCommandTest.php": 10,
-                 "Tests/Unit/Hook/DataHandlerHookTest.php": 350,
-                 "Tests/Unit/Hook/FlexFormVaultHookTest.php": 60,
-                 "Tests/Unit/Hook/SecretTcaHookTest.php": 45,
-                 "Tests/Unit/Hook/FlexFormDeletePreflightTest.php": 30,
-                 "Tests/Unit/Hook/FlexFormWorkspaceSecretTest.php": 25,
+                 "Tests/Unit/Hook/DataHandlerHookTest.php": 1100,
+                 "Tests/Unit/Hook/DataHandlerHookPublishRecordsTest.php": 870,
+                 "Tests/Unit/Hook/DataHandlerHookSaveRecordsTest.php": 800,
+                 "Tests/Unit/Hook/FlexFormVaultHookSharedRecordsTest.php": 610,
+                 "Tests/Unit/Hook/SecretTcaHookTest.php": 600,
+                 "Tests/Unit/Hook/FlexFormVaultHookSaveRecordsTest.php": 590,
+                 "Tests/Unit/Hook/DataHandlerHookCommandRecordsTest.php": 570,
+                 "Tests/Unit/Hook/FlexFormVaultHookVersionRecordsTest.php": 500,
+                 "Tests/Unit/Hook/FlexFormVaultHookCopyRecordsTest.php": 460,
+                 "Tests/Unit/Hook/DataHandlerHookWorkspaceRecordsTest.php": 430,
+                 "Tests/Unit/Hook/SecretTcaHookRowsTest.php": 390,
+                 "Tests/Unit/Hook/WorkspaceVersionLookupRowsTest.php": 200,
+                 "Tests/Unit/Hook/WorkspaceDiscardCleanupRowsTest.php": 190,
+                 "Tests/Unit/Hook/FlexFormVaultHookTest.php": 180,
+                 "Tests/Unit/Hook/FlexFormWorkspaceSecretTest.php": 160,
+                 "Tests/Unit/Hook/FlexFormDeletePreflightTest.php": 140,
+                 "Tests/Unit/Hook/ClearedTranslationCleanupRowsTest.php": 100,
                  "Tests/Unit/Service/Doctor/Check/AuditCheckTest.php": 50,
                  "Tests/Unit/Service/SecretDetectionServiceTest.php": 25,
                  "Tests/Unit/Service/VaultServiceTest.php": 25,
@@ -147,7 +163,7 @@ def plan(root):
     shards = list(discover(root))
     functional = list(discover(root, "functional"))
     groups = [{"id": index + 1, "shards": [], "seconds": 0}
-              for index in range(min(4, len(shards)))]
+              for index in range(min(UNIT_WORKERS, len(shards)))]
     for shard in sorted(shards, key=lambda name: (-WEIGHTS.get(name, 60), name)):
         group = min(groups, key=lambda item: (item["seconds"], item["id"]))
         group["shards"].append(shard)

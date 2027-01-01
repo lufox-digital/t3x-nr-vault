@@ -267,7 +267,7 @@ jobs:
             exit 1
           fi
 
-  # Four unit workers retain one coverage part per dynamically discovered shard.
+  # Six unit workers retain one coverage part per dynamically discovered shard.
   # A directory whose tests load many path-rich classes runs as several shards;
   # UNIT_PARTS in Build/Scripts/release-coverage.py has the reason.
   # Branch and path metrics exist only under Xdebug with `--path-coverage`, and
