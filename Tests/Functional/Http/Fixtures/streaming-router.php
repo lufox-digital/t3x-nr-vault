@@ -111,7 +111,7 @@ switch ($path) {
         // Long enough for the client to have returned at the headers and read
         // the bytes: the failure has to land while the body is being read.
         usleep(500_000);
-        exit;
+        exit();
 
     case '/redirect':
         header('Location: /redirect-target', true, 302);

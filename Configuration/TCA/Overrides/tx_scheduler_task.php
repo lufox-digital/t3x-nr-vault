@@ -13,7 +13,7 @@ use Netresearch\NrVault\Task\OrphanCleanupTask;
 use TYPO3\CMS\Core\Schema\Struct\SelectItem;
 use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
 
-defined('TYPO3') || exit;
+defined('TYPO3') || exit();
 
 if (is_array($GLOBALS['TCA'] ?? null) && isset($GLOBALS['TCA']['tx_scheduler_task'])) {
     // Add custom fields for the OrphanCleanupTask

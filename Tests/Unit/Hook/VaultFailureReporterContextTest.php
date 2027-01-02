@@ -43,7 +43,8 @@ final class VaultFailureReporterContextTest extends TestCase
              */
             public function __construct(private readonly Closure $capture) {}
 
-            /** @param mixed $level
+            /**
+             * @param mixed        $level
              * @param array<mixed> $context
              */
             public function log(
