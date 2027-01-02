@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.2] - 2027-01-02
+
+When you update from 1.15, read the
+[upgrade notes of 1.16.0](https://github.com/lufox-digital/t3x-nr-vault/blob/v1.16.2/CHANGELOG.md#upgrading-from-115)
+first.
+
+### Fixed
+
+- A FlexForm element inside a section is found by its section, its container and its name. Before, only the name counted: when another element of the same sheet had the same name and another type, ordinary text was stored as a secret, or an entered secret was not saved and a message said so. An ordinary element that was saved this way holds an identifier; enter its text again. The secrets that were created this way stay in the vault until the record is removed from the database and `vault:cleanup-orphans` runs. That command does not find a secret that was created before version 1.12.0, because such a secret has no link to its record: check it and delete it by hand.
+- A copy of a record that has fewer FlexForm section items than its source leaves no secret behind in the vault that no record uses.
+- `vault:init --env` prints the variable that the `env` provider reads: the one named in `masterKeySource`, by default `NR_VAULT_MASTER_KEY`. Before, it always printed `TYPO3_VAULT_MASTER_KEY`, which the provider reads only when `masterKeySource` names it. The overview and the help page of the backend module name the right variable too.
+
 ## [1.16.1] - 2027-01-01
 
 This version has the same program code as 1.16.0, which was published on
@@ -2718,7 +2730,8 @@ upgrading.
 - Constructor property promotion
 - Modern PHP 8.x patterns (match, named arguments, attributes)
 
-[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.1...HEAD
+[Unreleased]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.2...HEAD
+[1.16.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.1...v1.16.2
 [1.16.1]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.2...v1.16.0
 [1.15.2]: https://github.com/lufox-digital/t3x-nr-vault/compare/v1.15.1...v1.15.2
