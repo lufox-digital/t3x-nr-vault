@@ -1,1 +1,0 @@
-- `vault:init --env` prints the variable that the `env` provider reads: the one named in `masterKeySource`, by default `NR_VAULT_MASTER_KEY`. Before, it always printed `TYPO3_VAULT_MASTER_KEY`, which the provider reads only when `masterKeySource` names it. The overview and the help page of the backend module name the right variable too.
