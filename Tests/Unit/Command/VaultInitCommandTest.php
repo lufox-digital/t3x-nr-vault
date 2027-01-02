@@ -11,10 +11,12 @@ namespace Netresearch\NrVault\Tests\Unit\Command;
 
 use Netresearch\NrVault\Command\VaultInitCommand;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
+use Netresearch\NrVault\Crypto\EnvironmentMasterKeyProvider;
 use Netresearch\NrVault\Tests\Unit\TestCase;
 use org\bovigo\vfs\vfsStream;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use Symfony\Component\Console\Application;
@@ -97,7 +99,7 @@ final class VaultInitCommandTest extends TestCase
 
         self::assertSame(0, $exitCode);
         $display = $this->commandTester->getDisplay();
-        self::assertStringContainsString('export TYPO3_VAULT_MASTER_KEY', $display);
+        self::assertStringContainsString('export NR_VAULT_MASTER_KEY', $display);
         self::assertStringContainsString('Store this key securely', $display);
     }
 
@@ -111,9 +113,68 @@ final class VaultInitCommandTest extends TestCase
         $exitCode = $this->commandTester->execute(['--env' => true], ['capture_stderr_separately' => true]);
 
         self::assertSame(0, $exitCode);
-        self::assertMatchesRegularExpression('~\Aexport TYPO3_VAULT_MASTER_KEY="[A-Za-z0-9+/]{43}="\n\z~', $this->commandTester->getDisplay(true));
+        self::assertMatchesRegularExpression('~\Aexport NR_VAULT_MASTER_KEY="[A-Za-z0-9+/]{43}="\n\z~', $this->commandTester->getDisplay(true));
         self::assertStringContainsString('Add the following to your environment', $this->commandTester->getErrorOutput());
         self::assertStringContainsString('Store this key securely', $this->commandTester->getErrorOutput());
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function masterKeySourcesWithTheirVariable(): iterable
+    {
+        yield 'another variable' => ['NR_VAULT_INIT_TEST_KEY', 'NR_VAULT_INIT_TEST_KEY'];
+        yield 'lowercase name with a leading underscore' => ['_nr_vault_init_test_key2', '_nr_vault_init_test_key2'];
+        yield 'empty setting' => ['', 'NR_VAULT_MASTER_KEY'];
+    }
+
+    #[Test]
+    #[DataProvider('masterKeySourcesWithTheirVariable')]
+    public function printsTheVariableThatTheEnvironmentProviderReads(string $source, string $variable): void
+    {
+        $this->configuration->method('getMasterKeySource')->willReturn($source);
+
+        $this->commandTester->execute(['--env' => true], ['capture_stderr_separately' => true]);
+
+        self::assertSame(1, preg_match('~\Aexport (\w+)="([^"]+)"\n\z~', $this->commandTester->getDisplay(true), $matches));
+        self::assertSame($variable, $matches[1]);
+        self::assertStringNotContainsString('masterKeySource', $this->commandTester->getErrorOutput());
+
+        $previousValue = getenv($variable);
+        putenv($variable . '=' . $matches[2]);
+        EnvironmentMasterKeyProvider::clearCachedKey();
+
+        try {
+            $provider = new EnvironmentMasterKeyProvider($this->configuration);
+            self::assertSame($matches[2], base64_encode($provider->getMasterKey()));
+        } finally {
+            putenv($previousValue === false ? $variable : $variable . '=' . $previousValue);
+            EnvironmentMasterKeyProvider::clearCachedKey();
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function masterKeySourcesThatNoShellCanExport(): iterable
+    {
+        yield 'path of a key file' => ['/secure/path/vault.key'];
+        yield 'leading digit' => ['1_KEY'];
+        yield 'shell command' => ['KEY=1; touch /tmp/file; X'];
+        yield 'trailing line break' => ["KEY\n"];
+    }
+
+    #[Test]
+    #[DataProvider('masterKeySourcesThatNoShellCanExport')]
+    public function printsTheDefaultVariableWhenTheSettingHoldsNoVariableName(string $source): void
+    {
+        $this->configuration->method('getMasterKeySource')->willReturn($source);
+
+        $exitCode = $this->commandTester->execute(['--env' => true], ['capture_stderr_separately' => true]);
+
+        self::assertSame(0, $exitCode);
+        self::assertMatchesRegularExpression('~\Aexport NR_VAULT_MASTER_KEY="[A-Za-z0-9+/]{43}="\n\z~', $this->commandTester->getDisplay(true));
+        self::assertStringContainsString('Set masterKeySource to NR_VAULT_MASTER_KEY', $this->commandTester->getErrorOutput());
     }
 
     #[Test]

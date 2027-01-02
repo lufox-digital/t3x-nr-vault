@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Netresearch\NrVault\Command;
 
+use Netresearch\NrVault\Configuration\ExtensionConfiguration;
 use Netresearch\NrVault\Configuration\ExtensionConfigurationInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -101,9 +102,10 @@ final class VaultInitCommand extends Command
 
         if ($outputEnv !== false) {
             // Output as environment variable format
-            $encoded = sodium_bin2base64($masterKey, SODIUM_BASE64_VARIANT_ORIGINAL);
+            $encoded  = sodium_bin2base64($masterKey, SODIUM_BASE64_VARIANT_ORIGINAL);
+            $variable = $this->resolveEnvironmentVariable($text);
             $text->writeln('Add the following to your environment:');
-            $io->writeln(sprintf('export TYPO3_VAULT_MASTER_KEY="%s"', $encoded));
+            $io->writeln(sprintf('export %s="%s"', $variable, $encoded));
             $text->warning('Store this key securely! It cannot be recovered if lost.');
         } else {
             $writeResult = $this->writeMasterKeyToFile($io, $outputFile ?? '', $masterKey);
@@ -134,6 +136,27 @@ final class VaultInitCommand extends Command
         }
 
         return $outputFile;
+    }
+
+    /**
+     * Name the variable that EnvironmentMasterKeyProvider reads. A shell cannot export
+     * another value of the setting, such as the path of a key file.
+     */
+    private function resolveEnvironmentVariable(SymfonyStyle $text): string
+    {
+        $source = $this->configuration->getMasterKeySource();
+        if (preg_match('~\A[A-Za-z_]\w*\z~', $source) === 1) {
+            return $source;
+        }
+
+        if ($source !== '') {
+            $text->warning([
+                'The setting masterKeySource does not hold the name of an environment variable.',
+                sprintf('Set masterKeySource to %s so that the env provider reads this key.', ExtensionConfiguration::DEFAULT_MASTER_KEY_SOURCE),
+            ]);
+        }
+
+        return ExtensionConfiguration::DEFAULT_MASTER_KEY_SOURCE;
     }
 
     /**
