@@ -1040,6 +1040,12 @@ final class FlexFormVaultHook
 
         try {
             foreach ($positions as $position) {
+                // A clone for an item the copy does not have would be a secret
+                // no record names.
+                if (!$this->hasPath($copyArray, $position['path'])) {
+                    continue;
+                }
+
                 $sourceIdentifier = $position['identifier'];
                 $currentValue     = $this->valueAtPath($copyArray, $position['path']);
                 if ($currentValue !== '' && $currentValue !== $sourceIdentifier) {
@@ -1792,9 +1798,7 @@ final class FlexFormVaultHook
                         continue;
                     }
 
-                    /** @var array{ROOT?: array{el?: array<string, mixed>}} $typedSheetConfig */
-                    $typedSheetConfig = $sheetConfig;
-                    $elementConfig    = $this->getFlexFormElementConfig($typedSheetConfig, (string) $innerFieldName);
+                    $elementConfig    = $this->getSectionElementConfig($sheetConfig, $fieldPath, (string) $containerType, (string) $innerFieldName);
                     $innerConfigArray = $elementConfig['config'] ?? [];
                     $renderType       = is_array($innerConfigArray) ? ($innerConfigArray['renderType'] ?? '') : '';
                     if (!is_string($renderType)) {
@@ -2605,6 +2609,55 @@ final class FlexFormVaultHook
         }
 
         return [];
+    }
+
+    /**
+     * The configuration of an element in a container of a section. The name
+     * alone does not identify an element: two containers can use it for
+     * elements of different types. It decides only for a value whose place the
+     * data structure does not configure, for example in a container that got a
+     * new name, so that the secret there is still found.
+     *
+     * @param array<mixed> $sheetConfig
+     *
+     * @return array<mixed>
+     */
+    private function getSectionElementConfig(array $sheetConfig, string $sectionName, string $containerType, string $elementName): array
+    {
+        $section = $this->arrayAtPath($sheetConfig, ['ROOT', 'el', $sectionName]);
+        /** @var mixed $config */
+        $config      = $section['config'] ?? [];
+        $sectionFlag = $section['section'] ?? (is_array($config) ? ($config['section'] ?? null) : null);
+        $element     = $sectionFlag === 1 || $sectionFlag === '1'
+            ? $this->arrayAtPath($section, ['el', $containerType, 'el', $elementName])
+            : [];
+        if ($element !== []) {
+            return $element;
+        }
+
+        /** @var array{ROOT?: array{el?: array<string, mixed>}} $sheetConfig */
+        return $this->getFlexFormElementConfig($sheetConfig, $elementName);
+    }
+
+    /**
+     * The array a path points at, or an empty one when the path does not lead
+     * to an array.
+     *
+     * @param array<mixed> $node
+     * @param list<string> $path
+     *
+     * @return array<mixed>
+     */
+    private function arrayAtPath(array $node, array $path): array
+    {
+        foreach ($path as $key) {
+            $node = $node[$key] ?? [];
+            if (!is_array($node)) {
+                return [];
+            }
+        }
+
+        return $node;
     }
 
     /**

@@ -63,6 +63,66 @@ final class FlexFormVaultHookCopyRecordsTest extends FlexFormVaultHookRecordsTes
     }
 
     /**
+     * Another hook can drop an item while core copies the record.
+     */
+    #[Test]
+    public function aSecretOfAnItemTheCopyDoesNotHaveIsNotCloned(): void
+    {
+        $this->addRow(42, ['flex_a' => $this->flex(['token' => self::FIRST], [1 => ['key' => self::SECOND], 2 => ['key' => self::THIRD]])]);
+        $this->addRow(100, ['flex_a' => $this->flex(['token' => self::FIRST], [2 => ['key' => self::THIRD]])]);
+        $this->secrets = [self::FIRST => 'synthetic-secret-1', self::SECOND => 'synthetic-secret-2', self::THIRD => 'synthetic-secret-3'];
+
+        $this->copy([self::TABLE => [42 => 100]]);
+
+        $this->assertHoldsACloneOf(self::FIRST, 100, 'token');
+        $this->assertHoldsACloneOf(self::THIRD, 100, 'endpoints/2/key');
+        self::assertCount(5, $this->secrets, 'Every clone is named by the copy');
+        self::assertSame([], $this->editorLog);
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function positionsTheDataStructureDoesNotHave(): iterable
+    {
+        yield 'a container with another name' => ['endpoints', 'formerEndpoint', 'key'];
+        yield 'a section with another name' => ['formerEndpoints', 'endpoint', 'key'];
+        yield 'an element that is on the sheet now' => ['endpoints', 'endpoint', 'token'];
+    }
+
+    /**
+     * Core copies the values of a container that is gone from the data
+     * structure, for example because it got a new name.
+     */
+    #[Test]
+    #[DataProvider('positionsTheDataStructureDoesNotHave')]
+    public function aSecretAtAPositionTheDataStructureDoesNotHaveIsCloned(string $section, string $container, string $element): void
+    {
+        $this->addRow(42, ['flex_a' => $this->sectionItem($section, $container, [$element => self::FIRST])]);
+        $this->addRow(100, ['flex_a' => $this->sectionItem($section, $container, [$element => self::FIRST])]);
+        $this->secrets = [self::FIRST => 'synthetic-secret-1'];
+
+        $this->copy([self::TABLE => [42 => 100]]);
+
+        $clone = $this->storedInSection(100, $section, $container, $element);
+        self::assertNotSame(self::FIRST, $clone);
+        self::assertSame('synthetic-secret-1', $this->secretOf($clone));
+        self::assertSame(self::FIRST, $this->storedInSection(42, $section, $container, $element));
+        self::assertSame([], $this->editorLog);
+    }
+
+    #[Test]
+    #[DataProvider('positionsTheDataStructureDoesNotHave')]
+    public function aSecretAtAPositionTheDataStructureDoesNotHaveIsDeletedWithTheRecord(string $section, string $container, string $element): void
+    {
+        $this->addRow(10, ['flex_a' => $this->sectionItem($section, $container, [$element => self::FIRST])]);
+        $this->secrets = [self::FIRST => 'synthetic-secret-1', self::SECOND => 'synthetic-secret-2'];
+
+        self::assertFalse($this->deleteRecord(10), 'Core may delete the record');
+        self::assertSame([self::SECOND], array_keys($this->secrets));
+    }
+
+    /**
      * @return iterable<string, array{string, list<string>}>
      */
     public static function duplicatesOfSharedColumns(): iterable
